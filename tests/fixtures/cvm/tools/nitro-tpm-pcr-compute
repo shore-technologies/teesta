@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Fixture nitro-tpm-pcr-compute: PCR4 is the SHA-384 of the image.
+set -euo pipefail
+if [[ "${1:-}" == --version ]]; then
+  printf 'nitro-tpm-pcr-compute fixture\n'
+  exit 0
+fi
+[[ "$1" == --image ]] || exit 2
+[[ -z "${FIXTURE_PCR_COMPUTE_FAILS:-}" ]] || { printf 'fixture failure: not a PE image\n' >&2; exit 1; }
+printf '{"Measurements": {"HashAlgorithm": "SHA384 { ... }", "PCR4": "%s", "PCR7": "%s", "PCR12": "%s"}}\n' \
+  "$(sha384sum "$2" | cut -d ' ' -f 1 | tr a-f A-F)" "$(printf '7%.0s' {1..96})" "$(printf '0%.0s' {1..96})"

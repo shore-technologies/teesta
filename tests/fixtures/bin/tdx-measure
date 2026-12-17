@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Fixture tdx-measure: RTMR1 from the kernel, RTMR2 from initrd and cmdline.
+set -euo pipefail
+if [[ "$1" == --version ]]; then
+  printf 'tdx-measure fixture\n'
+  exit 0
+fi
+[[ "$1" == --runtime-only && "$2" == --json-file ]] || exit 2
+python3 - "$3" "$4" <<'PYEOF'
+import hashlib
+import json
+import pathlib
+import sys
+
+direct = json.loads(pathlib.Path(sys.argv[2]).read_text())["direct"]
+kernel = pathlib.Path(direct["kernel"]).read_bytes()
+initrd = pathlib.Path(direct["initrd"]).read_bytes()
+measurements = {
+    "rtmr1": hashlib.sha384(kernel).hexdigest(),
+    "rtmr2": hashlib.sha384(initrd + direct["cmdline"].encode()).hexdigest(),
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps(measurements))
+PYEOF

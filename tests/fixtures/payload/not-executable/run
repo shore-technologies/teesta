@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "fixture payload without the executable bit"

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Fixture sgdisk: records the partition table that was asked for at the start
+# of the disk, where the real tool writes the protective MBR.
+set -euo pipefail
+if [[ "${1:-}" == --version ]]; then
+  printf 'sgdisk fixture\n'
+  exit 0
+fi
+disk="${*: -1}"
+printf 'fixture-gpt %s\n' "${*:1:$#-1}" | dd of="$disk" conv=notrunc status=none

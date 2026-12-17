@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Fixture Docker CLI: knows every image except "missing:latest", "builds"
+# any context that has a Dockerfile and exports FAKE_DOCKER_ROOTFS.
+set -euo pipefail
+[[ -z "${FAKE_DOCKER_LOG:-}" ]] || printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 ${2:-}" in
+  "image inspect")
+    image="${*: -1}"
+    [[ "$image" != missing:latest ]] || { printf 'Error: No such image: %s\n' "$image" >&2; exit 1; }
+    printf 'sha256:%s\n' "$(printf '%s' "$image" | sha256sum | cut -d' ' -f1)"
+    ;;
+  "build -t")
+    [[ -f "${*: -1}/Dockerfile" ]] || { printf 'fixture docker: no Dockerfile\n' >&2; exit 1; }
+    [[ -z "${FAKE_DOCKER_DOCKERFILE:-}" ]] || cp "${*: -1}/Dockerfile" "$FAKE_DOCKER_DOCKERFILE"
+    ;;
+  "create "*) printf 'fixture-container\n' ;;
+  "export "*) tar -cf - -C "$FAKE_DOCKER_ROOTFS" . ;;
+  "rm "*) ;;
+  *) printf 'fixture docker: unsupported: %s\n' "$*" >&2; exit 2 ;;
+esac
