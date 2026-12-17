@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Fixture sev-snp-measure: a digest over the arguments and the input files.
+set -euo pipefail
+if [[ "$1" == --version ]]; then
+  printf 'sev-snp-measure fixture\n'
+  exit 0
+fi
+{
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ovmf | --kernel | --initrd) sha256sum < "$2"; shift 2 ;;
+      *) printf '%s\n' "$1"; shift ;;
+    esac
+  done
+} | sha384sum | cut -d' ' -f1

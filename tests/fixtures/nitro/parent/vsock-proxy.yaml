@@ -1,0 +1,2 @@
+allowlist:
+- {address: host.example, port: 443}

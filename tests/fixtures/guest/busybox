@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for a static busybox in the smoke test.
+exit 0

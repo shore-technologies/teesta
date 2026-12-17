@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fixture mmd: the fixture file system has no directories.
+exit 0

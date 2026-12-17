@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Fixture mcopy: "mcopy -i IMAGE SOURCE ::PATH" writes the path and the file
+# at the start of the image.
+set -euo pipefail
+if [[ "${1:-}" == --version ]]; then
+  printf 'mcopy fixture\n'
+  exit 0
+fi
+[[ "$1" == -i && $# -eq 4 ]] || exit 2
+{ printf 'fixture-file %s\n' "$4"; cat "$3"; } | dd of="$2" conv=notrunc status=none

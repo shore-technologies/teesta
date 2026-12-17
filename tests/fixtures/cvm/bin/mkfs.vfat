@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Fixture mkfs.vfat: leaves the image empty.
+if [[ "${1:-}" == --help ]]; then
+  printf 'mkfs.vfat fixture\n'
+fi
+exit 0
