@@ -1,0 +1,108 @@
+---
+title: Contributing
+description: How to set up a development checkout of TEESTA, which checks to run, how to add a target or a family, and what a pull request should contain.
+---
+
+Contributions should keep the shared image-build pipeline reproducible and make target-specific behaviour explicit. The project is developed in the [TEESTA repository](https://github.com/shore-technologies/teesta) on GitHub.
+
+## Development setup
+
+Install Docker, Go 1.26 or later, Make, `curl`, `unzip` and a SHA-256 utility. Then run these commands in a checkout:
+
+```sh
+make tools
+make list
+CGO_ENABLED=0 go build -o .tools/teesta ./cmd/teesta
+.tools/teesta list
+```
+
+- `go build` builds the CLI from the checkout. `CGO_ENABLED=0` gives a statically linked binary. A dynamically linked build cannot be the [guest tool](/reference/families/#the-guest-tool) of the images that it builds; it then needs a static Linux binary from `--guest-tool`. To use TEESTA rather than to change it, install the [release binary](/start/installation/) instead.
+- `make tools` fetches the pinned local Packer binary.
+- A full build also needs network access and can require substantial disk space. Read the [prerequisites](/start/installation/#prerequisites) before you build Trusty or CCA images.
+
+[Repository workflow with Make](/project/make-workflow/) describes the Makefile targets.
+
+## Checks
+
+Before you open a pull request, run the checks that are relevant to your change:
+
+```sh
+make validate
+make lint
+make smoke
+go test ./...
+```
+
+The smoke test does not require Docker, Packer or network access. It covers the pipeline of every family, including that of `cvm` with stand-in disk tools; where `sgdisk`, `mkfs.vfat` and `mtools` are installed, it also checks the real layout of the `cvm` disk. For `tdx`, it covers the kernel modules of the TDX guest interface, `firmware.fd` and `launch.json`. It also runs the AWS script `scripts/cloud/aws.sh` and the two cloud validation runs against stand-ins for the AWS client and for `teesta`: the confirmation guard, the registration parameters, the run with a request volume, the polling of the console, the order of the teardown, a resource that cannot be removed, the separate steps `register`, `launch` and `teardown`, and the enclave run including debug mode. It runs the Google Cloud script `scripts/cloud/gcp.sh` and the cloud validation run for `gcp-tdx` and `gcp-snp` against a stand-in for the `gcloud` client, and the Azure script `scripts/cloud/azure.sh` and the cloud validation run for `azure-snp` and `azure-tdx` against a stand-in for the `az` client. No test makes a call to AWS, to Google Cloud or to Azure. `make lint` requires ShellCheck, or the Docker-based `SHELLCHECK` alternative that [Local checks](/project/make-workflow/#local-checks) describes. For a new target, also validate its variable file and exercise a representative build when practical.
+
+`make e2e` runs the full chain against a local private Sigstore stack: it builds, signs and verifies a `sev-snp` image without a payload and one with a signed binary payload. It needs Docker Compose and network access, and it does not write to public logs; see [Private Sigstore testing](/guides/private-sigstore/).
+
+`make e2e-attest` tests runtime attestation against the same stack. It builds and signs two `sev-snp` images, one without a payload and one with a binary payload, boots them with `teesta emulate`, verifies the evidence from the console log and from the evidence file, and checks that replayed, modified and foreign evidence is rejected. It builds and signs a `tdx` image, boots it with `teesta emulate`, and verifies the TD quote from the console against the signed build: `MRTD`, `RTMR1` and `RTMR2` match, and `RTMR0` is not compared. For that image, it checks that these are rejected: a quote without an emulation root, a replayed quote, the root of the SEV-SNP emulator, a reference for `RTMR0`, a modified quote, SEV-SNP evidence for the `tdx` image, TDX evidence for the `sev-snp` image, and `teesta launch` on a host without TDX. It also builds the `cvm` target twice in the real builder, compares the two builds, checks the disk layout, the disk formats and the computed measurements, boots the disk with `teesta emulate`, inspects the evidence, and builds for one service. It needs Docker with Compose, QEMU for x86-64 guests, `qemu-img`, Go, `jq`, `python3` and network access. Its evidence is signed by test-only certificate chains and is not rooted in hardware. The check does not run a `cvm` image on a cloud service.
+
+`tests/check-disk.py DISK UKI` checks the layout of a `cvm` disk without mounting it.
+
+The CI of the repository runs `go vet ./...` and `make test`, and then `make e2e`. The job `emulated-attestation` runs `make e2e-attest` after the tests. A manual job builds the demo image of a release, a `sev-snp` image without a payload, and signs it on the Sigstore staging instance.
+
+### Validation on hardware
+
+The directory `tests/hardware/` of the repository holds the validation runs where evidence is rooted in hardware. They are not part of the automated tests, because each one needs a host or an account that the tests do not have.
+
+| Script | Environment | What it runs |
+| --- | --- | --- |
+| `snp-host.sh` | An AMD SEV-SNP host. | It launches a signed `sev-snp` output with `teesta launch` and appraises the evidence. |
+| `tdx-host.sh` | An Intel TDX host with the quote generation service of Intel. | It launches a signed `tdx` output as a TD with `teesta launch` and appraises the quote. |
+| `cloud-service.sh` | An AWS account, a Google Cloud project or an Azure subscription. | It runs a `cvm` image as an instance of `aws-ec2`, `aws-snp`, `gcp-tdx`, `gcp-snp`, `azure-snp` or `azure-tdx` and appraises the evidence. |
+| `aws-nitro-enclave.sh` | An AWS account. | It runs the enclave image of a `nitro` output on a parent instance and appraises the evidence. |
+
+The cloud runs use `scripts/cloud/aws.sh`, `scripts/cloud/gcp.sh` and `scripts/cloud/azure.sh`, which create billable resources and refuse to run without an explicit account, project or subscription, a region or zone, and a confirmation. No run has been made: nothing has been run on an SEV-SNP host, on a TDX host, on AWS, on Google Cloud or on Azure. The results of a run are not tracked in Git. [`tests/hardware/README.md`](https://github.com/shore-technologies/teesta/blob/main/tests/hardware/README.md) describes the prerequisites, the preparation of a TDX host, the guard rails, the result files and the questions that a first run on Azure settles. [What is attested where](/reference/attestation-overview/#what-has-been-validated) states what has been validated for each target and service.
+
+## Changes to the embedded pipeline
+
+The CLI embeds the `packer/`, `extensions/`, `scripts/` and `examples/` directories of the repository root. Changes under those directories are included in newly built CLI binaries. Packer and cosign remain upstream tools that are downloaded at runtime with checksum verification; they are not bundled.
+
+Add or update tests for CLI behaviour. Use `--pipeline-dir` to exercise an exported or customised pipeline when needed.
+
+## Updating the pinned tools
+
+The Makefile workflow and the CLI each pin Packer, and the CLI pins cosign. A pin is a version together with the official SHA-256 checksums for Linux and macOS on `amd64` and `arm64`.
+
+- To update Packer, change `PACKER_VERSION` in the Makefile and the checksums in `scripts/tools/fetch-packer.sh`, and change the default version and the checksums of the CLI to match.
+- To update cosign, change the default version and the checksums of the CLI.
+
+## Adding a target or a family
+
+- For a target, add `extensions/<family>/targets/<name>.pkrvars.hcl` and follow the [target contract](/reference/target-contract/#target-variables).
+- For a new family or a replacement pipeline, provide a [family extension](/guides/extensions/#family-extensions) and test it with `--extension DIR`. For a full change to the embedded pipeline, use `teesta eject` and `--pipeline-dir`; see [Ejecting the pipeline](/guides/ejecting-the-pipeline/).
+- For image customisations that do not need a new pipeline, use an [add-on extension](/guides/extensions/#add-on-extensions) with `builder.sh`, `rootfs/`, `init.sh` or ordered `stages/`.
+- Keep target-specific choices in target data rather than copying the shared pipeline. Declare the exact artifacts and measurements, and document how to use the result.
+- Keep credentials and private signing material out of the repository, the build output and the test fixtures. Use public or synthetic test data where possible.
+
+## Pull requests
+
+Keep changes focused, and explain the user-visible or operational reason for them. Include:
+
+- the affected targets and families,
+- the validation that you performed, and any checks that you did not run,
+- updates to the relevant documentation and tests when behaviour changes.
+
+For security-sensitive changes, describe the threat or the trust assumptions without publishing secrets or exploitable details in a public pull request. See the [security policy](/project/security/).
+
+## Documentation
+
+The sources of this site are in the `docs/` directory of the repository. The site is built with Astro and Starlight. Run these commands in `docs/`:
+
+```sh
+npm install
+npm run dev
+npm run build
+```
+
+`npm run dev` serves the site locally. `npm run build` writes the static site to `docs/dist/` and fails when an internal link does not resolve.
+
+The terminal renders on the landing page are recordings of the real binary, made with the tapes in `docs/tapes/`. Regenerate them when the output of the CLI changes. [`docs/README.md`](https://github.com/shore-technologies/teesta/blob/main/docs/README.md) describes the command.
+
+## Code of conduct and licence
+
+The project follows the Contributor Covenant, version 2.1; see [`CODE_OF_CONDUCT.md`](https://github.com/shore-technologies/teesta/blob/main/CODE_OF_CONDUCT.md).
+
+TEESTA is released under the MIT License; see [`LICENSE`](https://github.com/shore-technologies/teesta/blob/main/LICENSE).

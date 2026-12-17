@@ -1,0 +1,52 @@
+{
+  "family": "tdx",
+  "measurements": {
+    "MRTD": {
+      "algorithm": "sha384",
+      "method": "TDH.MEM.PAGE.ADD/TDH.MR.EXTEND replay of the TDVF metadata sections of OVMF.fd (sha256:7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186), QEMU/KVM page order",
+      "status": "computed",
+      "value": "310e1607b1500e0f27b780adff6d2d901c759eb71428c982a85c568dfc2639b607b43919563e93ce8cf9840fe69f4ae7"
+    },
+    "RTMR0": {
+      "reason": "depends on the TD configuration chosen by the host (TD HOB, ACPI tables, boot variables), not on the image alone",
+      "status": "not-computed"
+    },
+    "RTMR1": {
+      "algorithm": "sha384",
+      "method": "tdx-measure-cli 0.1.0 --runtime-only: QEMU direct boot of vmlinuz, initrd.cpio.gz and cmdline.txt with more than 2.75 GiB of guest memory",
+      "status": "computed",
+      "value": "0ef64b4b2bf34a47e6ef123ff83d83579f3ce2ecae076c4af791c142fbfb95c4b0e03b3aa49c0a69bbe2cceae91fb8d1"
+    },
+    "RTMR2": {
+      "algorithm": "sha384",
+      "method": "tdx-measure-cli 0.1.0 --runtime-only: QEMU direct boot of vmlinuz, initrd.cpio.gz and cmdline.txt with more than 2.75 GiB of guest memory",
+      "status": "computed",
+      "value": "67982dbb4d14835390ad070ea431e824ec99205c76f7259ff7fdee3ce5c32a79124ab0253ed9521a386f9b7eaecc5e44"
+    },
+    "cmdline_sha384": {
+      "algorithm": "sha384",
+      "method": "SHA-384 of cmdline.txt",
+      "status": "computed",
+      "value": "af750732e3d1de6044e2bb2ec81ed316bb0916bdf83c6b15bf31ee7e7379818d2c9efea022fef6f942c88b1963a64122"
+    },
+    "initrd_sha384": {
+      "algorithm": "sha384",
+      "method": "SHA-384 of initrd.cpio.gz",
+      "status": "computed",
+      "value": "aafa367d5d84d583b3eea3f5800bd1e30299c64590de378387d98d1e9dcdc0056c24215d4b95e0e6c0a969fbece4ccf7"
+    },
+    "kernel_sha384": {
+      "algorithm": "sha384",
+      "method": "SHA-384 of vmlinuz",
+      "status": "computed",
+      "value": "115e7805f4609ee7ac6b5d78f2b1518ad9e5beecca75cc60977403913207a10410ea543b5e1dbbc246001ab2b7ece87b"
+    },
+    "uki_sha384": {
+      "algorithm": "sha384",
+      "method": "SHA-384 of guest.efi",
+      "status": "computed",
+      "value": "b99e5028eed8684263815cc5d24edc9ebde23799e539a6ab2ae05427825d519e576a290e43812310c692aa5e45a87306"
+    }
+  },
+  "target": "tdx"
+}

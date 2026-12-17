@@ -1,0 +1,84 @@
+{
+  "artifacts": [
+    {
+      "name": "guest.efi",
+      "sha256": "0396a2044f99128b709e62584887f043390fad73a7a168b41c021a007e12b4e6",
+      "size": 27012608
+    },
+    {
+      "name": "vmlinuz",
+      "sha256": "83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd",
+      "size": 15124872
+    },
+    {
+      "name": "initrd.cpio.gz",
+      "sha256": "922c6c7c18432b0fb961e61aa146f76e391240049b7b78ec609de09871c5069c",
+      "size": 11817191
+    },
+    {
+      "name": "cmdline.txt",
+      "sha256": "ddb6e6278468ce9a0da0de754a3991c5ea042fd9495f021c9b5156939712c653",
+      "size": 26
+    },
+    {
+      "name": "firmware.fd",
+      "sha256": "7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186",
+      "size": 4194304
+    },
+    {
+      "name": "launch.json",
+      "sha256": "dc97adf46d3d24f5ed945694cbfc3fb457547c3db4926a53100f5a98b6dcaf10",
+      "size": 183
+    }
+  ],
+  "family": "tdx",
+  "inputs": [
+    {
+      "digest": "sha256:dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14",
+      "kind": "binary",
+      "name": "busybox",
+      "reference": "busybox"
+    },
+    {
+      "digest": "sha256:6b8b23c04a3ecfadaeaec670e0d38ebde94a525e4a8da3ea1a67c9e263dc2f14",
+      "kind": "binary",
+      "name": "guest-tool",
+      "reference": "teesta"
+    },
+    {
+      "digest": "sha256:f22f50e22de0744ddd480963f0f1ea841820382f3bf3fd51ef8d5a8849d67b4f",
+      "kind": "file",
+      "name": "module-tsm",
+      "reference": "6.8.0-155-generic/kernel/drivers/virt/coco/tsm.ko.zst"
+    },
+    {
+      "digest": "sha256:614fa116ddaaef98019bf2f9b919592705af6512d6ee07e1b9ad64349ea4373f",
+      "kind": "file",
+      "name": "module-tdx-guest",
+      "reference": "6.8.0-155-generic/kernel/drivers/virt/coco/tdx-guest/tdx-guest.ko.zst"
+    },
+    {
+      "digest": "sha256:83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd",
+      "kind": "file",
+      "name": "kernel",
+      "reference": "vmlinuz-6.8.0-155-generic"
+    },
+    {
+      "digest": "sha256:7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186",
+      "kind": "file",
+      "name": "firmware",
+      "reference": "OVMF.fd"
+    }
+  ],
+  "measurements": "measurements.json",
+  "payload": {
+    "kind": "none",
+    "reference": "none"
+  },
+  "target": "tdx",
+  "tools": {
+    "cpio": "cpio (GNU cpio) 2.15",
+    "tdx-measure": "tdx-measure-cli 0.1.0",
+    "ukify": "ukify 255 (255.4-1ubuntu8.19)"
+  }
+}

@@ -1,0 +1,149 @@
+---
+title: Installation
+description: What TEESTA needs on the build host, how to download and verify the released teesta binary, and which tools the CLI downloads.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+The `teesta` CLI is a single binary. It embeds the build pipeline and downloads the pinned tools that it needs. Images are built with Packer inside Docker containers.
+
+## Prerequisites
+
+- Linux or macOS on `amd64` or `arm64`.
+- Docker and a working Docker daemon for image builds.
+- Network access while building a builder image. A builder image installs distribution packages, and each family fetches its pinned sources.
+- `curl` and [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) to download and verify the release binary.
+
+Full Trusty and CCA builds are large. Allow tens of gigabytes of free disk space and substantial build time. Their source checkouts are stored in the named Docker volumes `tee-trusty-source` and `tee-cca-cache`, so repeat builds reuse them.
+
+## Install the release binary
+
+Every release publishes one binary for each platform, a checksum file and a cosign bundle with the signature of the checksum file.
+
+| Platform | Release asset |
+| --- | --- |
+| Linux, x86-64 | `teesta-linux-amd64` |
+| Linux, arm64 | `teesta-linux-arm64` |
+| macOS, Apple silicon | `teesta-darwin-arm64` |
+| macOS, Intel | `teesta-darwin-amd64` |
+| All platforms | `teesta_checksums.txt` and `teesta_checksums.txt.sigstore.json` |
+
+<Steps>
+
+1. Download the binary for your platform, the checksum file and the bundle from the latest release. Set `asset` to the name of the release asset for your platform.
+
+   ```sh
+   asset=teesta-linux-amd64
+   base=https://github.com/shore-technologies/teesta/releases/latest/download
+   curl -fsSLO "$base/$asset"
+   curl -fsSLO "$base/teesta_checksums.txt"
+   curl -fsSLO "$base/teesta_checksums.txt.sigstore.json"
+   ```
+
+2. Verify the signature of the checksum file. The release workflow of the TEESTA repository signs the file with its GitHub Actions identity.
+
+   ```sh
+   cosign verify-blob teesta_checksums.txt \
+     --bundle teesta_checksums.txt.sigstore.json \
+     --certificate-identity-regexp '^https://github\.com/shore-technologies/teesta/\.github/workflows/release\.yml@refs/tags/v[^/]+$' \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+   ```
+
+   cosign prints `Verified OK`. Do not continue if the verification fails.
+
+3. Check the digest of the binary against the verified checksum file. The file lists the binaries of all platforms; `--ignore-missing` limits the check to the files that you downloaded.
+
+   ```sh
+   sha256sum --check --ignore-missing teesta_checksums.txt
+   ```
+
+   On macOS, use `shasum -a 256 --check --ignore-missing teesta_checksums.txt`. The command must report `OK` for the binary.
+
+4. Put the binary on your `PATH` under the name `teesta`. Any directory on the `PATH` is suitable.
+
+   ```sh
+   sudo install -m 0755 "$asset" /usr/local/bin/teesta
+   teesta version
+   ```
+
+   `teesta version` prints the version, the platform and the Go version of the binary on one line.
+
+</Steps>
+
+### Other release assets
+
+A release carries these files in addition to the binaries and the checksum file:
+
+| Release asset | Content |
+| --- | --- |
+| `<binary>.sigstore.json` | The cosign bundle of one binary, for example `teesta-linux-amd64.sigstore.json`. It verifies that binary with `cosign verify-blob`, without the checksum file; see [Verify a TEESTA release](/guides/signing-and-verification/#verify-a-teesta-release). |
+| `teesta-demo-sev-snp.tar.gz` | A signed `sev-snp` image that the release workflow builds without a payload. Use it to try `teesta verify` without building; see [Verify the demo image of a release](/guides/signing-and-verification/#verify-the-demo-image-of-a-release). |
+
+### The guest tool on macOS and on other architectures
+
+The targets `tdx`, `sev-snp`, `cvm`, `nitro`, `nitro-emu` and `cca-emu` package a Linux `teesta` binary into their images as the guest tool. On Linux, the build uses the installed binary when its architecture is that of the guest. On macOS, or for a guest of another architecture, also download `teesta-linux-amd64`, or `teesta-linux-arm64` for `cca-emu`, verify it in the same way, and pass it to the build with `--guest-tool`. [The guest tool](/start/quick-start/#the-guest-tool) shows the command.
+
+### Install a specific release
+
+The regular expression in step 2 accepts the release workflow at any tag that starts with `v`. To install one specific release, name its tag in both places:
+
+- Download from `https://github.com/shore-technologies/teesta/releases/download/<tag>/` instead of `releases/latest/download/`.
+- Replace `--certificate-identity-regexp` and its value with `--certificate-identity 'https://github.com/shore-technologies/teesta/.github/workflows/release.yml@refs/tags/<tag>'`.
+
+In both, `<tag>` stands for the tag of the release as it appears on the [releases page](https://github.com/shore-technologies/teesta/releases).
+
+## Install with go install
+
+As an alternative, build and install the CLI with Go 1.26 or later:
+
+```sh
+CGO_ENABLED=0 go install github.com/shore-technologies/teesta/cmd/teesta@latest
+```
+
+`go install` puts the binary in the `bin` directory of your Go path, which must be on your `PATH`. To install one specific release, write its tag in place of `latest`.
+
+`CGO_ENABLED=0` produces a statically linked binary. On Linux, only a statically linked binary can be the [guest tool](/start/quick-start/#the-guest-tool) that a build packages into its image. With a dynamically linked binary, pass a Linux release binary with `--guest-tool`.
+
+## Tools that the CLI downloads
+
+Packer 1.16.3 and cosign 3.1.6 are pinned with official SHA-256 checksums for Linux and macOS on `amd64` and `arm64`. Image commands download Packer when they need it, and signing commands download cosign when they need it; each download is checked against its SHA-256. Neither tool nor Docker is bundled or installed globally. Every command validates its own prerequisites when it runs.
+
+The CLI keeps everything that it downloads or generates under `.tools/` in the directory where it runs:
+
+| Path | Content |
+| --- | --- |
+| `.tools/packer-<version>/packer` | The Packer binary. |
+| `.tools/cosign-<version>/cosign` | The cosign binary. |
+| `.tools/pipeline-<digest>/` | The materialised copy of the embedded pipeline. |
+| `.tools/packer.d/` | Packer configuration and plugins. |
+| `.tools/sigstore/` | The Sigstore trust data of cosign for the production instance. |
+| `.tools/sigstore-staging/`, `.tools/sigstore-private/` | The trust data for the staging instance and for a private instance; see [Sigstore instances](/guides/signing-and-verification/#sigstore-instances). |
+| `.tools/attestation/` | The caches of vendor collateral that `teesta verify --evidence` and `teesta attest inspect` fetch: under `amd/` the collateral of AMD for SEV-SNP evidence, and under `intel/` the collateral of Intel for TDX evidence, each also for the hardware report of Azure evidence; see [Runtime attestation](/guides/runtime-attestation/#vendor-collateral-and-tcb). Also the evidence files that `teesta launch` writes. |
+| `.tools/emulation/` | The evidence files that `teesta emulate` writes, and under `sev-snp/` and `tdx/` the test-only certificate chains of `teesta emulate` with their private keys; see [Emulating SEV-SNP and TDX](/guides/emulation/#the-test-chains). |
+
+Use `--tools-dir DIR` to choose another directory.
+
+The repository scripts that run images on AWS, on Google Cloud and on Azure are not part of the CLI. They keep the state files of their runs under `.tools/cloud/`; see [Run on AWS with the scripts of the repository](/guides/runtime-attestation/#run-on-aws-with-the-scripts-of-the-repository), [Run on Google Cloud with the script of the repository](/guides/runtime-attestation/#run-on-google-cloud-with-the-script-of-the-repository) and [Run on Azure with the script of the repository](/guides/runtime-attestation/#run-on-azure-with-the-script-of-the-repository).
+
+To use tools that are already installed, pass their executables:
+
+- `teesta build <target> --packer packer` uses a system-installed Packer.
+- The signing commands accept `--cosign PATH` to use an installed cosign. The executable must report the version that `--cosign-version` names, which is the pinned version by default.
+
+Other versions, selected with `--packer-version` or `--cosign-version`, require an explicit checksum in the `PACKER_SHA256` or `COSIGN_SHA256` environment variable.
+
+<Aside>
+
+The cosign that the CLI downloads signs and verifies build output. It cannot vouch for the `teesta` binary that downloaded it, which is why the installation steps use a cosign that you installed yourself.
+
+</Aside>
+
+## Builder images
+
+Every family has its own builder image, `tee-builder-<family>`. The image is provisioned by `extensions/<family>/builder.sh` on the base image that `extensions/<family>/builder.pkrvars.hcl` names.
+
+`teesta build` builds the builder image of the target's family when the image is missing. To build it explicitly, run `teesta builder <target>`, or `teesta builder --family <family>` when there is no corresponding target.
+
+## Next step
+
+[Quick start](/start/quick-start/) builds a first image.

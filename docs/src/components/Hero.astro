@@ -1,0 +1,117 @@
+---
+// Replaces Starlight's default hero through the `components` option in
+// astro.config.mjs. Starlight renders the hero on a page that sets `hero` in
+// its frontmatter, which is the landing page.
+//
+// The name, the tagline, the image and the actions come from the `hero`
+// frontmatter of the page. The lead paragraph is the description of the page.
+// As in the site title, the first three letters of the name, TEE, take the
+// accent colour.
+import { LinkButton } from '@astrojs/starlight/components';
+
+const { data } = Astro.locals.starlightRoute.entry;
+const { title = data.title, tagline, image, actions = [] } = data.hero ?? {};
+const emphasis = title.slice(0, 3);
+const rest = title.slice(3);
+const mark = image && 'file' in image ? image.file : undefined;
+---
+
+<div class="hero">
+	{
+		mark && (
+			<img
+				class="mark"
+				src={mark.src}
+				width={mark.width}
+				height={mark.height}
+				alt={image?.alt ?? ''}
+				fetchpriority="high"
+				decoding="async"
+			/>
+		)
+	}
+	<div class="copy sl-flex">
+		<h1 id="_top" data-page-title translate="no"><span class="emphasis">{emphasis}</span>{rest}</h1>
+		{tagline && <p class="tagline">{tagline}</p>}
+		{data.description && <p class="lead">{data.description}</p>}
+		{
+			actions.length > 0 && (
+				<div class="actions sl-flex">
+					{actions.map(
+						({ attrs: { class: className, ...attrs } = {}, icon, link: href, text, variant }) => (
+							<LinkButton {href} {variant} icon={icon?.name} class:list={[className]} {...attrs}>
+								{text}
+								{icon?.html && <Fragment set:html={icon.html} />}
+							</LinkButton>
+						)
+					)}
+				</div>
+			)
+		}
+	</div>
+</div>
+
+<style>
+	.hero {
+		display: grid;
+		grid-template-columns: 100%;
+		align-items: center;
+		gap: 1.5rem;
+		padding-block: 0.5rem 1rem;
+	}
+
+	.mark {
+		width: min(42%, 10rem);
+		height: auto;
+	}
+
+	.copy {
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 1rem;
+	}
+
+	h1 {
+		font-size: clamp(3.25rem, 1.75rem + 7vw, 6rem);
+		font-weight: 800;
+		letter-spacing: 0.04em;
+		line-height: 1;
+		color: var(--sl-color-white);
+	}
+
+	.emphasis {
+		color: var(--teesta-title-accent, var(--sl-color-text-accent));
+	}
+
+	.tagline {
+		font-size: clamp(var(--sl-text-xl), 0.9rem + 1.5vw, var(--sl-text-3xl));
+		font-weight: 600;
+		line-height: var(--sl-line-height-headings);
+		color: var(--sl-color-text-accent);
+	}
+
+	.lead {
+		max-width: 38rem;
+		font-size: var(--sl-text-lg);
+		color: var(--sl-color-gray-2);
+	}
+
+	.actions {
+		flex-wrap: wrap;
+		gap: 1rem 1.5rem;
+		margin-top: 0.5rem;
+	}
+
+	@media (min-width: 50rem) {
+		.hero {
+			grid-template-columns: minmax(0, 1fr) auto;
+			gap: 3rem;
+			padding-block: clamp(1.5rem, 6vmin, 4rem) 2rem;
+		}
+
+		.mark {
+			order: 2;
+			width: clamp(13rem, 26vw, 20rem);
+		}
+	}
+</style>

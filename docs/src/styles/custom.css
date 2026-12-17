@@ -1,0 +1,58 @@
+/*
+ * TEESTA theme for Starlight.
+ *
+ * The colours are taken from the logo (docs/assets/logo.svg): the teal of the
+ * seed coat for the accent, and the gold of the kernel for one small detail.
+ * Contrast ratios below are WCAG 2 ratios against Starlight's default greys.
+ */
+:root {
+	--teesta-teal-dark: #17524f;
+	--teesta-teal: #288c80;
+	--teesta-teal-light: #58c2a9;
+	--teesta-gold-deep: #dfbc6a;
+}
+
+/* Dark theme. Links and accent text use the light teal: 8.2:1 on the page, 7.0:1 on the navigation bar. */
+:root {
+	--sl-color-accent-low: var(--teesta-teal-dark);
+	--sl-color-accent: var(--teesta-teal);
+	--sl-color-accent-high: var(--teesta-teal-light);
+	/* Text on accent backgrounds, such as the current sidebar item. The dark teal reaches only 4.1:1 on the light teal; the page background reaches 8.2:1. */
+	--sl-color-text-invert: var(--sl-color-black);
+	--teesta-title-accent: var(--teesta-teal-light);
+}
+
+/* Light theme. The base teal reaches only 4.1:1 on white, so links and accent text use the dark teal: 8.9:1 on the page, 8.3:1 on the navigation bar. */
+:root[data-theme='light'] {
+	/* A quarter of the light teal over white, for backgrounds behind dark text. */
+	--sl-color-accent-low: #d5f0ea;
+	--sl-color-accent: var(--teesta-teal);
+	--sl-color-accent-high: var(--teesta-teal-dark);
+	--sl-color-text-accent: var(--sl-color-accent-high);
+	--sl-color-bg-accent: var(--sl-color-accent-high);
+	/* The site title is large bold text, for which the base teal is sufficient: 3.8:1 on the navigation bar. */
+	--teesta-title-accent: var(--teesta-teal);
+}
+
+/*
+ * Landing page. Starlight sets data-has-hero on the root element of a page
+ * that has a hero. The page is wider than a text column, so running text is
+ * limited to a readable measure and the sections are set further apart.
+ */
+[data-has-hero] .sl-markdown-content > :is(p, ul, ol):not(.sl-steps),
+[data-has-hero] .sl-markdown-content > .sl-steps > li > p {
+	max-width: 46rem;
+}
+[data-has-hero] .sl-markdown-content > .sl-heading-wrapper.level-h2 {
+	margin-top: 4rem;
+}
+
+/* Card icons alternate between the teal of the seed coat and the gold of the kernel. */
+article.card {
+	--sl-card-border: var(--sl-color-accent);
+	--sl-card-bg: var(--sl-color-accent-low);
+}
+article.card:nth-child(even) {
+	--sl-card-border: var(--teesta-gold-deep);
+	--sl-card-bg: var(--sl-color-orange-low);
+}

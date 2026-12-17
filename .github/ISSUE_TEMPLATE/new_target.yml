@@ -1,0 +1,39 @@
+name: New target
+description: Propose support for a new image target or platform.
+title: "[Target]: "
+body:
+  - type: input
+    id: target
+    attributes:
+      label: Proposed target name
+      placeholder: new-platform
+    validations:
+      required: true
+  - type: textarea
+    id: platform
+    attributes:
+      label: Platform and family
+      description: Identify the hardware or emulator and the relevant TEE family, if known.
+    validations:
+      required: true
+  - type: textarea
+    id: payload
+    attributes:
+      label: Payload and build requirements
+      description: Describe the payload type, required tools, and any source or license constraints.
+    validations:
+      required: true
+  - type: textarea
+    id: artifacts
+    attributes:
+      label: Expected artifacts and measurements
+      description: List the expected output files and measurements, including values that cannot be computed offline.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation and usage
+      description: Explain how the image can be tested, booted, or deployed and whether hardware is required.
+    validations:
+      required: true

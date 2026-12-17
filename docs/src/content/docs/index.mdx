@@ -1,0 +1,374 @@
+---
+title: TEESTA
+description: TEESTA builds images for trusted execution environments with Packer and Docker. The teesta CLI records the digests of the inputs and the measurements that a verifier should expect, signs and verifies the output with upstream cosign, and verifies attestation evidence of a running guest, realm, enclave or cloud instance against the signed build.
+template: splash
+head:
+  - tag: title
+    content: TEESTA — trusted execution images, built with care
+hero:
+  title: TEESTA
+  tagline: trusted execution images, built with care
+  image:
+    alt: The TEESTA mark. A teal seed sits split open on a mound of dark soil, and a seedling with two leaves grows from its cream kernel.
+    file: ../../../assets/logo.svg
+  actions:
+    - text: Get started
+      link: /start/installation/
+      icon: right-arrow
+    - text: View on GitHub
+      link: https://github.com/shore-technologies/teesta
+      icon: external
+      variant: minimal
+---
+
+import { Aside, CardGrid, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import Feature from '../../components/Feature.astro';
+import FeatureGrid from '../../components/FeatureGrid.astro';
+import Split from '../../components/Split.astro';
+import Terminal from '../../components/Terminal.astro';
+import eject from '../../../assets/renders/eject.png';
+import intro from '../../../assets/renders/intro.png';
+import introMp4 from '../../../assets/renders/intro.mp4';
+import introWebm from '../../../assets/renders/intro.webm';
+import list from '../../../assets/renders/list.png';
+import record from '../../../assets/renders/record.png';
+
+The CLI is one binary for Linux and macOS. Download the latest release, here for Linux on x86-64, then [verify the download with cosign and put it on your `PATH`](/start/installation/#install-the-release-binary).
+
+```sh
+curl -fsSLO https://github.com/shore-technologies/teesta/releases/latest/download/teesta-linux-amd64
+```
+
+<Terminal
+	title="teesta help"
+	image={intro}
+	mp4={introMp4}
+	webm={introWebm}
+	center
+	alt="A terminal recording of the command teesta help. A pixel-art seed drops onto a mound of soil, splits open and grows a seedling with two leaves. Next to it stand the name TEESTA, with the letters TEE in teal, and the tagline. Below, the usage line names the ten commands list, eject, builder, build, sign, verify, attest, emulate, launch and version, and each command has one line that says what it does. The option summaries follow: the general options, the build options, and the options for the pipeline, signing, verification, payload verification, runtime verification, the guest, the host and Sigstore."
+>
+	A recording of `teesta help`. Every terminal on this page comes from a [tape](https://github.com/shore-technologies/teesta/tree/main/docs/tapes) that runs the `teesta` binary. None of the output is typed by hand.
+</Terminal>
+
+## The first build needs no payload
+
+A build without `--payload` is a complete build. Its image only runs the guest tool, which is the `teesta` binary itself.
+
+```sh
+teesta build sev-snp
+```
+
+The targets `tdx`, `sev-snp`, `cvm` and `cca-emu` package the `teesta` binary into every image as the guest tool. When the guest boots, it runs the tool, then starts the payload if the image has one, and powers off. The tool collects attestation evidence from the TEE when a verifier asked for it; this works for AMD SEV-SNP, Intel TDX, Arm CCA, AWS Nitro Enclaves, Amazon EC2 instance attestation and Azure confidential VMs. The targets `nitro` and `nitro-emu` carry the tool in every enclave image as well. Built without a payload, their enclave image is the tool alone, which takes a request from the parent of the enclave over vsock and returns the evidence.
+
+The guest tool must be a statically linked Linux binary for the architecture of the guest, which is what the Linux release binaries are. On macOS, or for a guest of another architecture, the build stops and names the release binary to download and pass with `--guest-tool`. The [quick start](/start/quick-start/) goes through the build and its output.
+
+Every release also carries the result of this build. `teesta-demo-sev-snp.tar.gz` is a `sev-snp` image without a payload with its record, signed by the release workflow, so you can [verify a real output directory](/guides/signing-and-verification/#verify-the-demo-image-of-a-release) before you build one.
+
+## What a build leaves behind
+
+The image is half of the result. The other half is a record of what went into the image and of what a verifier should expect to see when the image runs. A build writes both to `output/<target>/`.
+
+<Split>
+<div>
+
+<FileTree>
+
+- output/
+  - tdx/
+    - guest.efi
+    - vmlinuz
+    - initrd.cpio.gz
+    - cmdline.txt
+    - firmware.fd
+    - launch.json
+    - **SHA256SUMS**
+    - **manifest.json**
+    - **measurements.json**
+    - **provenance.json**
+    - SHA256SUMS.sigstore.json
+    - provenance.sigstore.json
+    - payload.sigstore.json (when the binary payload was verified)
+
+</FileTree>
+
+</div>
+<div>
+
+- **`SHA256SUMS`** lists the SHA-256 digests of the artifacts, `manifest.json`, `measurements.json` and the copied payload bundle when one was verified. It is the file that you sign.
+- **`manifest.json`** names the target, the family and the payload. It lists every input with its digest, the versions of the tools, and the digest and size of every artifact.
+- **`measurements.json`** has one entry for each measurement that the target declares. An entry is either computed, with a value, an algorithm and a method, or not computed, with a reason. The pipeline never puts a placeholder where a value is missing.
+- **`provenance.json`** binds the checksum file, manifest inputs, artifacts and expected measurements in an in-toto SLSA provenance statement.
+
+</div>
+</Split>
+
+<Terminal
+	title="output/tdx"
+	image={record}
+	center
+	wide
+	alt="A terminal screenshot with three commands. The command cat prints SHA256SUMS, which has one digest each for guest.efi, vmlinuz, initrd.cpio.gz, cmdline.txt, firmware.fd, launch.json, measurements.json and manifest.json. The command head prints the start of measurements.json, where MRTD has the status computed with a SHA-384 value and RTMR0 has the status not-computed with a reason. The command grep prints the kernel input from manifest.json with its SHA-256 digest and the reference vmlinuz-6.8.0-155-generic."
+>
+	The three files are a [fixture](https://github.com/shore-technologies/teesta/tree/main/docs/tapes/fixtures): the record of a real `tdx` build without a payload. The digests depend on the `teesta` binary that the build packaged as the guest tool, so expect other values in your build.
+</Terminal>
+
+The following entries are from the `measurements.json` of a `tdx` build without a payload. `RTMR0` depends on the host, so the build says so instead of guessing. The value of `RTMR1` depends on the image, so expect another value in your build.
+
+```json title="output/tdx/measurements.json"
+"RTMR0": {
+  "reason": "depends on the TD configuration chosen by the host (TD HOB, ACPI tables, boot variables), not on the image alone",
+  "status": "not-computed"
+},
+"RTMR1": {
+  "algorithm": "sha384",
+  "method": "tdx-measure-cli 0.1.0 --runtime-only: QEMU direct boot of vmlinuz, initrd.cpio.gz and cmdline.txt with more than 2.75 GiB of guest memory",
+  "status": "computed",
+  "value": "0ef64b4b2bf34a47e6ef123ff83d83579f3ce2ecae076c4af791c142fbfb95c4b0e03b3aa49c0a69bbe2cceae91fb8d1"
+},
+```
+
+<Aside type="caution" title="The offline values are not checked against hardware">
+
+The measurements are expected values that are computed offline, during the build. They have not been compared with evidence from TDX, SEV-SNP or CCA hardware, or with the evidence of a cloud service.
+
+</Aside>
+
+[Build output](/reference/build-output/) describes the files, and [Measurements](/reference/measurements/) explains what is computed for each family.
+
+## Supported targets
+
+A target is a data file, and a family is the staged pipeline that builds it. The binary contains eight targets in six families, and `teesta list` prints them.
+
+<Split>
+
+<Terminal
+	title="teesta list"
+	image={list}
+	alt="A terminal screenshot of the command teesta list. It prints eight targets with their families: cca-emu in cca, cvm in cvm, nitro and nitro-emu in nitro, sev-snp in sev, tdx in tdx, and trusty-imx95 and trusty-qemu in trusty. The line of cvm also names its services: aws-ec2, aws-snp, gcp-tdx, gcp-snp, azure-snp and azure-tdx."
+>
+	The `cvm` target builds one disk for six cloud services, and its line names them.
+</Terminal>
+
+<div>
+
+The payload is the application that goes into the enclave, TD, realm or firmware. It is an input of the build: a local directory, a container image or a prebuilt binary.
+
+Every build runs in the builder image of its family, in Docker. The CLI downloads Packer and cosign at pinned versions and verifies their SHA-256 before it uses them.
+
+The [targets reference](/reference/targets/) lists the output of each target and its limitations.
+
+</div>
+
+</Split>
+
+<FeatureGrid>
+	<Feature title="Intel TDX" names={['tdx']}>
+		A guest as a unified kernel image, with the kernel, the initramfs and the command line for direct kernel boot, and the firmware and the launch parameters that define its measurements. The record has the expected MRTD, RTMR1 and RTMR2. [Family notes](/reference/families/#tdx-and-sev)
+	</Feature>
+	<Feature title="AMD SEV-SNP" names={['sev-snp']}>
+		A guest for direct kernel boot, with the firmware and the launch parameters that define its measurement. The record has the SNP launch digest for the given firmware, vCPU count and vCPU type. [Family notes](/reference/families/#tdx-and-sev)
+	</Feature>
+	<Feature
+		title="AWS Nitro Enclaves"
+		names={['nitro', 'nitro-emu']}
+		limitation="No enclave has been run on AWS. The nitro-emu target is development tooling: its attestation documents are unsigned and not rooted in real hardware."
+	>
+		An enclave image file that is built with `nitro-cli`, with PCR0, PCR1 and PCR2 in the record. The enclave returns its attestation document over vsock, and `teesta verify` compares the PCRs with the record. `nitro-emu` adds helpers that boot the image under QEMU. [Family notes](/reference/families/#nitro)
+	</Feature>
+	<Feature
+		title="Arm CCA"
+		names={['cca-emu']}
+		limitation="The cca-emu target is development tooling. Its attestation evidence is not rooted in real hardware, and the realm initial measurement is not computed."
+	>
+		The Arm CCA stack for QEMU, which is TF-A, TF-RMM, a host kernel and kvmtool, with the payload in a realm. [Family notes](/reference/families/#cca)
+	</Feature>
+	<Feature
+		title="Cloud confidential VMs"
+		names={['cvm']}
+		limitation="No cvm image has been run on AWS, Google Cloud or Azure. The CLI registers no image and launches no instance. Of the six services, teesta verify can check the image for Amazon EC2 instance attestation and for the two Azure services, and none of this has been confirmed on an instance. A verdict for an Azure service compares the measurement of Microsoft's paravisor with nothing unless the verifier supplies a reference. The evidence of the other three services can be inspected at platform level only."
+	>
+		One disk image for the VM-type services of AWS, Google Cloud and Azure, in the disk format that each of them takes. The record has reference measurements for each service and states what ties the image to the evidence of that service. [The cvm target and its services](/reference/cvm/)
+	</Feature>
+	<Feature
+		title="Trusty"
+		names={['trusty-qemu', 'trusty-imx95']}
+		limitation="The trusty-imx95 target signs the app with NXP's published development key 0. That key is public and is not suitable for production signing."
+	>
+		Trusty firmware with a built-in app for QEMU, or a loadable app for `generic-arm64`. [Family notes](/reference/families/#trusty)
+	</Feature>
+	<Feature title="Your own family" names={['--extension DIR']}>
+		A family can live in your repository and be passed to the CLI. The [teesta-witness](https://github.com/shore-technologies/teesta-witness) repository builds the Armored Witness firmware that way. [Family extensions](/guides/extensions/#family-extensions)
+	</Feature>
+</FeatureGrid>
+
+## Sign, then verify
+
+TEESTA uses upstream `cosign` for both the checksum signature and the SLSA provenance attestation. The signed statement ties the manifest inputs and output digests to the expected measurements.
+
+<Steps>
+
+1. **Sign the output and attest its provenance.** Sign as part of the build, or sign an output directory that already exists. cosign writes `SHA256SUMS.sigstore.json` and `provenance.sigstore.json` in the same directory.
+
+   ```sh
+   teesta build tdx --payload ./payload --sign
+   teesta sign output/tdx
+   ```
+
+2. **Verify the chain.** `teesta verify` checks the checksum signature and provenance attestation against the required certificate identity and OIDC issuer, then checks the statement, manifest, inputs, measurements and every file listed in `SHA256SUMS`.
+
+   ```sh
+   teesta verify output/tdx \
+     --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+     --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+   ```
+
+3. **Check a prebuilt payload before it is packed.** With `--verify-payload`, the build verifies the binary's cosign bundle before Packer starts, copies that bundle into the output and records the payload signer and digest in provenance. Pass `--payload FILE` to `teesta verify` to re-verify the original binary and bundle after the build.
+
+   ```sh
+   teesta build tdx --payload ./app.bin --payload-kind binary --verify-payload \
+     --certificate-identity 'https://github.com/owner/app/.github/workflows/release.yml@refs/tags/v1.2.3' \
+     --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+   ```
+
+4. **Test against another Sigstore instance.** `--sigstore-instance staging` selects Sigstore's public staging instance, which exists for testing. A verification against the production instance rejects a bundle that was signed on staging, so name the instance for both commands. For private end-to-end testing, use the [local Sigstore stack](/guides/private-sigstore/).
+
+   ```sh
+   teesta sign output/tdx --sigstore-instance staging
+   teesta verify output/tdx --sigstore-instance staging \
+     --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+     --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+   ```
+
+5. **Check a running guest against the build.** For an AMD SEV-SNP guest, write a request disk with a fresh nonce, attach it to the guest, and take the evidence that the guest tool prints from the console. `teesta verify --evidence` first verifies the build chain and then checks the report of the guest: its certificate chain, its signature, the nonce and the launch digest that the build recorded. On an AMD SEV-SNP host, `teesta launch` runs the guest with the request disk. [Runtime attestation](/guides/runtime-attestation/) has the procedure, also for an Intel TDX guest, whose quote reports MRTD and the runtime measurement registers, for an Arm CCA realm, for an AWS Nitro Enclave, which gets its request over vsock, for Amazon EC2 instance attestation, and for an Azure confidential VM, whose virtual TPM reports the PCRs. [What is attested where](/reference/attestation-overview/) has one table for every target and service.
+
+   ```sh
+   nonce=$(openssl rand -hex 32)
+   teesta attest request --nonce "$nonce" --out request.img
+   teesta verify output/sev-snp \
+     --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+     --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+     --evidence console.log --nonce "$nonce"
+   ```
+
+6. **Try the evidence path without hardware.** `teesta emulate` boots a `sev-snp` or a `tdx` image under QEMU outside a TEE and answers the report requests of the guest with SEV-SNP reports or TD quotes that a test-only certificate chain signs. The request, the collection in the guest and the verification then run on a machine without TEE hardware. Nothing measures the guest, so the verdict says `NOT rooted in hardware: emulation` and proves nothing about a security processor or a TDX module. [Emulating SEV-SNP and TDX](/guides/emulation/) explains what such a run shows.
+
+   ```sh
+   teesta emulate sev-snp
+   teesta attest inspect .tools/emulation/sev-snp-evidence.json \
+     --emulation-root .tools/emulation/sev-snp/root.pem
+   ```
+
+</Steps>
+
+<Aside type="caution" title="Signing records are public and permanent">
+
+Signing and attesting with cosign writes permanent, publicly readable Rekor entries. In addition to signer identity and digests, the provenance entry includes target and family names, input digests, tool versions, expected measurements, setting names and a settings digest. TEESTA omits raw settings values and local payload paths; do not include secrets in other signed inputs. This is also true of staging. When entries must not be public, use a private Sigstore instance with `--trusted-root` and `--signing-config`.
+
+</Aside>
+
+<Aside type="caution" title="Runtime evidence has not been checked on hardware">
+
+Evidence collection and appraisal exist for six evidence types: AMD SEV-SNP, Intel TDX, Arm CCA, AWS Nitro Enclaves, Amazon EC2 instance attestation through NitroTPM, and Azure confidential VMs through their virtual TPM. The SEV-SNP path and the TDX path have been tested with test certificate chains and under `teesta emulate`, not on hardware: nothing has run in a TDX guest, and `teesta launch` has not been run on an SEV-SNP host or on a TDX host. No genuine TD quote has passed the TCB status evaluation in the tests of TEESTA. A verdict for Arm CCA evidence is never rooted in hardware. Nothing has been run on AWS, on Google Cloud or on Azure: no enclave, no instance, and none of the scripts of the repository that run images there. No `cvm` image has been run on a cloud service. Of its six services, `teesta verify` can check the image for `aws-ec2`, `azure-snp` and `azure-tdx`, and a verdict for an Azure service compares the measurement of Microsoft's paravisor with nothing unless the verifier supplies a reference; see [its limits](/reference/cvm/#limits). The guest only produces evidence; the comparison with the signed build happens in `teesta verify`, outside the guest. [What is attested where](/reference/attestation-overview/#what-has-been-validated) states what has been validated for each target and service.
+
+</Aside>
+
+[Signing and verification with cosign](/guides/signing-and-verification/) has the details, and [CI with GitHub Actions](/guides/github-actions/) shows the same steps in a workflow.
+
+## Customise without a fork
+
+The shipped pipelines are a starting point. There are three ways to change a build, from the smallest to the largest.
+
+<FeatureGrid>
+	<Feature title="Add-on extension">
+		A directory with hooks adds files, initialisation, build tools or a stage to a shipped family. The digest of the directory is recorded as an input in `manifest.json`. [Add-on extensions](/guides/extensions/#add-on-extensions)
+	</Feature>
+	<Feature title="Family extension">
+		A directory with its own builder, stages and targets supplies a complete build pipeline, new or as a replacement. [Family extensions](/guides/extensions/#family-extensions)
+	</Feature>
+	<Feature title="Eject">
+		`teesta eject` exports the pipeline that is embedded in the binary. The export is a full copy, so the project that ejects keeps it current. [Ejecting the pipeline](/guides/ejecting-the-pipeline/)
+	</Feature>
+</FeatureGrid>
+
+```sh
+teesta build tdx --payload ./payload --extension ./my-extension
+teesta build tdx --payload ./payload --pipeline-dir teesta-pipeline
+```
+
+<Terminal
+	title="teesta eject"
+	image={eject}
+	center
+	wide
+	alt="A terminal screenshot. The command teesta eject reports that the pipeline was exported to the directory teesta-pipeline and that the option --pipeline-dir builds from it. The command ls then shows the directories examples, extensions, packer and scripts in the export, and below extensions the file README.md and the families cca, cvm, nitro, sev, tdx and trusty."
+>
+	The exported pipeline has the Packer templates, the six families, the shared scripts and an example extension.
+</Terminal>
+
+<Aside type="caution">
+
+Extension code runs as part of your build. Only use extension directories that you trust.
+
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+	<LinkCard
+		title="Installation"
+		description="Download the release binary, verify it and set up the tools."
+		href="/start/installation/"
+	/>
+	<LinkCard
+		title="Quick start"
+		description="Build a first image and read its record."
+		href="/start/quick-start/"
+	/>
+	<LinkCard
+		title="Using the CLI in a project"
+		description="Payloads, settings, mounts, caches and builder images."
+		href="/guides/cli-in-a-project/"
+	/>
+	<LinkCard
+		title="CI with GitHub Actions"
+		description="Install the CLI in a job, build, sign and verify."
+		href="/guides/github-actions/"
+	/>
+	<LinkCard
+		title="Runtime attestation"
+		description="Request evidence from a running guest and verify it against a signed build."
+		href="/guides/runtime-attestation/"
+	/>
+	<LinkCard
+		title="Emulating SEV-SNP and TDX"
+		description="Run the evidence path under QEMU, without TEE hardware and without a hardware root."
+		href="/guides/emulation/"
+	/>
+	<LinkCard
+		title="Private Sigstore testing"
+		description="Run the end-to-end chain against an isolated upstream test stack."
+		href="/guides/private-sigstore/"
+	/>
+	<LinkCard
+		title="Targets"
+		description="The built-in targets, their output and their limitations."
+		href="/reference/targets/"
+	/>
+	<LinkCard
+		title="The cvm target and its services"
+		description="One disk image for AWS, Google Cloud and Azure, what each service can attest, and the limits."
+		href="/reference/cvm/"
+	/>
+	<LinkCard
+		title="What is attested where"
+		description="One table for every target and service: the evidence, who signs it, what ties it to the image, and what has been validated."
+		href="/reference/attestation-overview/"
+	/>
+	<LinkCard
+		title="CLI reference"
+		description="Every command, option and environment variable."
+		href="/reference/cli/"
+	/>
+</CardGrid>
+
+TEESTA is released under the MIT License and is developed on [GitHub](https://github.com/shore-technologies/teesta). The name joins TEE with _testa_, the protective outer coat of a seed. The seedling in the logo took the hint.

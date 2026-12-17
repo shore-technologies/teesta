@@ -1,0 +1,394 @@
+---
+title: The cvm target and its services
+description: What the cvm target builds, its disk formats for AWS, Google Cloud and Azure, the services and their image links, the measurements of each service, services.json, verification with --service, the local boot test and the limits.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The `cvm` target of the `cvm` family builds one portable disk image of a confidential VM for the VM-type services of AWS, Google Cloud and Azure. One build writes one disk, the disk formats that the selected services take, the reference measurements that the evidence of each service can report for the image, and `services.json`, which describes each service.
+
+<Aside type="caution" title="No cvm image has been run on a cloud service">
+
+No `cvm` image has been registered or run on AWS, Google Cloud or Azure. What this page says about the services comes from the documentation and the tools of the providers, not from a run. Of the six services, `teesta verify --evidence` can pass for `aws-ec2`, `azure-snp` and `azure-tdx`, and that has not been confirmed on an instance. A verdict for an Azure service compares the measurement of Microsoft's paravisor with nothing unless the verifier supplies a reference. The evidence of `aws-snp`, `gcp-snp` and `gcp-tdx` can be inspected at platform level; see [Limits](#limits).
+
+</Aside>
+
+## What the target builds
+
+The guest runs entirely from the initramfs inside a unified kernel image (UKI). The disk therefore has one partition: an EFI system partition that holds the UKI as `EFI/BOOT/BOOTX64.EFI`. The firmware of a service loads that file, and the kernel starts the generated `/init` of the initramfs. [What the guest does at boot](/reference/families/#what-the-guest-does-at-boot) describes `/init`.
+
+A service is one way to run the disk: a confidential VM offering of a provider, with the evidence type that it issues and the registers that tie the image to that evidence. The target has six services, and `teesta list` prints them:
+
+```text
+cvm            cvm  services: aws-ec2 aws-snp gcp-tdx gcp-snp azure-snp azure-tdx
+```
+
+## Build
+
+```sh
+teesta build cvm
+teesta build cvm --payload ./guest-root
+teesta build cvm --service aws-ec2 --service azure-snp
+```
+
+`--service NAME` selects a service and may be repeated. Without the option, the build covers every service. A build for some services writes only the disk formats of those services, records only their measurements and lists only them in `services.json`. The order of the options does not matter.
+
+These uses of `--service` are usage errors with exit status `2`:
+
+- A service that the target does not have.
+- The same service twice.
+- `--service` for a target without services.
+- `--service` together with `--setting services=...`.
+
+The image carries the `teesta` [guest tool](/reference/families/#the-guest-tool) under the same rules as `sev-snp`: the tool must be a statically linked Linux binary for `amd64`, such as the release asset `teesta-linux-amd64`. The payload is a guest filesystem and is optional. Without a payload, the image only runs the guest tool.
+
+`--sign` signs the output like that of every other target. One signed provenance statement covers the disk, every disk format, `services.json` and the measurements of every service.
+
+## Output files
+
+The sizes are those of a build without a payload.
+
+| File | Size | Content |
+| --- | --- | --- |
+| `disk.raw` | 1 GiB, sparse, with about 22 MB of data | The disk image. AWS takes it as it is. |
+| `disk.vhd` | 1 GiB and 512 bytes | The disk as a fixed-size VHD, for Azure. Written only when an Azure service is selected. |
+| `disk.raw.tar.gz` | 21.8 MB | The disk in a compressed tar archive, for Google Cloud. Written only when a Google Cloud service is selected. |
+| `guest.efi` | 22.0 MB | The unified kernel image that the disk boots. |
+| `vmlinuz`, `initrd.cpio.gz`, `cmdline.txt` | 15.1 MB, 6.8 MB, 26 bytes | The kernel, the initramfs and the kernel command line that the UKI contains. |
+| `firmware.fd` | 4 MiB | A UEFI firmware for the [local boot test](#local-boot-test) only. It is part of no measurement. |
+| `launch.json` | | The parameters of the local boot test. |
+| `services.json` | | The [service profiles](#servicesjson) of the build. |
+
+The build also writes `manifest.json`, `measurements.json`, `SHA256SUMS` and `provenance.json`, like every target; see [Build output](/reference/build-output/). `SHA256SUMS` lists every file of the table. The whole directory takes about 112 MiB on disk.
+
+## The disk and its formats
+
+`disk.raw` is a GPT disk with one EFI system partition, formatted as FAT32. The partition starts at 1 MiB and holds one file, `EFI/BOOT/BOOTX64.EFI`, which is a copy of `guest.efi`.
+
+The size of the disk is a whole number of GiB. The setting `disk_size_mib` sets it; the default is `1024`, and the value must be a multiple of 1024.
+
+| File | Format |
+| --- | --- |
+| `disk.raw` | The raw disk. |
+| `disk.vhd` | A fixed-size VHD: the raw disk followed by a footer of 512 bytes. |
+| `disk.raw.tar.gz` | `disk.raw` in a gzip-compressed tar archive in the old GNU format. |
+
+The same inputs give byte-identical files. The identifiers of the GPT, of the partition and of the file system are fixed, and so are the time stamps of the file system. The footer of the VHD holds no build time, and the tar archive holds neither the time nor the owner of the build. Two builds from the same inputs produced the same `disk.raw`, `disk.vhd` and `disk.raw.tar.gz`.
+
+The digests depend on the `teesta` binary that the build packaged as the guest tool. Build with the same binary, or pass the same one with `--guest-tool`, to get the same disk.
+
+## Services and image links
+
+A cloud VM is started by the hypervisor of the provider with the firmware of the provider, and boots from a disk. The hardware report of such a VM, which is the SEV-SNP launch measurement or the TDX `MRTD`, therefore describes that firmware and not the disk. What boots after the firmware is recorded elsewhere, and where depends on the service. The image link of a service states what ties the image to the evidence of the service.
+
+| Service | Runs on | Evidence | Image link | Measurements | Depends on |
+| --- | --- | --- | --- | --- | --- |
+| `aws-ec2` | Amazon EC2 instance attestation with NitroTPM | `nitrotpm` | `measured` | `aws-ec2.PCR4`, `aws-ec2.PCR12` | AWS Nitro |
+| `aws-snp` | Amazon EC2 with AMD SEV-SNP | `sev-snp` | `none` | `aws-snp.MEASUREMENT`, not computed | AMD, AWS firmware |
+| `gcp-tdx` | Google Cloud with Intel TDX | `tdx` | `none` | `gcp-tdx.MRTD`, `gcp-tdx.RTMR1`, `gcp-tdx.RTMR2`, not computed | Intel, Google firmware |
+| `gcp-snp` | Google Cloud with AMD SEV-SNP | `sev-snp` | `none` | `gcp-snp.MEASUREMENT`, not computed | AMD, Google firmware |
+| `azure-snp` | Azure confidential VMs with AMD SEV-SNP | `azure-vtpm` | `via-vtpm` | `azure-snp.PCR11`; `azure-snp.PARAVISOR`, not computed | AMD, Microsoft paravisor |
+| `azure-tdx` | Azure confidential VMs with Intel TDX | `azure-vtpm` | `via-vtpm` | `azure-tdx.PCR11`; `azure-tdx.PARAVISOR`, not computed | Intel, Microsoft paravisor |
+
+The image links have these meanings:
+
+| Image link | Meaning |
+| --- | --- |
+| `measured` | The evidence of the service reports registers that the image defines. On AWS, the firmware records the boot of the UKI in the NitroTPM, and AWS signs the attestation document. |
+| `via-vtpm` | The registers are those of a virtual TPM that runs inside the TEE of the guest, in the paravisor of Microsoft. The hardware report binds the key of that TPM, and it measures the paravisor, not the image. |
+| `none` | The evidence of the service describes the firmware of the provider only. For SEV-SNP on AWS and on Google Cloud, nothing in the report covers the image. For TDX on Google Cloud, the runtime registers of the TD quote record what boots after the firmware, but the build does not compute them. |
+
+The column "Depends on" names the parties that a verdict for the service rests on. `services.json` records them as `dependsOn`.
+
+What TEESTA can check differs from service to service:
+
+| Service | Evidence that the guest tool collects | What TEESTA can verify |
+| --- | --- | --- |
+| `aws-ec2` | The attestation document of the NitroTPM. | The image, with `teesta verify --service aws-ec2`: the AWS certificate chain, the signature, the nonce, and `aws-ec2.PCR4` and `aws-ec2.PCR12`. |
+| `aws-snp`, `gcp-snp` | An SEV-SNP report. | The platform only, with `teesta attest inspect`: the AMD certificate chain, the signature and the nonce. Nothing in the report covers the image. |
+| `gcp-tdx` | A TD quote. | The platform only, with `teesta attest inspect`: the Intel certificate chain, the signatures, the TCB status and the nonce. `MRTD` describes the firmware of Google, and the build does not compute `gcp-tdx.RTMR1` and `gcp-tdx.RTMR2`, so `teesta verify --service gcp-tdx` fails at `image-link`. |
+| `azure-snp`, `azure-tdx` | The report of the paravisor with the hardware report, and a quote of the virtual TPM over its PCRs. | The image, with `teesta verify --service azure-snp` or `--service azure-tdx`: the AMD or Intel certificate chain and the signature of the hardware report, the binding of the key of the virtual TPM, the quote, the nonce, and `PCR11`. The measurement of the paravisor is compared only with a reference that the verifier supplies; see [The paravisor of an Azure service](#the-paravisor-of-an-azure-service). |
+
+Every evidence type that a service names has a collector and an appraiser in TEESTA. None of these checks has been made with the evidence of an instance; see [Limits](#limits). [What is attested where](/reference/attestation-overview/) places the services next to the other targets.
+
+## Measurements of each service
+
+`measurements.json` names the measurements of this target `<service>.<register>`. A build for some services records only the measurements of those services.
+
+| Measurement | Status | Method |
+| --- | --- | --- |
+| `aws-ec2.PCR4`, `aws-ec2.PCR12` | Computed, SHA-384 | The tool `nitro-tpm-pcr-compute` of AWS computes both from `guest.efi`, for a UEFI boot of the image as the first boot application. Secure Boot is not considered. `PCR12` is all zeros for this image, because nothing extends it. |
+| `azure-snp.PCR11`, `azure-tdx.PCR11` | Computed, SHA-256 | The value that the stub of the UKI extends into PCR 11 for its sections, before any boot phase. The guest has no systemd, so no boot phase is measured afterwards. The build computes the value from the sections of `guest.efi` and checks it against `systemd-measure`. Both entries have the same value. |
+| `azure-snp.PARAVISOR`, `azure-tdx.PARAVISOR` | Not computed | The measurement of the hardware report on Azure is that of the paravisor of Microsoft, which runs the virtual TPM. The build has no reference value for it. |
+| `aws-snp.MEASUREMENT`, `gcp-snp.MEASUREMENT` | Not computed | The SEV-SNP launch measurement covers the firmware of the provider only. |
+| `gcp-tdx.MRTD` | Not computed | `MRTD` is the measurement of the firmware of Google. |
+| `gcp-tdx.RTMR1`, `gcp-tdx.RTMR2` | Not computed | The event log of the firmware of Google for a boot from disk has not been reproduced offline. |
+
+The following entries are from a build without a payload. The values depend on the `teesta` binary that the build packaged, so expect other values in your build.
+
+```json title="output/cvm/measurements.json" wrap
+"aws-ec2.PCR4": {
+  "algorithm": "sha384",
+  "method": "nitro-tpm-pcr-compute 1.2.0 --image guest.efi: UEFI boot of this image as the first boot application, Secure Boot not considered",
+  "status": "computed",
+  "value": "2b67f188bd2e8626900b0e64cac7220e0c6cc58c333f584ce4bc29655b452cb2eecdc3b42fc969b2368231566b7a0cc0"
+},
+"aws-snp.MEASUREMENT": {
+  "reason": "the SEV-SNP launch measurement on Amazon EC2 covers the firmware of AWS only; the image is loaded from the disk after it",
+  "status": "not-computed"
+},
+"azure-snp.PCR11": {
+  "algorithm": "sha256",
+  "method": "sections of guest.efi as its stub measures them, before any boot phase; checked against systemd 255 (255.4-1ubuntu8.19) calculate",
+  "status": "computed",
+  "value": "e9587144205ec61855d01b7f578246b5253e1813278f7f59113de2923ce8b133"
+},
+```
+
+The entry for the paravisor of an Azure service has no value:
+
+```json title="output/cvm/measurements.json" wrap
+"azure-snp.PARAVISOR": {
+  "reason": "the measurement of the hardware report on Azure is that of the paravisor of Microsoft, which runs the virtual TPM; the build has no reference value for it",
+  "status": "not-computed"
+},
+```
+
+The computed values are expected values. They have not been compared with the evidence of an instance; see [Limits](#limits).
+
+### The paravisor of an Azure service
+
+On an Azure confidential VM, the hardware report does not measure the image. It measures Microsoft's paravisor, which is the code that runs the virtual TPM. The image is tied to the evidence through `PCR11` of that virtual TPM, so the PCR value is worth what the code that runs the virtual TPM is worth.
+
+TEESTA has no reference value for Microsoft's paravisor. A verdict for `azure-snp` or `azure-tdx` therefore reports the measurement of the hardware report as `PARAVISOR` and compares it with nothing, unless the verifier supplies the expected value with `--reference azure-snp.PARAVISOR=HEX` or `--reference azure-tdx.PARAVISOR=HEX`. Without a reference, the verdict has the link `paravisor: not-checked`. Such a verdict proves that a genuine AMD or Intel TEE holds the key that signed the PCR values. It does not prove that the TEE runs Microsoft's paravisor. [Azure confidential VMs](/guides/runtime-attestation/#the-measurement-of-the-paravisor) shows the link and the command.
+
+## services.json
+
+`services.json` is listed in `SHA256SUMS`, so the signature of the build covers it. The file names the disk, the UKI and one profile for each selected service. The following excerpt shows the profile of `aws-ec2` and leaves out the other services.
+
+```json title="output/cvm/services.json"
+{
+  "disk": "disk.raw",
+  "services": {
+    "aws-ec2": {
+      "artifact": "disk.raw",
+      "dependsOn": [
+        "AWS Nitro"
+      ],
+      "evidence": "nitrotpm",
+      "format": "raw",
+      "imageLink": "measured",
+      "instance": {
+        "requires": [
+          "NitroTPM"
+        ]
+      },
+      "measurements": [
+        "aws-ec2.PCR4",
+        "aws-ec2.PCR12"
+      ],
+      "provider": "aws",
+      "register": {
+        "architecture": "x86_64",
+        "bootMode": "uefi",
+        "enaSupport": true,
+        "tpmSupport": "v2.0"
+      }
+    }
+  },
+  "uki": "guest.efi",
+  "version": 1
+}
+```
+
+| Field | Content |
+| --- | --- |
+| `provider` | The provider of the service: `aws`, `gcp` or `azure`. |
+| `evidence` | The evidence type that the service issues: `nitrotpm`, `sev-snp`, `tdx` or `azure-vtpm`. |
+| `hardware` | For the Azure services only: the TEE whose hardware report the evidence contains, `sev-snp` for `azure-snp` and `tdx` for `azure-tdx`. |
+| `imageLink` | The [image link](#services-and-image-links): `measured`, `via-vtpm` or `none`. |
+| `measurements` | The names of the measurements of the service in `measurements.json`. |
+| `dependsOn` | The parties that a verdict for the service rests on. |
+| `artifact`, `format` | The disk file to register with the provider and its format: `disk.raw` as `raw`, `disk.vhd` as `vhd-fixed`, or `disk.raw.tar.gz` as `raw-tar-gz`. |
+| `register` | The parameters for registering the image with the provider. |
+| `instance` | The requirements for an instance: `requires` lists the settings that the instance needs, and `families` lists instance families where the service is bound to some. |
+
+The values of `register` and `instance` are taken from the documentation of the providers. They have not been used to register an image or to start an instance.
+
+## Use the output with a provider
+
+The `teesta` CLI registers no image and launches no instance. It calls no cloud API and reads no cloud credentials. The output is a set of files. Register `disk.raw`, `disk.vhd` or `disk.raw.tar.gz` and start an instance with the tools of the provider, with the parameters that `services.json` states for the service.
+
+To request attestation evidence from an instance, write a request disk with `teesta attest request`, attach it to the instance as a second volume, and read the evidence from the serial console of the instance. [Request evidence](/guides/runtime-attestation/#request-evidence) describes the request disk. The guest tool waits up to the time of the setting `request_wait` for the request disk, because storage drivers that are loaded as kernel modules find their disks a moment after they are loaded.
+
+Name the evidence type of the service in the request with `--tee`. An Amazon EC2 instance with AMD SEV-SNP also has a NitroTPM, so a request without a name does not determine which evidence the guest collects:
+
+```sh
+teesta attest request --nonce "$NONCE" --tee nitrotpm --out request.img   # aws-ec2
+teesta attest request --nonce "$NONCE" --tee sev-snp --out request.img    # aws-snp, gcp-snp
+teesta attest request --nonce "$NONCE" --tee tdx --out request.img        # gcp-tdx
+teesta attest request --nonce "$NONCE" --tee azure-vtpm --out request.img # azure-snp, azure-tdx
+```
+
+The repository has shell scripts that do these steps for the six services. The scripts are not part of the CLI, they create billable resources, and they refuse to run without an explicit account, project or subscription, a region or zone, and a confirmation.
+
+| Script | Services | What it does |
+| --- | --- | --- |
+| `scripts/cloud/aws.sh` | `aws-ec2`, `aws-snp` | With the AWS command-line client, it imports `disk.raw` as an EBS snapshot, registers an AMI with the parameters of `services.json`, launches one instance with the request disk as its second volume, writes the serial console to a file and removes what it created. See [Run on AWS with the scripts of the repository](/guides/runtime-attestation/#run-on-aws-with-the-scripts-of-the-repository). |
+| `scripts/cloud/gcp.sh` | `gcp-tdx`, `gcp-snp` | With the `gcloud` command-line client, it uploads `disk.raw.tar.gz` to a storage bucket of the run, creates an image with the guest OS features of `services.json`, launches one Confidential VM instance with the request disk as its second disk, writes the output of the serial port to a file and removes what it created. See [Run on Google Cloud with the script of the repository](/guides/runtime-attestation/#run-on-google-cloud-with-the-script-of-the-repository). |
+| `scripts/cloud/azure.sh` | `azure-snp`, `azure-tdx` | With the `az` command-line client, it uploads `disk.vhd`, creates a Compute Gallery image version for confidential VMs from it, launches one confidential VM with the request disk as a data disk, writes the serial log to a file and removes what it created. Everything of a run lives in one resource group of its own. See [Run on Azure with the script of the repository](/guides/runtime-attestation/#run-on-azure-with-the-script-of-the-repository). |
+
+Neither the procedure nor a script has been run on a service.
+
+## Verify evidence of a service
+
+`teesta verify` takes the service whose evidence it is given with `--service`:
+
+```sh
+teesta verify cvm --service aws-ec2 --evidence console.log --nonce "$NONCE" \
+  --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
+```
+
+For `aws-ec2`, the command checks the attestation document of the NitroTPM against the AWS Nitro Enclaves root certificate, which is pinned in the `teesta` binary, and compares `PCR4` and `PCR12` of the document with `aws-ec2.PCR4` and `aws-ec2.PCR12` of the build. [AWS Nitro Enclaves and EC2 instance attestation](/guides/runtime-attestation/#aws-nitro-enclaves-and-ec2-instance-attestation) describes the links of this evidence type.
+
+For `azure-snp` and `azure-tdx`, the command checks the hardware report against the root certificates of AMD or of Intel, checks that the report binds the attestation key of the virtual TPM and that this key signs the quote over the PCR values, and compares `PCR11` of the quote with `azure-snp.PCR11` or `azure-tdx.PCR11` of the build:
+
+```sh
+teesta verify cvm --service azure-snp --evidence console.log --nonce "$NONCE" \
+  --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
+```
+
+The verdict lists `azure-snp.PARAVISOR` as `not-compared` and has the link `paravisor: not-checked`, unless `--reference azure-snp.PARAVISOR=HEX` supplies the measurement of the paravisor. The evidence must contain the hardware report that `services.json` states as `hardware` for the service: evidence of an SEV-SNP instance fails for `azure-tdx` at the link `report-format`, and the reverse. [Azure confidential VMs](/guides/runtime-attestation/#azure-confidential-vms) describes the links of this evidence type.
+
+The command first verifies the build chain. A modified `services.json` fails that step, because `SHA256SUMS` lists the file, and the command then does not look at the evidence. The following rules apply to the evidence:
+
+- The command accepts only the evidence type of the service. Other evidence fails the link `evidence-format`, for example with `service aws-ec2 issues nitrotpm evidence, got sev-snp`.
+- The command compares only the measurements of the service. The measurements of the other services are not part of the verdict.
+- For a service with the image link `none`, the verdict fails with the link `image-link`, and its message points to `teesta attest inspect`.
+- `--reference NAME=HEX` takes the full name of a measurement, such as `azure-snp.PARAVISOR`, and only a name of the selected service.
+
+The verdict states the service and what it depends on. The text output has the line `service: NAME (image link: ...)` and, when the evidence was appraised, the line `depends on: ...`. The JSON verdict has the fields `service`, `imageLink` and `dependsOn`. A verdict for `aws-ec2` has the lines `service: aws-ec2 (image link: measured)` and `depends on: AWS Nitro`. A verdict for `aws-snp` contains these two lines:
+
+```text wrap
+image-link: fail (the sev-snp evidence of service aws-snp describes the firmware of the provider, not this image; appraise the platform with `teesta attest inspect`)
+service: aws-snp (image link: none)
+```
+
+These uses are usage errors with exit status `2`:
+
+- `--evidence` without `--service` for an output with service profiles. The message lists the services.
+- `--service` for an output without service profiles.
+- A service that the output does not have.
+- `--service` without `--evidence`.
+
+Without `--evidence`, `teesta verify cvm` verifies the build chain of the output like that of every other target.
+
+Appraise the SEV-SNP report of an `aws-snp` or `gcp-snp` instance and the TD quote of a `gcp-tdx` instance at platform level instead:
+
+```sh
+teesta attest inspect console.log --nonce "$NONCE"
+```
+
+For a TD quote, the command checks the certificate chain against the Intel SGX root certificate, the signatures, the TCB status of the platform and the nonce. The TCB status needs the collateral of Intel, from the network or from a directory that `--collateral` names; see [Intel TDX evidence](/guides/runtime-attestation/#intel-tdx-evidence).
+
+<Aside type="caution" title="Three services can pass, and none has been run">
+
+`teesta verify --service` can pass for `aws-ec2`, `azure-snp` and `azure-tdx`. The services `aws-snp`, `gcp-snp` and `gcp-tdx` have the image link `none`. No instance of any service has been run: that an instance boots the disk, finds the request volume and reports `PCR4` and `PCR12`, or `PCR11`, as the build computed them is unconfirmed until a first run. With the image as it is built, evidence collection on an `azure-tdx` instance fails, because the TD quote needs a network that the image does not bring up.
+
+</Aside>
+
+## Local boot test
+
+`teesta emulate cvm` boots `disk.raw` under QEMU through the UEFI firmware of the output, outside a TEE. The test shows that the disk boots, that the guest finds a request disk and that the guest tool prints evidence. `launch.json` of this target states the boot from disk:
+
+```json title="output/cvm/launch.json"
+{
+  "boot": "disk",
+  "disk": "disk.raw",
+  "firmware": "firmware.fd",
+  "vcpus": 1,
+  "version": 1
+}
+```
+
+The command verifies the files of the output against `SHA256SUMS`, attaches `disk.raw` and a request disk as read-only disks, and answers the report requests of the guest tool like for a `sev-snp` output; see [Emulating SEV-SNP and TDX](/guides/emulation/). The request names `sev-snp` as the TEE, so the evidence is an SEV-SNP report that the test-only chain signs. The report states a launch digest of zeros, because no service measures this boot. The command says so on standard error:
+
+```text wrap
+Booting the disk of output/cvm under QEMU 8.2.2 with KVM
+The guest runs outside a TEE. Its reports are sev-snp reports signed by the test-only chain .tools/emulation/sev-snp/root.pem; they state a launch digest of zeros, because no service measures this boot. The evidence can be inspected at platform level only
+```
+
+The console of the guest shows the firmware loading the UKI from the disk, one line for each kernel module that was not loaded, and the evidence:
+
+```text wrap
+BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)
+EFI stub: Loaded initrd from LINUX_EFI_INITRD_MEDIA_GUID device path
+...
+tee-guest: sev-guest.ko not loaded: No such device
+tee-guest: tdx-guest.ko not loaded: No such device
+tee-guest: hv_vmbus.ko not loaded: No such device
+tee-guest: hv_storvsc.ko not loaded: unknown symbol in module, or unknown parameter
+Collecting sev-snp evidence: no SEV-SNP guest interface; using the emulator port /dev/vport0p1, whose reports are signed by a test-only chain
+-----BEGIN TEESTA EVIDENCE-----
+...
+-----END TEESTA EVIDENCE-----
+tee-guest: no payload
+```
+
+The `not loaded` lines are normal. The image carries drivers for several platforms, and a module whose device the machine does not have is not loaded. A module that needs such a module, here `hv_storvsc`, is not loaded either, and the kernel then also prints `Unknown symbol` lines for it.
+
+The command ends with an `attest inspect` command instead of a `teesta verify` command:
+
+```text wrap
+Wrote sev-snp evidence to .tools/emulation/cvm-evidence.json; it is signed by a test-only chain and NOT rooted in hardware
+Inspect it at platform level; it states no measurement of this image:
+  teesta attest inspect .tools/emulation/cvm-evidence.json --nonce d599f427... --emulation-root .tools/emulation/sev-snp/root.pem
+```
+
+`teesta attest inspect` then checks the test chain, the signature of the report and the nonce, and lists the reported launch digest as `not-compared`. The boot test proves nothing about a service and nothing about the image link of a service.
+
+`teesta launch cvm` refuses the output with exit status `1`: the output is a disk image for services that boot it with their own firmware, and it has no launch parameters for the TEE of a host.
+
+## Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `services` | `aws-ec2,aws-snp,gcp-tdx,gcp-snp,azure-snp,azure-tdx` | The services to build for, separated by commas. `--service` sets it. |
+| `kernel_cmdline` | `console=ttyS0 rdinit=/init` | The kernel command line in the UKI. |
+| `payload_entrypoint` | `/payload/run` | The absolute path of the payload command in the guest. |
+| `payload_args` | | The arguments of the payload command. |
+| `firmware` | `/usr/share/ovmf/OVMF.fd` | The UEFI firmware in the builder image that becomes `firmware.fd`. |
+| `disk_size_mib` | `1024` | The size of the disk in MiB. It must be a multiple of 1024. |
+| `guest_modules` | `tsm,sev-guest,tdx-guest,nvme,hv_storvsc` | The kernel modules that the guest loads: the TEE guest drivers and the storage drivers of the providers. The modules that these depend on are added automatically. |
+| `request_wait` | `10s` | How long the guest tool waits for a request disk, as a number of seconds. `/init` runs `teesta attest evidence --request auto --wait 10s`. |
+
+Each installed module is recorded in `manifest.json` as an input named `module-<name>`. For this target, the dependencies add `nvme-auth` and `nvme-core` before `nvme`, and `hv_vmbus` and `scsi_transport_fc` before `hv_storvsc`.
+
+## Builder image
+
+The builder image `tee-builder-cvm` contains the disk tools, the extra modules of its kernel, `systemd-measure` and `nitro-tpm-pcr-compute`. The last tool is built from a pinned commit of [NitroTPM-Tools](https://github.com/aws/NitroTPM-Tools) when the builder image is built, which needs network access.
+
+The builder feature `feature_nitro_tpm_pcr_compute=false` leaves the tool out:
+
+```sh
+teesta builder cvm --feature feature_nitro_tpm_pcr_compute=false
+```
+
+A build in such a builder image records `aws-ec2.PCR4` and `aws-ec2.PCR12` as not computed.
+
+## Limits
+
+- No `cvm` image has been registered or run on AWS, Google Cloud or Azure. That the services boot this disk, that the guest finds a request disk there, that the firmware extends the registers as computed, and the registration parameters in `services.json` are all taken from the documentation and the tools of the providers, not from a run.
+- Nothing has been run on AWS: no instance of `aws-ec2` or `aws-snp`, and not the script `scripts/cloud/aws.sh`. That an EC2 instance boots the disk, finds the request volume and reports `PCR4` and `PCR12` as the build computed them is unconfirmed until a first run.
+- The collector for NitroTPM evidence was tested against an in-memory stand-in for the TPM. The way in which the document is requested from the NitroTPM follows the source of AWS's own tool and has not been exercised against a real NitroTPM. The appraisal was tested with documents that a private test chain signed.
+- Nothing has been run on Google Cloud: no instance of `gcp-tdx` or `gcp-snp`. The script `scripts/cloud/gcp.sh` has been exercised against a stand-in for the `gcloud` client only.
+- On `gcp-tdx`, the guest tool collects a TD quote through the interface of the kernel. `teesta attest inspect` can appraise the quote at platform level, against the certificate chain and the TCB collateral of Intel. Nothing appraises it at image level: `MRTD` describes the firmware of Google, and `gcp-tdx.RTMR1` and `gcp-tdx.RTMR2` are not computed, because the event log of the firmware of Google for a boot from disk has not been reproduced. The TDX collector and appraiser have not run with a TD; no genuine quote has passed the TCB status evaluation in the tests of TEESTA.
+- Nothing has run on Azure: no VM of `azure-snp` or `azure-tdx`. The script `scripts/cloud/azure.sh` has been exercised against a stand-in for the `az` client only. The collector for the virtual TPM was tested against in-memory stand-ins for the virtual TPM and the metadata service. The appraisal was tested with evidence that was built from private test chains and keys, and its parsers also with recorded samples of real paravisor reports and TPM quotes from a public repository. No genuine Azure evidence has passed the appraisal end to end.
+- A verdict for `azure-snp` or `azure-tdx` compares the measurement of Microsoft's paravisor with nothing unless the verifier supplies a reference for `PARAVISOR`. Without a reference, the verdict proves that a genuine AMD or Intel TEE holds the key that signed the PCR values, and not that the TEE runs Microsoft's paravisor. TEESTA has no reference value for the paravisor.
+- On an `azure-tdx` instance, the TD quote comes from the instance metadata service of Azure, which needs network, and the `cvm` image brings up no network. With the image as it is built, evidence collection on such an instance fails with a message that says so. `azure-snp` needs no network in the guest.
+- Whether an Azure confidential VM boots the `cvm` disk at all is unconfirmed. The image uses the generic kernel of the distribution behind the paravisor, an unsigned unified kernel image with Secure Boot off, and the Hyper-V storage driver as a module. Whether `PCR11` then holds the computed value is decided by a first run.
+- The reference values of `aws-ec2` can also be used with the tools of AWS, for example in a condition on `PCR4` and `PCR12` in an AWS KMS key policy for EC2 instance attestation.
+- On `aws-snp` and `gcp-snp`, the guest tool collects an SEV-SNP report through the interface of the kernel. `teesta attest inspect` can appraise that report at platform level, against the certificate chain of AMD. Nothing appraises it at image level.
+- The `teesta` CLI registers no image and launches no instance. The scripts under `scripts/cloud/` do this for the six services.
+- The UKI is not signed for UEFI Secure Boot.
+- The computed measurements are expected values. They have not been compared with the evidence of an instance.

@@ -1,0 +1,71 @@
+---
+// One card in a FeatureGrid: a title, optional names in code font, a body and
+// an optional limitation. The limitation carries a text label, so that it
+// does not depend on colour alone.
+interface Props {
+	title: string;
+	/** Names that belong to the card, for example the targets of a family. */
+	names?: string[];
+	/** A limitation that a reader must know before using the feature. */
+	limitation?: string;
+}
+
+const { title, names = [], limitation } = Astro.props;
+---
+
+<article class="feature">
+	<h3>{title}</h3>
+	{
+		names.length > 0 && (
+			<p class="names">
+				{names.map((name) => (
+					<code>{name}</code>
+				))}
+			</p>
+		)
+	}
+	<div class="body"><slot /></div>
+	{
+		limitation && (
+			<p class="limitation">
+				<strong>Limitation:</strong> {limitation}
+			</p>
+		)
+	}
+</article>
+
+<style>
+	.feature {
+		display: flex;
+		flex-direction: column;
+		gap: 0.75rem;
+		padding: 1.25rem;
+		border: 1px solid var(--sl-color-gray-5);
+		border-top: 3px solid var(--sl-color-accent);
+		border-radius: 0.5rem;
+		background: var(--sl-color-black);
+	}
+
+	.feature > :global(*) {
+		margin-top: 0;
+	}
+
+	h3 {
+		font-size: var(--sl-text-h4);
+	}
+
+	.names {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.375rem;
+	}
+
+	.limitation {
+		margin-top: auto;
+		padding: 0.5rem 0.75rem;
+		border-inline-start: 3px solid var(--teesta-gold-deep);
+		background: var(--sl-color-orange-low);
+		font-size: var(--sl-text-sm);
+		color: var(--sl-color-white);
+	}
+</style>

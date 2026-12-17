@@ -1,0 +1,171 @@
+---
+title: Repository workflow with Make
+description: Build targets, builder images and run the local checks from a checkout of the TEESTA repository with the Makefile.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The Makefile is the workflow for local development and for maintainers of the TEESTA repository. It drives Packer directly from a checkout.
+
+<Aside>
+
+Projects that use the `teesta` binary do not need a checkout or the Makefile. See [Installation](/start/installation/) and [Using the CLI in a project](/guides/cli-in-a-project/).
+
+</Aside>
+
+## Prerequisites
+
+The Makefile workflow needs Docker, Make, `curl`, `unzip` and a SHA-256 utility. A build of a target that packages the guest tool also needs Go 1.26 or later, because it builds the tool from the checkout, unless `GUEST_TOOL` names a binary. The general [prerequisites](/start/installation/#prerequisites) for image builds apply as well.
+
+The Makefile fetches the pinned Packer release into `.tools/` and stores the local Packer configuration and plugins under `.packer.d/`. Set `PACKER=packer` to use a system-installed Packer. A Packer version other than the pinned one requires an explicit `PACKER_SHA256`.
+
+## Build
+
+```sh
+make tools
+make list
+make builder TARGET=tdx
+make build TARGET=tdx
+make build TARGET=tdx PAYLOAD=/path/to/payload-dir
+make build TARGET=nitro PAYLOAD_KIND=image PAYLOAD=registry.example/app:1.0
+make build TARGET=trusty-qemu PAYLOAD=/path/to/applet-checkout SETTINGS='{trusty_app_name="my_ta"}'
+make build TARGET=cvm
+make build TARGET=cvm SETTINGS='{ services = "aws-ec2" }'
+```
+
+| Command | Effect |
+| --- | --- |
+| `make tools` | Fetches the local Packer binary and prints its version. |
+| `make list` | Lists the targets and their families. |
+| `make builder` | Builds the builder image of the target's family, or of `FAMILY=<family>`. `FEATURES='{feature_tdx_measure="false"}'` passes feature switches to the family's `builder.sh`. |
+| `make build` | Runs the family's pipeline for the target. `PAYLOAD` is optional for the targets that package the guest tool. For `cvm`, the build covers every service; the setting `services` selects some of them. |
+| `make guest-tool` | Builds the guest tool of the target without building an image. |
+| `make run-qemu` | Runs the generated QEMU runner of the `trusty-qemu` target inside the builder. |
+| `make distclean` | Removes the generated output, the local Packer binary, and the local Packer configuration and plugin data. |
+
+## The guest tool
+
+The targets `tdx`, `sev-snp`, `cvm`, `nitro`, `nitro-emu` and `cca-emu` package the `teesta` binary into their images as the [guest tool](/reference/families/#the-guest-tool). For such a target, `make build` first cross-compiles the CLI from the checkout as a statically linked Linux binary for the architecture of the guest, and then passes that binary to the pipeline. This happens with and without `PAYLOAD`:
+
+```sh
+make build TARGET=sev-snp
+make build TARGET=sev-snp PAYLOAD=/path/to/payload-dir
+make build TARGET=sev-snp GUEST_TOOL=/path/to/teesta-linux-amd64
+```
+
+The binary is written to `.tools/guest-tool/teesta-linux-amd64`, or to `.tools/guest-tool/teesta-linux-arm64` for `cca-emu`. With `GUEST_TOOL`, the Makefile builds nothing and passes the named binary instead.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `GUEST_TOOL` | | A statically linked Linux `teesta` binary for the guest architecture that is used as the guest tool instead of a build from the checkout. |
+| `GUEST_TOOL_DIR` | `.tools/guest-tool` | The directory that receives the guest tool that the Makefile builds. |
+| `GO` | `go` | The Go command that builds the guest tool. |
+| `VERSION` | `dev` | The version that the guest tool reports with `teesta version`. |
+
+`make guest-tool TARGET=<target>` builds the binary only. It fails for a target that packages no guest tool, and when `GUEST_TOOL` is set.
+
+A `sev-snp` build takes the kernel modules of the guest from the builder image `tee-builder-sev`, and a `tdx` build from `tee-builder-tdx`. When a build stops with the message `kernel module tsm is not installed under /lib/modules/<version>; rebuild the builder image of this family`, rebuild the image once with `make builder TARGET=sev-snp` or `make builder TARGET=tdx`.
+
+## Builds without a payload
+
+For the six targets above, `make build` without `PAYLOAD` is a valid build. The image then only runs the guest tool; see [Targets](/reference/targets/#builds-without-a-payload). The `trusty` targets need `PAYLOAD` and the setting `trusty_app_name`.
+
+## Services of cvm
+
+`make build TARGET=cvm` builds the disk image for every service of the target. To build for some services, set `services` to their names, separated by commas:
+
+```sh
+make build TARGET=cvm SETTINGS='{ services = "aws-ec2,azure-snp" }'
+```
+
+The output then has the disk formats and the measurements of those services only. [The cvm target and its services](/reference/cvm/) describes the services and the output.
+
+## Variables of `make build`
+
+| Variable | Effect |
+| --- | --- |
+| `PAYLOAD`, `PAYLOAD_KIND` | Override the target's `payload_source` and `payload_kind` (`dir`, `image` or `binary`). |
+| `GUEST_TOOL` | The guest tool binary; see [The guest tool](#the-guest-tool). |
+| `SETTINGS='{name="value"}'` | Overrides entries of the target's `settings` map. Each entry reaches the pipeline as the environment variable `NAME`. |
+| `MOUNTS='{name="/host/path"}'` | Mounts extra host paths read-only. Each is exported to the pipeline as `NAME=/workspace/mounts/name`, for example `extra_crates_dir`, `signing_keys_dir`, `firmware` and `parent_config_dir`. |
+| `CACHE_VOLUME`, `CACHE_PATH` | The named volume or the host directory that is used as the source cache. |
+| `PRIVILEGED=true`, `DEVICES='["/dev/kvm"]'` | Explicit privileges and device mappings for the Docker build container, when a local pipeline requires them. |
+
+## Output
+
+Output is written to `output/<target>/`. It contains the target's artifacts, `SHA256SUMS`, `manifest.json` and `measurements.json`; the Makefile does not generate provenance or cosign bundles. See [Build output](/reference/build-output/). The files are chowned back to the invoking UID and GID.
+
+Use `teesta sign output/<target>` to create and attest provenance for an existing Makefile build. A CLI build writes `provenance.json`; `teesta build --sign` also writes `SHA256SUMS.sigstore.json` and `provenance.sigstore.json`. See [Signing and verification with cosign](/guides/signing-and-verification/).
+
+## Local checks
+
+```sh
+make validate
+make lint
+make smoke
+go test ./...
+```
+
+- `make validate` checks the formatting of the Packer files and validates every family and target file with Packer.
+- `make lint` needs `shellcheck`. To use a container instead, set `SHELLCHECK='docker run --rm -v $(CURDIR):/mnt:ro -w /mnt koalaman/shellcheck:stable'`.
+- `make smoke` runs the smoke test. It needs `make`, `git`, `python3`, `cpio` and `gzip`, but no network, Docker or Packer. It uses `zstd` when it is installed, and `sgdisk`, `mkfs.vfat` and `mtools` when all three are installed. The test prints the number of checks when all of them pass.
+- `go test ./...` runs the Go tests of the CLI. It needs Go 1.26 or later.
+
+Two longer checks build real images against a local private Sigstore stack. Both need Docker with Compose, Go, `jq` and network access, and neither writes to a public log. [Private Sigstore testing](/guides/private-sigstore/) describes them.
+
+| Command | Effect |
+| --- | --- |
+| `make e2e` | Builds, signs and verifies two `sev-snp` images: one without a payload and one with a signed binary payload. It also checks that modified output and wrong identities are rejected. |
+| `make e2e-attest` | Builds and signs two `sev-snp` images, one without a payload and one with a binary payload, boots them with `teesta emulate`, and verifies the attestation evidence from the console log and from the evidence file. It also checks a list of rejections, such as replayed evidence, a modified report and a modified image. It then does the same for a `tdx` image, and builds `cvm` twice in the real builder and checks the disk; see below. It needs QEMU for x86-64 guests, `qemu-img` and `python3` as well. |
+
+The evidence in `make e2e-attest` is signed by the test-only certificate chains of the emulator. The check does not run on TEE hardware or on a cloud service. No test of the repository makes a call to AWS, to Google Cloud or to Azure.
+
+For the `tdx` target, `make e2e-attest` performs these checks:
+
+- It builds and signs a `tdx` image and boots it with `teesta emulate`.
+- It verifies the TD quote from the console against the signed build: `MRTD`, `RTMR1` and `RTMR2` match, and `RTMR0` is not compared.
+- It checks that these are rejected: a quote without an emulation root, a replayed quote, the root of the SEV-SNP emulator, a reference for `RTMR0`, a modified quote, SEV-SNP evidence for the `tdx` image, TDX evidence for the `sev-snp` image, and `teesta launch` on a host without TDX.
+
+For the `cvm` target, `make e2e-attest` performs these checks:
+
+- It compares the two builds, which must be identical.
+- It checks the layout of the disk, the VHD against the raw disk with `qemu-img`, the tar archive and the computed measurements.
+- It boots the disk with `teesta emulate` and inspects the evidence with `teesta attest inspect`.
+- It builds for one service.
+
+`tests/check-disk.py DISK UKI` checks the layout of a `cvm` disk without mounting it: the partition table, the EFI system partition, the fixed identifiers and time stamps, and that `EFI/BOOT/BOOTX64.EFI` equals the unified kernel image.
+
+The smoke test uses the fixtures under `tests/fixtures/`: a small Trusty tree, fake `docker`, `nitro-cli`, `tdx-measure` and `sev-snp-measure` commands, and a synthetic TDVF. It runs the `cvm` pipeline with stand-in disk tools, and the cloud scripts and the cloud validation runs against stand-ins for the AWS client, for the `gcloud` client, for the `az` client and for `teesta`. It verifies:
+
+- the contract of every `extensions/*/targets/*.pkrvars.hcl` file,
+- stage hook ordering, guest overlays and init snippets,
+- the guest tool, the kernel modules of the guest and builds without a payload,
+- for `tdx`: the kernel modules of the TDX guest interface, `firmware.fd` and `launch.json`,
+- ejection,
+- the staging and packaging of each family,
+- the consistency of `manifest.json`, `measurements.json` and `SHA256SUMS`,
+- the not-computed paths of the measurements,
+- for `cvm`: the disk formats, `services.json`, the names of the measurements, that a rebuild gives identical files, builds for one service and the refusals of the pipeline,
+- the real layout of the `cvm` disk, where `sgdisk`, `mkfs.vfat` and `mtools` are installed,
+- for `scripts/cloud/aws.sh`: the confirmation guard, the registration parameters, the run with a request volume, the polling of the console, the order of the teardown, a resource that cannot be removed, and the separate steps `register`, `launch` and `teardown`,
+- for the enclave run: the flow of `aws.sh enclave`, including an enclave in debug mode,
+- the flow of `tests/hardware/cloud-service.sh` and `tests/hardware/aws-nitro-enclave.sh`: their levels, their negative cases, the teardown and the result file,
+- for `scripts/cloud/gcp.sh`, and for `tests/hardware/cloud-service.sh` with the services `gcp-tdx` and `gcp-snp`: the same flow against a stand-in for the `gcloud` client,
+- for `scripts/cloud/azure.sh`, and for `tests/hardware/cloud-service.sh` with the services `azure-snp` and `azure-tdx`: the same flow against a stand-in for the `az` client,
+- that bad payloads are refused.
+
+## Scripts that run images on AWS, Google Cloud and Azure
+
+The repository has shell scripts that run TEESTA images on AWS with the AWS command-line client, on Google Cloud with the `gcloud` command-line client and on Azure with the `az` command-line client. They are not part of the CLI and not part of any `make` target, and `teesta eject` exports them with the rest of `scripts/`.
+
+| Script | Purpose |
+| --- | --- |
+| `scripts/cloud/aws.sh` | Registers the disk of a `cvm` output as an AMI, launches one instance of `aws-ec2` or `aws-snp` with a request disk, reads the evidence from the serial console and removes what it created. Its command `enclave` runs the enclave image of a `nitro` output on a parent instance. |
+| `scripts/cloud/gcp.sh` | Creates an image from the disk archive of a `cvm` output, launches one Confidential VM instance of `gcp-tdx` or `gcp-snp` with a request disk, reads the evidence from the serial port and removes what it created. |
+| `scripts/cloud/azure.sh` | Creates a Compute Gallery image version from the VHD of a `cvm` output, launches one confidential VM of `azure-snp` or `azure-tdx` with a request disk, reads the evidence from the serial log and removes what it created. |
+| `tests/hardware/cloud-service.sh` | The validation run for a service of `cvm`, built on `aws.sh` for the AWS services, on `gcp.sh` for the Google Cloud services and on `azure.sh` for the Azure services. |
+| `tests/hardware/aws-nitro-enclave.sh` | The validation run for the `nitro` target, built on `aws.sh`. |
+| `tests/hardware/snp-host.sh` | The validation run for an AMD SEV-SNP host, built on `teesta launch`. |
+| `tests/hardware/tdx-host.sh` | The validation run for an Intel TDX host, built on `teesta launch`. |
+
+The cloud scripts create billable resources. `aws.sh` refuses to run without `AWS_PROFILE`, `AWS_REGION` and `TEESTA_CLOUD_CONFIRM=aws:<profile>:<region>`, `gcp.sh` without `GCP_PROJECT`, `GCP_ZONE` and `TEESTA_CLOUD_CONFIRM=gcp:<project>:<zone>`, and `azure.sh` without `AZURE_SUBSCRIPTION`, `AZURE_LOCATION` and `TEESTA_CLOUD_CONFIRM=azure:<subscription>:<location>`. Each records what it created in a state file under `.tools/cloud/` so that it can be removed; `azure.sh` keeps everything of a run in one resource group of its own. None of these scripts has been run on AWS, on Google Cloud, on Azure, on an SEV-SNP host or on a TDX host. [Run on AWS with the scripts of the repository](/guides/runtime-attestation/#run-on-aws-with-the-scripts-of-the-repository) describes `aws.sh`, [Run on Google Cloud with the script of the repository](/guides/runtime-attestation/#run-on-google-cloud-with-the-script-of-the-repository) describes `gcp.sh`, [Run on Azure with the script of the repository](/guides/runtime-attestation/#run-on-azure-with-the-script-of-the-repository) describes `azure.sh`, and [`tests/hardware/README.md`](https://github.com/shore-technologies/teesta/blob/main/tests/hardware/README.md) describes the validation runs and the preparation of a TDX host.
