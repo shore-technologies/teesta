@@ -1,0 +1,89 @@
+---
+title: Targets
+description: The built-in TEESTA targets, the family that builds each of them, their output, their limitations and what each target builds without a payload.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A target is a data file, `extensions/<family>/targets/<name>.pkrvars.hcl`. A family is a staged pipeline under `extensions/<family>/`. New hardware or a new application is usually added as a target. Projects that need different build logic can provide a [family extension](/guides/extensions/#family-extensions) instead of forking TEESTA.
+
+`teesta list` prints the available targets with their families, and the services of a target that has service profiles.
+
+## Built-in targets
+
+| Target | Family | Output |
+| --- | --- | --- |
+| `trusty-qemu` | `trusty` | Trusty firmware with a built-in app for `qemu-generic-arm64-test-debug`: `lk.bin`, `lk.elf` |
+| `trusty-imx95` | `trusty` | Loadable Trusty app for `generic-arm64`, signed with NXP's published development key 0: `<app>.app`, `<app>.elf` |
+| `nitro` | `nitro` | AWS Nitro Enclaves image built with `nitro-cli`: `enclave.eif`, PCR0/1/2 |
+| `nitro-emu` | `nitro` | The same EIF plus helpers to boot it under QEMU's `nitro-enclave` machine |
+| `tdx` | `tdx` | Intel TDX guest: unified kernel image `guest.efi` plus `vmlinuz`, `initrd.cpio.gz`, `cmdline.txt`, the firmware `firmware.fd` and the launch parameters `launch.json` |
+| `sev-snp` | `sev` | AMD SEV-SNP guest for direct kernel boot: `vmlinuz`, `initrd.cpio.gz`, `cmdline.txt`, the firmware `firmware.fd` and the launch parameters `launch.json` |
+| `cca-emu` | `cca` | Arm CCA stack for QEMU (TF-A, TF-RMM, host kernel, kvmtool) with the payload in a realm |
+| `cvm` | `cvm` | Confidential-VM disk image for the VM-type services of AWS, Google Cloud and Azure: `disk.raw`, `disk.vhd`, `disk.raw.tar.gz`, the unified kernel image `guest.efi`, the service profiles `services.json` and reference measurements for each service |
+
+Every build also writes `SHA256SUMS`, `manifest.json`, `measurements.json` and `provenance.json`; see [Build output](/reference/build-output/). [Families](/reference/families/) describes how each family builds its targets.
+
+Every image of `tdx`, `sev-snp`, `cca-emu`, `cvm`, `nitro` and `nitro-emu` carries the `teesta` binary as the [guest tool](/reference/families/#the-guest-tool).
+
+[The cvm target and its services](/reference/cvm/) describes the `cvm` target, its services and its limits. [What is attested where](/reference/attestation-overview/) lists, for every target and service, the evidence, what ties it to the image and what has been validated.
+
+## Limitations
+
+<Aside type="caution" title="The NXP key is a public development key">
+
+`trusty-imx95` signs the app with NXP's published development key 0. This key is public. It is not suitable for production signing.
+
+</Aside>
+
+<Aside type="caution" title="The -emu targets are development tooling">
+
+Targets whose names end in `-emu`, which are `nitro-emu` and `cca-emu`, are development tooling. Their attestation evidence is not rooted in real hardware: the emulator of `nitro-emu` issues unsigned documents, and the emulated stack of `cca-emu` signs with public test keys.
+
+</Aside>
+
+<Aside type="caution" title="Runtime evidence has not been confirmed on hardware">
+
+The guest tool collects evidence, and `teesta verify --evidence` appraises it, for `sev-snp`, `tdx`, `cca-emu`, `nitro`, `nitro-emu` and the services `aws-ec2`, `azure-snp` and `azure-tdx` of `cvm`. No path has been run on TEE hardware: nothing has run in a TDX guest, on an SEV-SNP or a TDX host, on AWS, on Google Cloud or on Azure. A verdict for Arm CCA evidence is never rooted in hardware; see [Runtime attestation](/guides/runtime-attestation/#limits).
+
+</Aside>
+
+<Aside type="caution" title="No cvm image has been run on a cloud service">
+
+No `cvm` image has been registered or run on AWS, Google Cloud or Azure. The `teesta` CLI registers no image and launches no instance. Of the six services, `teesta verify --evidence` can pass for `aws-ec2`, `azure-snp` and `azure-tdx`. A verdict for an Azure service compares the measurement of Microsoft's paravisor with nothing unless the verifier supplies a reference, and evidence collection on an `azure-tdx` instance fails with the image as it is built, because the image brings up no network. The SEV-SNP reports of `aws-snp` and `gcp-snp` and the TD quote of `gcp-tdx` do not cover the image and can be inspected at platform level only; see [Limits of cvm](/reference/cvm/#limits).
+
+</Aside>
+
+## Running a target for its evidence
+
+| Target | Way to run it with a request for evidence |
+| --- | --- |
+| `sev-snp` | `teesta emulate` boots the output under QEMU outside a TEE, with reports that a test-only certificate chain signs; see [Emulating SEV-SNP and TDX](/guides/emulation/). `teesta launch` boots it in the TEE of an AMD SEV-SNP host; see [Launch on an SEV-SNP host](/guides/runtime-attestation/#launch-on-an-sev-snp-host). |
+| `tdx` | `teesta emulate` boots the output under QEMU outside a TEE, with TD quotes that a test-only certificate chain signs; see [Emulate a tdx output](/guides/emulation/#emulate-a-tdx-output). `teesta launch` boots it as a TD on an Intel TDX host; see [Launch on a TDX host](/guides/runtime-attestation/#launch-on-a-tdx-host). |
+| `cca-emu` | The helper `run-emu.sh` of the output takes a request disk in `REQUEST_DISK`; see [Run cca-emu with a request disk](/guides/runtime-attestation/#run-cca-emu-with-a-request-disk). |
+| `cvm` | `teesta emulate` boots `disk.raw` under QEMU through the UEFI firmware of the output, outside a TEE. The evidence states no measurement of the image and can be inspected at platform level only; see [Local boot test](/reference/cvm/#local-boot-test). On a service, the request disk is attached to the instance with the tools of the provider. For `aws-ec2` and `aws-snp`, the repository script `scripts/cloud/aws.sh` does this; see [Run on AWS with the scripts of the repository](/guides/runtime-attestation/#run-on-aws-with-the-scripts-of-the-repository). For `gcp-tdx` and `gcp-snp`, the repository script `scripts/cloud/gcp.sh` does this; see [Run on Google Cloud with the script of the repository](/guides/runtime-attestation/#run-on-google-cloud-with-the-script-of-the-repository). For `azure-snp` and `azure-tdx`, the repository script `scripts/cloud/azure.sh` does this; see [Run on Azure with the script of the repository](/guides/runtime-attestation/#run-on-azure-with-the-script-of-the-repository). |
+| `nitro` | An enclave has no disk. On the parent instance, `teesta attest request --serve-vsock` hands the request to the enclave over vsock and takes its evidence; see [A guest without a disk or a console](/guides/runtime-attestation/#a-guest-without-a-disk-or-a-console). The repository script `scripts/cloud/aws.sh enclave` runs an enclave in this way. |
+| `nitro-emu` | The helper `run-emu.sh` forwards the vsock connection of the enclave to the host, where `teesta attest request --serve-vsock` listens. The evidence is unsigned and verifies with `--allow-unsigned` only; see [Run nitro-emu with a listener](/guides/runtime-attestation/#run-nitro-emu-with-a-listener). |
+
+`teesta emulate` exists for `sev-snp`, `tdx` and `cvm`, and `teesta launch` for `sev-snp` and `tdx` only. `teesta launch` has not been run on an SEV-SNP host or on a TDX host. The scripts for AWS, Google Cloud and Azure are not part of the CLI and have not been run on a cloud service, and the emulator run of `nitro-emu` with a listener has not been done.
+
+## Builds without a payload
+
+Six targets can be built without `--payload`. The image then only runs the `teesta` guest tool, and the build prints `No payload: the image only runs the guest tool`.
+
+| Target | Without `--payload` |
+| --- | --- |
+| `tdx`, `sev-snp`, `cvm` | The guest runs the guest tool and powers off. The guest tool must be a statically linked Linux binary for `amd64`, such as the release asset `teesta-linux-amd64`. |
+| `cca-emu` | The realm runs the guest tool and powers off. The guest tool must be a statically linked Linux binary for `arm64`, such as the release asset `teesta-linux-arm64`. |
+| `nitro`, `nitro-emu` | The enclave image is the guest tool alone. Its command connects to the parent over vsock, takes a request and returns the evidence. The guest tool must be a statically linked Linux binary for `amd64`. |
+| `trusty-qemu`, `trusty-imx95` | The build needs a payload. Pass the applet source checkout with `--payload` and the name of its app with `--setting trusty_app_name=NAME`. |
+
+`manifest.json` of a build without a payload records the payload kind `none` and has no `payload` input; see [Build output](/reference/build-output/#builds-without-a-payload).
+
+The six targets need the guest tool for every build, with or without a payload. `teesta build` packages the file that `--guest-tool PATH` names, or its own executable when that is a statically linked Linux binary for the guest architecture. Without a usable tool, the build exits with status `2` and names the release asset to download. [The guest tool](/start/quick-start/#the-guest-tool) shows the commands.
+
+The `trusty-qemu` and `trusty-imx95` targets package no guest tool and reject `--guest-tool`.
+
+## Add a target
+
+The [target and extension contract](/reference/target-contract/#add-a-target) describes the variables of a target file and how to add a target.

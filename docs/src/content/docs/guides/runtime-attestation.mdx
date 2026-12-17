@@ -1,0 +1,1122 @@
+---
+title: Runtime attestation
+description: Request attestation evidence from a running guest, realm, enclave or cloud instance with the teesta guest tool, take it from the console or over vsock, and verify it against a signed build with teesta verify --evidence.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+A signed build states which measurements a verifier should expect. Runtime attestation checks a running guest against that statement: the guest produces evidence, which is a report signed by its TEE, and `teesta verify` compares the report with the signed build.
+
+The guest only produces evidence. The check that a running image matches a signed build happens outside the guest, in `teesta verify`.
+
+<Aside type="caution" title="Six evidence types, none confirmed on hardware">
+
+Evidence collection and appraisal exist for AMD SEV-SNP, Intel TDX, Arm CCA, AWS Nitro Enclaves, Amazon EC2 instance attestation and Azure confidential VMs. No path has been run on TEE hardware: nothing has run in a TDX guest, on an SEV-SNP or a TDX host, on AWS, on Google Cloud or on Azure. A verdict for Arm CCA evidence is never rooted in hardware. [Limits](#limits) lists what has been tested, and [What is attested where](/reference/attestation-overview/) has one table for all targets and services.
+
+</Aside>
+
+Most of this page uses AMD SEV-SNP for its examples. [Intel TDX evidence](#intel-tdx-evidence) describes what differs for a TDX guest, [Arm CCA evidence](#arm-cca-evidence) describes what differs for a realm, [AWS Nitro Enclaves and EC2 instance attestation](#aws-nitro-enclaves-and-ec2-instance-attestation) describes what differs for the two AWS evidence types, and [Azure confidential VMs](#azure-confidential-vms) describes the evidence of a virtual TPM on Azure.
+
+## Evidence types
+
+TEESTA collects and appraises six types of evidence. The name of a type is the value of `tee` in an evidence document and the value of the option `--tee`.
+
+| Evidence type | Issued by | Targets and services | Trust anchor of a verdict |
+| --- | --- | --- | --- |
+| `sev-snp` | The security processor of an AMD SEV-SNP host. | `sev-snp`, and the services `aws-snp` and `gcp-snp` of `cvm`. | The root certificates of AMD, which are pinned in the `teesta` binary. |
+| `tdx` | The TDX module and the quoting enclave of an Intel TDX host. The evidence is a TD quote. | `tdx`, and the service `gcp-tdx` of `cvm`. | The Intel SGX root certificate, which is pinned in the `teesta` binary. |
+| `cca` | The platform and the realm of an Arm CCA system. | `cca-emu`. | A platform public key that the verifier supplies. |
+| `nitro` | The Nitro Secure Module of an AWS Nitro Enclave. | `nitro` and `nitro-emu`. | The AWS Nitro Enclaves root certificate, which is pinned in the `teesta` binary. |
+| `nitrotpm` | The NitroTPM of an Amazon EC2 instance. AWS calls this EC2 instance attestation. | The service `aws-ec2` of `cvm`. | The same AWS root certificate. |
+| `azure-vtpm` | The virtual TPM of an Azure confidential VM, which Microsoft's paravisor runs inside the TEE of the VM, together with the hardware report of that TEE. | The services `azure-snp` and `azure-tdx` of `cvm`. | The root certificates of AMD or the Intel SGX root certificate, for the hardware report. Nothing vouches for the paravisor unless the verifier supplies its measurement. |
+
+## What the guest tool does at boot
+
+Every image of the targets `tdx`, `sev-snp`, `cvm`, `cca-emu`, `nitro` and `nitro-emu` carries the `teesta` binary as the guest tool, at `/teesta/teesta`. An enclave image of `nitro` and `nitro-emu` has no disk and no generated `/init`; [A guest without a disk or a console](#a-guest-without-a-disk-or-a-console) describes what the tool does there. In an image of the other four targets, the generated `/init` of the guest runs these steps:
+
+<Steps>
+
+1. It mounts the pseudo filesystems.
+2. It loads the kernel modules of the TEE guest interface. For `sev-snp`, these are `tsm` and `sev-guest`. For `tdx`, these are `tsm` and `tdx-guest`. A `cvm` image loads the modules of both and the storage drivers of the cloud providers. The realm kernel of `cca-emu` has its interface built in.
+3. It runs `/teesta/teesta attest evidence --request auto`. The tool looks for a [request disk](#write-a-request-disk) among the block devices of the guest. With a request disk, it collects evidence for that request and prints it on the console. It collects from the TEE that the request names, or from the first TEE interface that is usable. Without a request disk, it prints `No request disk is attached; no evidence was produced` and continues. In a `cvm` image, the command has the option `--wait 10s`, and the tool waits up to that time for a request disk to appear.
+4. It starts the payload, if the image has one.
+5. It powers the guest off.
+
+</Steps>
+
+A failure of the guest tool does not stop the boot. The console then shows `tee-guest: evidence collection failed with <status>`, and the payload still starts.
+
+A kernel module whose device the machine does not have is not loaded. The console then has one line for the module, such as `tee-guest: sev-guest.ko not loaded: No such device` or `tee-guest: tdx-guest.ko not loaded: No such device`, and the boot continues. Such lines are normal under plain QEMU and under `teesta emulate`, and for a `cvm` image, which carries drivers for several platforms.
+
+A guest that runs outside a TEE, for example under plain QEMU, has no TEE interface. With a request disk attached, the tool reports this and names the reason for each TEE. The following output is from an x86-64 machine outside a TEE, whose TPM is neither a NitroTPM nor the virtual TPM of an Azure confidential VM:
+
+```text
+no TEE interface is usable:
+- azure-vtpm: /dev/tpmrm0 is not the virtual TPM of an Azure confidential VM: the TPM has no NV index 0x01400001, where the paravisor of an Azure confidential VM keeps its report
+- cca: an Arm CCA realm is an arm64 guest, this is amd64
+- nitro: no Nitro Secure Module: /dev/nsm does not exist
+- nitrotpm: /dev/tpmrm0 is not a NitroTPM that attests: the TPM does not list the attestation command of the NitroTPM (0x20000001): it is another TPM, or a NitroTPM without attestation
+- sev-snp: no SEV-SNP guest interface is usable: the SEV-SNP guest device /dev/sev-guest does not exist
+- tdx: no TDX guest interface is usable: the TDX guest device /dev/tdx_guest does not exist: this is not a TDX guest, or its tdx-guest module is not loaded
+```
+
+[Families](/reference/families/#the-guest-tool) describes how the guest tool gets into an image.
+
+## Request evidence
+
+Evidence is bound to a nonce that the verifier chooses, so that an old report cannot be replayed. The nonce reaches the guest on a request disk, and the evidence leaves the guest on the console. The guest needs no network for this. An enclave has neither a disk nor a console and uses a vsock connection for both; see [A guest without a disk or a console](#a-guest-without-a-disk-or-a-console).
+
+### Write a request disk
+
+Choose a random nonce of 16 to 64 bytes and write a request disk for it:
+
+```sh
+nonce=$(openssl rand -hex 32)
+teesta attest request --nonce "$nonce" --out request.img
+```
+
+`request.img` is a disk image of 64 KiB. Attach it to the guest as a read-only disk when you launch the guest. The guest tool recognises the disk by its header, so the device name does not matter. How a disk is attached depends on the hypervisor or the platform that launches the guest.
+
+Keep the nonce. `teesta verify` needs it to check that the evidence answers this request.
+
+The commands `teesta emulate` and `teesta launch` write the request disk themselves and attach it; see [Run a guest with a request](#run-a-guest-with-a-request).
+
+### Name the TEE in a request
+
+A request can state which evidence the guest is to collect:
+
+```sh
+teesta attest request --nonce "$nonce" --tee nitrotpm --out request.img
+```
+
+The value of `--tee` is one of the [evidence types](#evidence-types): `sev-snp`, `tdx`, `cca`, `nitro`, `nitrotpm` or `azure-vtpm`. Without the option, the guest tool takes the first TEE interface that is usable on its machine, in the alphabetical order of the type names.
+
+The name matters on a machine with two interfaces. An Amazon EC2 instance with AMD SEV-SNP also has a NitroTPM, so a request for such an instance names the evidence that the verifier expects. The evidence type of each service of the `cvm` target is in `services.json`. The requests that `teesta emulate` and `teesta launch` write name the TEE of the output.
+
+When the named interface is not usable, the guest tool collects nothing and reports the reason, for example `no nitro interface is usable: no Nitro Secure Module: /dev/nsm does not exist`.
+
+### Read the evidence from the console
+
+Capture the console of the guest in a file. The guest tool prints the evidence between two marker lines, as base64 lines of at most 76 characters:
+
+```text
+-----BEGIN TEESTA EVIDENCE-----
+<base64 lines>
+-----END TEESTA EVIDENCE-----
+```
+
+The commands that read evidence accept the console log as it is. They take the last complete block between the markers and skip lines that are not base64, such as kernel messages that the console interleaves.
+
+### Collect evidence from inside the guest
+
+A payload, or a person with a shell in the guest, can run the guest tool directly. Give the nonce on the command line, or name a request disk:
+
+```sh
+/teesta/teesta attest evidence --nonce "$nonce" --out /tmp/evidence.json
+/teesta/teesta attest evidence --request /dev/vdb
+```
+
+Give exactly one of `--nonce`, `--request` and `--vsock`. With `--out FILE`, the tool writes the evidence as a JSON document instead of printing it between the markers. The tool reports on standard error which TEE interface it uses, in a line that starts with `Collecting` and the evidence type, such as `Collecting sev-snp evidence:`. When no TEE interface is usable, it exits with status `1`.
+
+`--tee NAME` selects the TEE directly:
+
+```sh
+/teesta/teesta attest evidence --nonce "$nonce" --tee sev-snp --out /tmp/evidence.json
+```
+
+The option can be combined with `--request` and `--vsock`. The tool then refuses a request that names another TEE, with a message such as `--tee nitro differs from the TEE of the request, sev-snp`.
+
+## A guest without a disk or a console
+
+An AWS Nitro Enclave has no disk, and it has a console in debug mode only. The request disk and the console markers therefore do not exist for an enclave. The request and the evidence travel over one vsock connection between the enclave and its parent, which is the instance that started the enclave. The parent listens, and the guest tool in the enclave connects.
+
+### Listen on the parent
+
+On the parent, `teesta attest request` with `--serve-vsock PORT` hands the request to the guest and takes its evidence:
+
+```sh
+nonce=$(openssl rand -hex 32)
+teesta attest request --nonce "$nonce" --tee nitro --serve-vsock 9100 --out evidence.json
+```
+
+With `--serve-vsock`, the command writes no disk image. It listens on the vsock port, hands the request to the first guest that connects, writes the evidence that the guest returns to the file that `--out` names, and exits. `--key-hash` and `--user-data` become part of the request, as for a request disk. `--timeout DURATION` sets how long the command waits for the guest; the default is `5m`. The command needs vsock sockets and therefore runs on Linux.
+
+Start the listener before the enclave starts. A passing exchange prints these lines:
+
+```text
+Waiting on vsock port 9100 for a guest to ask for the request with nonce 7859038a...
+Wrote nitro evidence of the guest with CID 16 to evidence.json
+```
+
+The file is an evidence document, which `teesta verify --evidence` and `teesta attest inspect` take. The command exits with status `1` in these cases:
+
+| Message | Cause |
+| --- | --- |
+| `no guest connected to vsock port 9100 within 5m0s` | No guest connected before the timeout. |
+| `the guest with CID 16 did not answer within 5m0s` | A guest connected and returned nothing before the timeout. |
+| `the guest produced no evidence: <reason>` | The guest tool could not collect evidence. The reason is the message of the guest tool, for example that the Nitro Secure Module is not usable. |
+
+### Connect from the enclave
+
+In the enclave, the guest tool connects to the listener, reads the request, collects the evidence and sends it back:
+
+```sh
+/teesta/teesta attest evidence --vsock 3:9100 --wait 60s
+```
+
+The value of `--vsock` is `CID:PORT`. CID `3` is the parent of an enclave. `--wait DURATION` is how long the tool keeps trying to connect until a listener is there; without it, the tool tries once. On success, the tool reports `Sent nitro evidence to vsock 3:9100` on standard error.
+
+`--vsock` cannot be combined with `--nonce`, `--request`, `--out` or `--user-data`. `--key-hash` and `--tee` are allowed, with the rules that apply to a request disk.
+
+An image of the `nitro` or `nitro-emu` target that is built without a payload runs exactly this command, so the enclave produces evidence without any code of yours. An image with a payload keeps the command of the payload, and the payload runs the tool when it wants evidence. [Families](/reference/families/#nitro) describes the two cases and the settings for the port and the wait.
+
+## Run a guest with a request
+
+TEESTA has these ways to run a guest with a request and to take its evidence. They differ in where the guest runs and in what signs the evidence.
+
+| Command | Target | Where the guest runs | What signs the evidence |
+| --- | --- | --- | --- |
+| `teesta emulate` | `sev-snp`, `tdx` | Under QEMU, outside a TEE. The machine needs no AMD or Intel TEE hardware. | A test-only certificate chain on the host. |
+| `teesta launch` | `sev-snp` | In the TEE of this host, an AMD SEV-SNP host. | The security processor of the host. |
+| `teesta launch` | `tdx` | In the TEE of this host, an Intel TDX host. | The quoting enclave of the host, whose key Intel certifies. |
+| `teesta emulate` | `cvm` | Under QEMU, outside a TEE, booted from `disk.raw` through UEFI firmware. | A test-only certificate chain on the host. The reports state no measurement of the image. |
+| `run-emu.sh` with `REQUEST_DISK` | `cca-emu` | In a realm of the emulated Arm CCA stack, under QEMU. | Public test keys of the emulated firmware. |
+| `run-emu.sh` with a listener on the host | `nitro-emu` | In the emulated Nitro Enclave of QEMU. | Nothing. The emulated security module does not sign its documents. |
+| `scripts/cloud/aws.sh run` | `cvm`, for the services `aws-ec2` and `aws-snp` | On an Amazon EC2 instance. | The AWS Nitro hypervisor for `aws-ec2`, the AMD security processor for `aws-snp`. |
+| `scripts/cloud/aws.sh enclave` | `nitro` | In a Nitro Enclave on an Amazon EC2 parent instance. | The AWS Nitro hypervisor. |
+| `scripts/cloud/gcp.sh run` | `cvm`, for the services `gcp-tdx` and `gcp-snp` | On a Confidential VM instance of Google Cloud. | The quoting enclave of the Intel TDX host for `gcp-tdx`, the AMD security processor for `gcp-snp`. |
+| `scripts/cloud/azure.sh run` | `cvm`, for the services `azure-snp` and `azure-tdx` | On a confidential VM of Azure. | The attestation key of the virtual TPM for the PCR values, and the AMD security processor or the quoting enclave of the Intel TDX host for the hardware report that binds that key. |
+
+The first six rows are commands of the CLI or helpers of an output directory. The last four rows are shell scripts of the repository, which are not part of the CLI; see [Run on AWS with the scripts of the repository](#run-on-aws-with-the-scripts-of-the-repository), [Run on Google Cloud with the script of the repository](#run-on-google-cloud-with-the-script-of-the-repository) and [Run on Azure with the script of the repository](#run-on-azure-with-the-script-of-the-repository).
+
+With any other launcher, attach the image that `teesta attest request` wrote as a read-only disk, and capture the console of the guest. For an enclave, run the listener on the parent as [A guest without a disk or a console](#a-guest-without-a-disk-or-a-console) describes.
+
+### Emulate outside a TEE
+
+`teesta emulate` boots a `sev-snp` or a `tdx` output under QEMU without TEE hardware. A signer on the host answers the report requests of the guest with SEV-SNP reports or TD quotes that a test-only certificate chain signs:
+
+```sh
+teesta emulate sev-snp
+teesta emulate tdx
+```
+
+The command writes the evidence to `.tools/emulation/sev-snp-evidence.json` or `.tools/emulation/tdx-evidence.json` and prints the `teesta verify` command for it, which contains `--emulation-root`. The verdict is `NOT rooted in hardware: emulation`. Nothing measures the guest, so the run tests the evidence path and not a TEE. [Emulating SEV-SNP and TDX](/guides/emulation/) describes the command, its test chains and what such a verdict proves.
+
+For a `cvm` output, `teesta emulate cvm` boots `disk.raw` through the UEFI firmware of the output. The reports then state a launch digest of zeros, because no service measures this boot. The command prints a `teesta attest inspect` command for the evidence, which can be [inspected at platform level](#inspect-evidence-without-an-image) only. See [Local boot test](/reference/cvm/#local-boot-test).
+
+### Launch on an SEV-SNP host
+
+`teesta launch` boots a `sev-snp` or a `tdx` output in the TEE of the host that it runs on, with the launch parameters that the build recorded. This section describes the launch of a `sev-snp` output; [Launch on a TDX host](#launch-on-a-tdx-host) describes what differs for a `tdx` output.
+
+```sh
+teesta launch sev-snp
+```
+
+The command runs these steps:
+
+1. It checks that QEMU is available, and verifies every file of the output directory against `SHA256SUMS`.
+2. It reads `launch.json` and checks the prerequisites of the host.
+3. It writes a request disk for the nonce. Without `--nonce`, the nonce is random.
+4. It starts QEMU as an SEV-SNP guest with the firmware of the output, `firmware.fd`, the number of vCPUs and the CPU model of `launch.json`, kernel hashes, direct boot of the kernel, the initramfs and the command line of the output, and the request disk.
+5. It copies the console of the guest to standard output and extracts the evidence from it.
+6. It writes the evidence to a file and prints the matching `teesta verify` command, which has no `--emulation-root`.
+
+Without `--evidence-out FILE`, the evidence file is `.tools/attestation/sev-snp-evidence.json`. This directory is separate from the directory that holds the evidence of `teesta emulate`.
+
+The launch uses the parameters that `LAUNCH_DIGEST` was computed with, so that the hardware reports the recorded value. The command has no option that changes the measurement. The options `--cbitpos N`, with the default `51`, and `--reduced-phys-bits N`, with the default `1`, describe the memory encryption of the host and do not change the measurement. The other options are those of `teesta emulate`; the [CLI reference](/reference/cli/#teesta-launch) lists them.
+
+The host needs SEV-SNP support in KVM, access to `/dev/kvm`, and a QEMU with SEV-SNP guest support, which is QEMU 9.1 or later. The command reports every missing prerequisite in one pass, before it starts anything, and exits with status `1`. The following output is from a machine without SEV-SNP:
+
+```text
+required prerequisites are unavailable:
+- SEV-SNP host support: this host has no SEV-SNP support in KVM (/sys/module/kvm_amd/parameters/sev_snp is missing); use an AMD EPYC host with SEV-SNP enabled in the firmware and a host kernel with SEV-SNP support
+- QEMU SEV-SNP support: /usr/bin/qemu-system-x86_64 has no sev-snp-guest object; use QEMU 9.1 or later
+teesta launch runs the guest in the TEE of the host only; `teesta emulate output/sev-snp` boots it outside a TEE
+```
+
+The command never falls back to emulation.
+
+<Aside type="caution" title="teesta launch has not been run on an SEV-SNP host">
+
+The QEMU command line of `teesta launch` follows the documentation of QEMU for SEV-SNP guests with kernel hashes. Whether the firmware that the build ships supports this launch, and whether the hardware then reports the recorded `LAUNCH_DIGEST`, is decided by the first run on such a host. The repository has a script for that run, `tests/hardware/snp-host.sh`; [`tests/hardware/README.md`](https://github.com/shore-technologies/teesta/blob/main/tests/hardware/README.md) describes it.
+
+</Aside>
+
+### Launch on a TDX host
+
+For a `tdx` output, `teesta launch` boots the image as a TD on an Intel TDX host:
+
+```sh
+teesta launch tdx
+```
+
+The steps are those of the SEV-SNP launch, with these differences:
+
+- QEMU starts a TDX guest with the firmware of the output, `firmware.fd`, direct boot of the kernel, the initramfs and the command line of the output, the CPU model of the host and the number of vCPUs of `launch.json`.
+- The guest gets at least the memory that `launch.json` records as `minMemoryMiB`, which is 2817 MiB for the default settings. `RTMR1` and `RTMR2` were computed for a boot with that much memory. A smaller `--memory` is a usage error, because the hardware would report other values than the build recorded.
+- `--quote-generation unix:PATH|vsock:CID:PORT` names where the quote generation service of Intel listens on the host. The guest obtains its quote through this service. Without the option, the address is `unix:/var/run/tdx-qgs/qgs.socket` when that socket exists, and `vsock:2:4050` otherwise, which is the address that the packaged configuration of the service sets up.
+- Without `--evidence-out FILE`, the evidence file is `.tools/attestation/tdx-evidence.json`.
+
+The host needs TDX support in KVM, access to `/dev/kvm`, a QEMU with TDX guest support, and the quote generation service. For a `unix:` address, the command checks that the socket exists. A `vsock:` address is not probed: a guest whose quote request finds no service prints no evidence, and the command then exits with status `1`. The following output is from a machine without TDX:
+
+```text
+required prerequisites are unavailable:
+- TDX host support: TDX is disabled in KVM (/sys/module/kvm_intel/parameters/tdx is "N"); use an Intel Xeon host with TDX enabled in the firmware, the TDX module loaded and a host kernel with TDX support
+- QEMU TDX support: /usr/bin/qemu-system-x86_64 has no tdx-guest object; use QEMU 10.1 or later, or the QEMU of a distribution with TDX host support
+teesta launch runs the guest in the TEE of the host only; `teesta emulate output/tdx` boots it outside a TEE
+```
+
+<Aside type="caution" title="teesta launch has not been run on a TDX host">
+
+Whether the hardware reports the recorded `MRTD`, `RTMR1` and `RTMR2` for the firmware of the output and the QEMU of the host is decided by the first run on such a host. The repository has a script for that run, `tests/hardware/tdx-host.sh`; [`tests/hardware/README.md`](https://github.com/shore-technologies/teesta/blob/main/tests/hardware/README.md) describes it and lists the preparation of the host.
+
+</Aside>
+
+### Run cca-emu with a request disk
+
+The `run-emu.sh` helper of a `cca-emu` output takes the request disk in the environment variable `REQUEST_DISK`:
+
+```sh
+nonce=$(openssl rand -hex 32)
+teesta attest request --nonce "$nonce" --out request.img
+REQUEST_DISK=request.img CONSOLE_LOG=cca-console.log bash output/cca-emu/run-emu.sh
+```
+
+The CCA host of the emulated stack passes the disk on to the realm as a read-only disk. The guest tool of the realm prints the evidence on the console, which the helper writes to the file that `CONSOLE_LOG` names. Without `CONSOLE_LOG`, the file is `console.log` next to the helper. [Arm CCA evidence](#arm-cca-evidence) describes how to verify this evidence and what it is worth.
+
+### Run nitro-emu with a listener
+
+The emulator of a `nitro-emu` output forwards the connections that the enclave opens to its parent to the host. The listener therefore runs on the host. The host needs the vsock loopback transport of the kernel, which is the module `vsock_loopback`, and `/dev/kvm`.
+
+Start the listener first:
+
+```sh
+nonce=$(openssl rand -hex 32)
+teesta attest request --nonce "$nonce" --tee nitro --serve-vsock 9100 --out evidence.json
+```
+
+Then build the emulator image and boot the enclave, in another terminal:
+
+```sh
+cd output/nitro-emu
+docker build -t tee-nitro-emu -f emulator.Dockerfile .
+docker run --rm --network host --device /dev/kvm --device /dev/vsock \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  -v "$PWD:/emu" tee-nitro-emu
+```
+
+An image that was built without a payload connects to port `9100` of its parent, receives the request and returns its evidence, and the listener writes `evidence.json`. The emulated security module of QEMU issues documents without a certificate chain and without a signature. `teesta verify` accepts such a document with `--allow-unsigned` only:
+
+```sh
+teesta verify output/nitro-emu \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence evidence.json --nonce "$nonce" --allow-unsigned
+```
+
+[Documents of an emulator that does not sign](#documents-of-an-emulator-that-does-not-sign) describes what such a verdict is worth. This emulator run has not been done; see [Limits](#limits).
+
+### Run on AWS with the scripts of the repository
+
+The CLI calls no cloud API and reads no cloud credentials. The repository has shell scripts that run TEESTA images on AWS with the AWS command-line client. `teesta eject` exports them with the rest of `scripts/`.
+
+<Aside type="caution" title="The scripts have not been run on AWS">
+
+No enclave, no EC2 instance and no script of this section has been run on AWS. The scripts were tested against a stand-in for the AWS client only. They create billable resources.
+
+</Aside>
+
+`scripts/cloud/aws.sh` has these commands:
+
+| Command | What it does |
+| --- | --- |
+| `aws.sh run OUTPUT_DIR SERVICE REQUEST_DISK CONSOLE_LOG` | Registers the disk of a `cvm` output, launches one instance of the service with the request disk, waits for the evidence, and removes what it created. |
+| `aws.sh register OUTPUT_DIR SERVICE` | Imports `disk.raw` as an EBS snapshot and registers an AMI with the parameters of `services.json`. It prints the ID of the AMI. |
+| `aws.sh launch OUTPUT_DIR SERVICE IMAGE_ID REQUEST_DISK CONSOLE_LOG` | Launches an instance of the AMI with the request disk as its second volume and waits for the evidence on its serial console. |
+| `aws.sh enclave OUTPUT_DIR TEESTA_BINARY NONCE CONSOLE_LOG` | Runs `enclave.eif` of a `nitro` output on an enclave-enabled parent instance. The parent hands the request to the enclave over vsock and prints the evidence of the enclave on its serial console. |
+| `aws.sh teardown STATE_FILE` | Removes the resources that a run recorded. |
+
+`SERVICE` is `aws-ec2` or `aws-snp`. `REQUEST_DISK` is an image that `teesta attest request` wrote; name the evidence type of the service in it with `--tee`. `CONSOLE_LOG` receives the console output, which `teesta verify --evidence` and `teesta attest inspect` take as it is:
+
+```sh
+export AWS_PROFILE=my-profile AWS_REGION=us-east-2
+export TEESTA_CLOUD_CONFIRM=aws:my-profile:us-east-2
+nonce=$(openssl rand -hex 32)
+teesta attest request --nonce "$nonce" --tee nitrotpm --out request.img
+bash scripts/cloud/aws.sh run output/cvm aws-ec2 request.img console.log
+```
+
+The scripts contain a run in these ways:
+
+- A script does nothing unless `AWS_PROFILE` and `AWS_REGION` name the account and the region, and `TEESTA_CLOUD_CONFIRM` has the value `aws:<profile>:<region>` for exactly those two.
+- Every resource that a run creates is tagged with the run and recorded in a state file under `.tools/cloud/`. When the run ends, the script removes the resources in reverse order. A resource that could not be removed stays on record, and `aws.sh teardown STATE_FILE` removes it later.
+- The script opens no inbound port and attaches no key pair and no instance profile to an instance. The instance metadata service is disabled on the instances that boot a TEESTA image.
+- The script uploads only files of an output directory that matches its `SHA256SUMS`. For an enclave run, it also uploads the `teesta` binary for the parent instance.
+
+The repository has two validation runs that are built on this script, `tests/hardware/cloud-service.sh` for a service of `cvm` and `tests/hardware/aws-nitro-enclave.sh` for the `nitro` target. They write the evidence, the verdicts and a result file. [`tests/hardware/README.md`](https://github.com/shore-technologies/teesta/blob/main/tests/hardware/README.md) describes how to use them, the permissions that the AWS client needs and what each run establishes.
+
+### Run on Google Cloud with the script of the repository
+
+`scripts/cloud/gcp.sh` runs a `cvm` output on Google Cloud with the `gcloud` command-line client. Like the AWS script, it is not part of the CLI, and `teesta eject` exports it with the rest of `scripts/`.
+
+<Aside type="caution" title="The script has not been run on Google Cloud">
+
+No Confidential VM instance has been run with this script. It was tested against a stand-in for the `gcloud` client only. It creates billable resources.
+
+</Aside>
+
+| Command | What it does |
+| --- | --- |
+| `gcp.sh run OUTPUT_DIR SERVICE REQUEST_DISK CONSOLE_LOG` | Creates an image from the disk archive of a `cvm` output, launches one instance of the service with the request disk, waits for the evidence, and removes what it created. |
+| `gcp.sh register OUTPUT_DIR SERVICE` | Uploads `disk.raw.tar.gz` to a storage bucket of the run and creates an image with the guest OS features of `services.json`. It prints the name of the image. |
+| `gcp.sh launch OUTPUT_DIR SERVICE IMAGE REQUEST_DISK CONSOLE_LOG` | Launches an instance of the image with the request disk as its second disk and waits for the evidence on its serial port. |
+| `gcp.sh teardown STATE_FILE` | Removes the resources that a run recorded. |
+
+`SERVICE` is `gcp-tdx` or `gcp-snp`. The instance is a Confidential VM of the machine type `c3-standard-4` for `gcp-tdx` and `n2d-standard-2` on AMD Milan for `gcp-snp`. `CONSOLE_LOG` receives the output of the serial port, which `teesta attest inspect` takes as it is:
+
+```sh
+export GCP_PROJECT=my-project GCP_ZONE=us-central1-a
+export TEESTA_CLOUD_CONFIRM=gcp:my-project:us-central1-a
+nonce=$(openssl rand -hex 32)
+teesta attest request --nonce "$nonce" --tee tdx --out request.img
+bash scripts/cloud/gcp.sh run output/cvm gcp-tdx request.img console.log
+teesta attest inspect console.log --nonce "$nonce"
+```
+
+Both services have the image link `none`, so their evidence can be inspected at platform level only; see [Evidence of a service](#evidence-of-a-service).
+
+The script contains a run in the same ways as the AWS script:
+
+- It does nothing unless `GCP_PROJECT` and `GCP_ZONE` name the project and the zone, and `TEESTA_CLOUD_CONFIRM` has the value `gcp:<project>:<zone>` for exactly those two.
+- Every resource that a run creates is labelled with the run and recorded in a state file under `.tools/cloud/`. When the run ends, the script removes the resources in reverse order. A resource that could not be removed stays on record, and `gcp.sh teardown STATE_FILE` removes it later.
+- The instance has no external address, no service account and no access scopes.
+- The script uploads only files of an output directory that matches its `SHA256SUMS`, and the request disk.
+
+The validation run `tests/hardware/cloud-service.sh` takes `gcp-tdx` or `gcp-snp` as its service. [`tests/hardware/README.md`](https://github.com/shore-technologies/teesta/blob/main/tests/hardware/README.md) describes it and the permissions that the `gcloud` client needs.
+
+### Run on Azure with the script of the repository
+
+`scripts/cloud/azure.sh` runs a `cvm` output on Azure with the `az` command-line client. Like the other two scripts, it is not part of the CLI, and `teesta eject` exports it with the rest of `scripts/`.
+
+<Aside type="caution" title="The script has not been run on Azure">
+
+No confidential VM has been run with this script. It was tested against a stand-in for the `az` client only. It creates billable resources. Whether an Azure confidential VM boots the `cvm` disk is unconfirmed; see [Limits](#limits).
+
+</Aside>
+
+| Command | What it does |
+| --- | --- |
+| `azure.sh run OUTPUT_DIR SERVICE REQUEST_DISK CONSOLE_LOG` | Creates an image version from the VHD of a `cvm` output, launches one confidential VM of the service with the request disk, waits for the evidence, and removes what it created. |
+| `azure.sh register OUTPUT_DIR SERVICE` | Uploads `disk.vhd` and creates a Compute Gallery image version for confidential VMs from it. It prints the ID of the image version. |
+| `azure.sh launch OUTPUT_DIR SERVICE IMAGE_ID REQUEST_DISK CONSOLE_LOG` | Launches a VM of the image version with the request disk as its data disk and waits for the evidence in its serial log. |
+| `azure.sh teardown STATE_FILE` | Removes the resources that a run recorded. |
+
+`SERVICE` is `azure-snp` or `azure-tdx`. The VM has the size `Standard_DC2as_v5` for `azure-snp` and `Standard_DC2es_v5` for `azure-tdx`. `CONSOLE_LOG` receives the serial log of the VM, which Azure keeps as part of the boot diagnostics, and which `teesta verify --evidence` and `teesta attest inspect` take as it is:
+
+```sh
+export AZURE_SUBSCRIPTION=my-subscription AZURE_LOCATION=westeurope
+export TEESTA_CLOUD_CONFIRM=azure:my-subscription:westeurope
+nonce=$(openssl rand -hex 32)
+teesta attest request --nonce "$nonce" --tee azure-vtpm --out request.img
+bash scripts/cloud/azure.sh run output/cvm azure-snp request.img console.log
+```
+
+[Azure confidential VMs](#azure-confidential-vms) describes how to verify this evidence and what the verdict leaves open.
+
+The script contains a run in these ways:
+
+- It does nothing unless `AZURE_SUBSCRIPTION` and `AZURE_LOCATION` name the subscription and the region, and `TEESTA_CLOUD_CONFIRM` has the value `azure:<subscription>:<location>` for exactly those two.
+- Everything of a run lives in one resource group of its own, which is recorded in a state file under `.tools/cloud/`. When the run ends, the script deletes the resource group as a whole. A resource group that could not be deleted stays on record, and `azure.sh teardown STATE_FILE` removes it later.
+- The VM has no public address, no inbound rule, no managed identity and no login.
+- The script uploads only files of an output directory that matches its `SHA256SUMS`, and the request disk.
+
+The validation run `tests/hardware/cloud-service.sh` takes `azure-snp` or `azure-tdx` as its service. Its result file lists the measurements that were not compared, which names the paravisor. [`tests/hardware/README.md`](https://github.com/shore-technologies/teesta/blob/main/tests/hardware/README.md) describes it, the permissions that the `az` account needs and the questions that a first run on Azure settles.
+
+## Verify evidence against a build
+
+Pass the evidence and the nonce to `teesta verify`, together with the identity options of the build:
+
+```sh
+teesta verify output/sev-snp \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence console.log --nonce "$nonce"
+```
+
+The command first verifies the build chain as described in [Signing and verification with cosign](/guides/signing-and-verification/#verify-a-build): both signatures, the provenance statement and every file in `SHA256SUMS`. It then checks the runtime links and prints one line for each. The following table describes the links for SEV-SNP evidence. [Intel TDX evidence](#intel-tdx-evidence) has the table for a TD quote, [Arm CCA evidence](#arm-cca-evidence) has the table for a realm, [AWS Nitro Enclaves and EC2 instance attestation](#aws-nitro-enclaves-and-ec2-instance-attestation) has the table for the AWS evidence types, and [Azure confidential VMs](#azure-confidential-vms) has the table for the evidence of a virtual TPM.
+
+| Link | What it checks |
+| --- | --- |
+| `vendor-chain` | The certificate of the key that signed the report chains to a root certificate of AMD. The root certificates for Milan, Genoa and Turin are pinned in the `teesta` binary. Reports signed by a VCEK and reports signed by a VLEK are both accepted, and the verdict names the key type. |
+| `report-signature` | The report is signed by that key. |
+| `freshness` | The report data binds the nonce that you passed with `--nonce`. |
+| `appraisal-policy` | Debug is disabled. With `--min-tcb`, the TCB versions of the report are at least the given minimum. |
+| `key-binding` | The report binds the key hash that you passed with `--key-hash`. The line appears only with that option. |
+| `measurements` | The values that the report states equal the values in `measurements.json`. |
+
+`--evidence` requires `--nonce`. The other runtime options require `--evidence`. Without `--evidence`, the command verifies the build chain only.
+
+### How measurements are compared
+
+The evidence must come from the TEE of the target. A `sev-snp` output directory accepts SEV-SNP evidence only, a `tdx` output directory accepts TD quotes only, a `cca-emu` output directory accepts Arm CCA evidence only, and a `nitro` or `nitro-emu` output directory accepts the evidence of a Nitro Enclave only. Evidence of another type fails with a line such as `evidence-format: fail (target tdx expects tdx evidence, got sev-snp)`. An output with services, such as that of `cvm`, accepts the evidence type of the service that `--service` names.
+
+Every entry of `measurements.json` gets one of these results:
+
+| Result | Meaning |
+| --- | --- |
+| `match` | The evidence reports this value, the expected value is known, and the two are equal. For SEV-SNP, the reported value is `LAUNCH_DIGEST`; for Intel TDX, the reported values are `MRTD` and the registers `RTMR0` to `RTMR3`; for Arm CCA, the reported value is `RIM`; for a Nitro Enclave and for a NitroTPM, the reported values are PCRs; for an Azure confidential VM, the reported values are the PCRs of the virtual TPM and `PARAVISOR`. |
+| `mismatch` | The evidence reports another value than the expected one. The verdict fails. |
+| `not-compared` | The entry is not part of the evidence, such as `kernel_sha256`, `initrd_sha256` and `cmdline_sha256`, or the build recorded it as not computed. The line states the reason. |
+
+A verdict without any compared measurement fails; the `measurements` line then reads `fail (no measurements were compared)`.
+
+When the build recorded a value as not computed, supply the expected value yourself with `--reference NAME=HEX`. The `cca-emu` target records `RIM` in this way, so its evidence is compared only with `--reference RIM=<hex>`. The `tdx` target records `RTMR0` in this way; its other registers are compared without a reference. The Azure services of `cvm` record `PARAVISOR` in this way; see [The measurement of the paravisor](#the-measurement-of-the-paravisor). The option may be repeated. It is rejected for a value that the build computed, and for a name that the evidence does not report.
+
+### Vendor collateral and TCB
+
+This section applies to SEV-SNP evidence. The report can carry the certificates that the host supplied. Collateral that the report does not carry is fetched from AMD's key distribution service and cached under `.tools/attestation/amd/`.
+
+- `--collateral DIR` uses vendor collateral from this directory only. The command then makes no network request for collateral.
+- `--min-tcb HEX` sets the minimum SEV-SNP TCB version, as 16 hexadecimal digits with an optional `0x` prefix. The current, committed, launch and reported TCB of the report must each be at least that value in every component.
+
+For a TD quote, the collateral comes from Intel and decides a link of its own, and `--min-tcb` has another format; see [TCB status and Intel's collateral](#tcb-status-and-intels-collateral). Azure evidence uses the collateral and the `--min-tcb` format of the hardware TEE of the instance. Arm CCA and the AWS evidence types have no collateral and no minimum TCB.
+
+### Evidence of a service
+
+The output of the `cvm` target has service profiles: one set of measurements for each cloud service that can run the disk. For such an output, name the service whose evidence you verify with `--service`:
+
+```sh
+teesta verify output/cvm \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence console.log --nonce "$nonce" --service aws-ec2
+```
+
+The command then accepts only the evidence type of that service and compares only the measurements of that service. For `aws-ec2`, the evidence type is `nitrotpm`, and the compared measurements are `aws-ec2.PCR4` and `aws-ec2.PCR12`. Without `--service`, the command exits with status `2` and lists the services of the output.
+
+Each service has an image link, which states what ties the image to the evidence of the service. For a service whose image link is `none`, such as `aws-snp` and `gcp-tdx`, the hardware report describes the firmware of the provider and not the image. The verdict then fails with the link `image-link`, and its message points to `teesta attest inspect`.
+
+For the Azure services, the image link is `via-vtpm`: the evidence type is `azure-vtpm`, and the compared measurement is `azure-snp.PCR11` or `azure-tdx.PCR11`. [Azure confidential VMs](#azure-confidential-vms) describes the links of such a verdict and what it leaves open.
+
+<Aside type="caution" title="Three services of cvm can be verified, and none has been run">
+
+Of the six services of `cvm`, `aws-ec2`, `azure-snp` and `azure-tdx` can pass `teesta verify --service`. No instance of any service has been run, so a passing verdict for them is unconfirmed. A verdict for an Azure service compares the measurement of Microsoft's paravisor with nothing unless you supply a reference for it. The services `aws-snp`, `gcp-snp` and `gcp-tdx` have the image link `none`; their evidence can be inspected at platform level with `teesta attest inspect`. [The cvm target and its services](/reference/cvm/#verify-evidence-of-a-service) describes the services and the rules.
+
+</Aside>
+
+## The verdict
+
+The following output is the runtime part of a passing run. The evidence was signed by a test chain; see [The emulation root](#the-emulation-root). The example leaves out the lines that list the certificates of the chain and the TCB versions, and shortens the launch digest.
+
+```text
+vendor-chain: pass (VCEK certificate chains to the test-only emulation root; not an AMD root)
+report-signature: pass (report version 2 is signed by the VCEK)
+freshness: pass (report data binds the key hash, nonce and user data)
+appraisal-policy: pass (debug is disabled)
+key-binding: pass (the report binds the expected key hash)
+measurements: pass (1 of 4 measurements compared, all match)
+depends on: a test-only chain or key that the verifier was given
+signing key: VCEK
+key hash: 4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b
+measurement LAUNCH_DIGEST: match (expected b1c29f84..., reported b1c29f84...)
+measurement cmdline_sha256: not-compared (not a value that the evidence reports)
+measurement initrd_sha256: not-compared (not a value that the evidence reports)
+measurement kernel_sha256: not-compared (not a value that the evidence reports)
+transparency SHA256SUMS.sigstore.json: index 0 in rekor-local
+transparency provenance.sigstore.json: index 1 in rekor-local
+runtime: pass (NOT rooted in hardware: emulation)
+```
+
+The `depends on` line names who the verdict rests on. For evidence that is rooted in hardware, it names the vendor of the TEE, which is `AMD` for SEV-SNP, `Intel` for TDX and `AWS Nitro` for the two AWS evidence types, or the parties of the service with `--service`. For the Azure services, these parties are `AMD` or `Intel`, and `Microsoft paravisor`; `teesta attest inspect`, which knows no service, names `Microsoft paravisor` only. For evidence that is checked with `--emulation-root`, it reads as in the example. The line is present when the evidence was appraised, and it is absent for an unsigned document that `--allow-unsigned` accepted.
+
+With `--service`, the output also has the line `service: NAME (image link: ...)` before the `depends on` line.
+
+The `transparency` lines name the transparency-log entries of the two signature bundles of the build. The last line is the result. It also says whether the evidence is rooted in hardware:
+
+| Last line | Meaning |
+| --- | --- |
+| `runtime: pass (rooted in hardware)` | The evidence verifies against a vendor root that is pinned in the `teesta` binary. |
+| `runtime: pass (NOT rooted in hardware: emulation)` | The evidence verifies against a chain or a key that the verifier supplied with `--emulation-root`. |
+| `runtime: pass (NOT rooted in hardware: no trusted signature)` | The evidence is an unsigned document that `--allow-unsigned` accepted. |
+
+The exit status is `0` when the build chain and every runtime link pass, `1` when a link fails, and `2` for a usage error.
+
+### The verdict as JSON
+
+`--result FILE` writes the verdict to a file. The following example belongs to a run like the one above and is shortened:
+
+```json title="verdict.json"
+{
+  "version": 1,
+  "scope": "image",
+  "target": "sev-snp",
+  "tee": "sev-snp",
+  "result": "pass",
+  "rooted": "emulation",
+  "dependsOn": ["a test-only chain or key that the verifier was given"],
+  "keyType": "VCEK",
+  "keyHash": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+  "debug": false,
+  "links": [{"name": "vendor-chain", "status": "pass", "detail": "VCEK certificate chains to the test-only emulation root; not an AMD root"}],
+  "measurements": [
+    {"name": "LAUNCH_DIGEST", "expected": "b1c2...", "reported": "b1c2...", "status": "match"},
+    {"name": "kernel_sha256", "expected": "83c9...", "status": "not-compared", "detail": "not a value that the evidence reports"}
+  ],
+  "transparency": [{"bundle": "SHA256SUMS.sigstore.json", "origin": "rekor-local", "index": 0, "treeSize": 1, "rootHash": "afbe..."}],
+  "anchors": []
+}
+```
+
+| Key | Content |
+| --- | --- |
+| `scope` | `image` for `teesta verify`, `platform` for `teesta attest inspect`. |
+| `result` | `pass` or `fail`. |
+| `rooted` | `hardware`, `emulation` or `unsigned`. The value `unsigned` belongs to a verdict without a trusted signature: a document that `--allow-unsigned` accepted, or a verdict that failed before a signature was verified. |
+| `service`, `imageLink` | With `--service`, the name of the service and its image link: `measured`, `via-vtpm` or `none`. |
+| `dependsOn` | Who the verdict rests on: the vendor of the TEE, the parties of the service, or a test-only chain or key that the verifier was given. Present when the evidence was appraised; absent for an unsigned document. |
+| `tee` | The type of the evidence: `sev-snp`, `tdx`, `cca`, `nitro`, `nitrotpm` or `azure-vtpm`. |
+| `keyType` | The type of the key that signed the report: `VCEK` or `VLEK` for SEV-SNP, `Intel PCK` for TDX, `platform key` for Arm CCA, `AWS Nitro Enclaves` for a Nitro Enclave and `AWS NitroTPM` for a NitroTPM. For Azure evidence, the key type of the hardware report followed by the key of the virtual TPM, such as `VCEK, vTPM attestation key`. |
+| `keyHash` | The key hash that the report binds, as 64 hexadecimal digits. It is all zero when the request named none. |
+| `debug` | Whether the report states that debug is enabled. For a Nitro Enclave, whether the document shows debug mode. |
+| `tcb` | For SEV-SNP, the current, committed, launch and reported TCB versions. For TDX, the values that [Intel TDX evidence](#intel-tdx-evidence) lists. For Arm CCA, the claims that [Arm CCA evidence](#arm-cca-evidence) lists. For the AWS evidence types, the module ID, the digest algorithm and the time stamp of the document. For Azure evidence, the values that [Azure confidential VMs](#azure-confidential-vms) lists. |
+| `chain` | The subject, the SHA-256 fingerprint and the validity of each certificate of the chain. |
+| `links` | The links with their status and detail, in the order of the text output. |
+| `measurements` | One entry for each measurement with its status. |
+| `transparency` | The transparency-log entries of the signature bundles. |
+| `anchors` | Always an empty list. |
+
+## Inspect evidence without an image
+
+`teesta attest inspect` appraises evidence at platform level, without an output directory:
+
+```sh
+teesta attest inspect console.log --nonce "$nonce"
+```
+
+The argument is the JSON document, a console log that contains the evidence between the markers, or `-` for standard input.
+
+The command checks the vendor certificate chain, the report signature and the appraisal policy. It checks freshness only when `--nonce` is given; otherwise the `freshness` line has the status `not-checked`. It lists every measurement that the report states as `not-compared`, with the reported value, and never prints a verdict about an image. Its last line has this form:
+
+```text
+platform: pass (rooted in hardware); image: not checked
+```
+
+For evidence that is checked with `--emulation-root`, the line reads `platform: pass (NOT rooted in hardware: emulation); image: not checked`. For an unsigned document that `--allow-unsigned` accepted, it reads `platform: pass (NOT rooted in hardware: no trusted signature); image: not checked`.
+
+The command accepts `--nonce`, `--key-hash`, `--emulation-root`, `--allow-unsigned`, `--collateral`, `--min-tcb` and `--result` with the same meaning as for `teesta verify`. The exit status is `0` when the platform links pass, `1` when one fails, and `2` for a usage error.
+
+This command is the way to appraise evidence of a service whose image link is `none`, such as the SEV-SNP report of an `aws-snp` or a `gcp-snp` instance and the TD quote of a `gcp-tdx` instance.
+
+[What is attested where](/reference/attestation-overview/) lists, for each target and service, whether `teesta verify` or `teesta attest inspect` checks its evidence.
+
+## Bind a key of the payload
+
+A report has 64 bytes of report data. The guest tool fills them as follows:
+
+```text
+keyHash (32 bytes) || SHA-256(nonce || userData) (32 bytes)
+```
+
+`keyHash` is 32 zero bytes when the request names none. `userData` is empty when the request carries none. Every evidence type binds these 64 bytes: an SEV-SNP report and a TD quote carry them as their report data, a CCA token as the challenge of the realm, and an AWS attestation document in its fields `public_key` and `nonce`. The TPM quote of Azure evidence carries their SHA-256 digest as its qualifying data.
+
+A payload that attests itself can put the hash of its own public key in the first half and the nonce of the verifier in the second half. One report then has two purposes: it shows that the image matches the build, and it ties a key to that image. The payload passes the hash with `--key-hash`:
+
+```sh
+/teesta/teesta attest evidence --nonce "$nonce" --key-hash "$key_hash" --out /tmp/evidence.json
+```
+
+The verifier requires that hash with `teesta verify --key-hash`:
+
+```sh
+teesta verify output/sev-snp \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence evidence.json --nonce "$nonce" --key-hash "$key_hash"
+```
+
+The key hash is exactly 32 bytes, written as 64 hexadecimal digits. How the payload learns the nonce and how it returns the evidence is the protocol of the payload.
+
+A request disk can carry the key hash and user data as well:
+
+```sh
+teesta attest request --nonce "$nonce" --key-hash "$key_hash" --user-data ./context.bin --out request.img
+```
+
+These rules apply to `teesta attest evidence`:
+
+- `--key-hash` together with `--request` or `--vsock` is allowed when the request carries no key hash. A key hash that differs from the one in the request is an error.
+- `--user-data` cannot be combined with `--request` or `--vsock`, because the request carries the user data.
+
+## The emulation root
+
+`teesta verify` and `teesta attest inspect` accept evidence that no vendor root vouches for only when the caller names the trust anchor with `--emulation-root FILE`. The file is a PEM file, and its content depends on the TEE:
+
+| TEE | Content of the file | Without the option |
+| --- | --- | --- |
+| AMD SEV-SNP | A test-only certificate chain, such as the `root.pem` that [`teesta emulate`](/guides/emulation/#the-test-chains) creates for `sev-snp`. | The chain of the report is checked against AMD's root certificates. Evidence that a test chain signed fails at `vendor-chain`. |
+| Intel TDX | The root certificate of a test-only chain, such as the `root.pem` that [`teesta emulate`](/guides/emulation/#the-test-chains) creates for `tdx`. It replaces Intel's root certificate. | The chain of the quote is checked against the Intel SGX root certificate. A quote that a test chain signed fails at `vendor-chain`. |
+| Arm CCA | The public key of the platform: one `PUBLIC KEY` block or one `CERTIFICATE` block. | The `vendor-chain` link fails and says that a platform key is required. |
+| AWS Nitro Enclaves, NitroTPM | The root certificate of a private test chain, as one or more `CERTIFICATE` blocks. It replaces the AWS root certificate. | The chain of the document is checked against the AWS Nitro Enclaves root certificate. A document that another chain signed fails at `vendor-chain`. |
+| Azure confidential VMs | The file for the hardware TEE of the instance: a test-only certificate chain for an SEV-SNP report, or the root certificate of a test-only chain for a TD quote. | The hardware report is checked against the root certificates of AMD or the Intel SGX root certificate. Evidence whose hardware report a test chain signed fails at `vendor-chain`. |
+
+With the option, the evidence is checked against that file only, and every verdict says so:
+
+```text
+runtime: pass (NOT rooted in hardware: emulation)
+```
+
+The JSON form of such a verdict has `"rooted": "emulation"`.
+
+<Aside type="caution">
+
+A verdict that is not rooted in hardware says nothing about a real TEE. Do not use `--emulation-root` or `--allow-unsigned` to accept evidence from a production system.
+
+</Aside>
+
+### Documents of an emulator that does not sign
+
+The emulated security module of QEMU, which the `nitro-emu` target runs under, issues attestation documents without a certificate chain and without a signature. `teesta verify` and `teesta attest inspect` accept such a document only with `--allow-unsigned`:
+
+| | Without `--allow-unsigned` | With `--allow-unsigned` |
+| --- | --- | --- |
+| `vendor-chain` | Fails. The message names the option. | `not-checked`. |
+| `report-signature` | Not reached. | `not-checked`. |
+| `freshness`, `appraisal-policy`, `key-binding`, PCRs | Not reached. | Checked as for a signed document. |
+| Last line | `runtime: fail (NOT rooted in hardware: no trusted signature)` | `runtime: pass (NOT rooted in hardware: no trusted signature)` when every other link passes. |
+
+The JSON form of such a verdict has `"rooted": "unsigned"`.
+
+The option does not excuse a signed document whose chain is not trusted; such a document still fails at `vendor-chain`. It applies to the evidence type `nitro` only, because no emulator issues unsigned documents of another type. It cannot be combined with `--emulation-root`, which is a usage error: evidence is either unsigned or signed by the given chain.
+
+A verdict with `--allow-unsigned` shows that the request path of the enclave works and that the emulator computed the expected PCRs for the image. It proves nothing about where the document comes from, because anyone can forge an unsigned document.
+
+## Intel TDX evidence
+
+Inside a TDX guest, which Intel calls a TD, `teesta attest evidence` collects a TD quote through the report interface of the kernel. `teesta attest inspect` and `teesta verify --evidence` appraise the quote. The evidence document has `"tee": "tdx"`, and its `report` is the TD quote. TEESTA appraises quotes of version 4.
+
+<Aside type="caution" title="Not run in a TDX guest">
+
+No TDX guest has produced evidence with TEESTA: nothing has run in a TD, on a TDX host or on Google Cloud. The collector was tested against a stand-in for the kernel interface, and the appraisal mostly with quotes of private test chains. No genuine quote has passed the TCB status evaluation in the tests of TEESTA. [Limits](#limits) has the details.
+
+</Aside>
+
+### Collection
+
+The guest needs the kernel modules `tsm` and `tdx-guest`. The images of the `tdx` and `cvm` targets carry these modules and load them at boot. The host must run the quote generation service of Intel, because the quoting enclave on the host produces the quote for the guest.
+
+The collector is available only in a TDX guest, where the device `/dev/tdx_guest` exists. On another machine, the guest tool reports `no TDX guest interface is usable: the TDX guest device /dev/tdx_guest does not exist: this is not a TDX guest, or its tdx-guest module is not loaded`.
+
+### Links
+
+The links are checked and printed in this order:
+
+| Link | What it checks |
+| --- | --- |
+| `vendor-chain` | The PCK certificate that the quote carries chains to the Intel SGX root certificate, which is pinned in the `teesta` binary. |
+| `report-signature` | The PCK key signs the report of the quoting enclave, that report binds the attestation key, and the attestation key signs the quote. |
+| `tcb-status` | Intel rates the platform, the TDX module and the quoting enclave as up to date. See [TCB status and Intel's collateral](#tcb-status-and-intels-collateral). |
+| `freshness` | The 64 bytes of report data of the quote equal the binding of the key hash, the nonce and the user data; see [Bind a key of the payload](#bind-a-key-of-the-payload). |
+| `appraisal-policy` | The debug attribute of the TD is clear. With `--min-tcb`, every component of the TEE TCB SVN of the quote is at least the given minimum. |
+| `key-binding` | The report data binds the key hash that you passed with `--key-hash`. The line appears only with that option. |
+| `measurements` | The `MRTD` and the runtime measurement registers of the quote equal the values of the build. |
+
+The pinned root certificate is the Intel SGX Root CA, which Intel publishes for its provisioning certification service. The SHA-256 fingerprint of its DER encoding is:
+
+```text
+44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3
+```
+
+A verdict that verifies against this root and passes every link ends with `rooted in hardware` and has the line `depends on: Intel`. The key type of such a verdict is `Intel PCK`.
+
+The CLI has no option that checks the PCK certificate against the certificate revocation lists of Intel, so a verdict has no link for revocation.
+
+### TCB status and Intel's collateral
+
+The `tcb-status` link evaluates the TCB of the platform against two statements that Intel signs: the TCB information for the platform, and the identity of the quoting enclave.
+
+TEESTA fetches both from the provisioning certification service of Intel, `api.trustedservices.intel.com`, and caches them under `.tools/attestation/intel/`. A cached response is used for 24 hours. With `--collateral DIR`, the command reads the collateral from that directory only and makes no network request. The directory holds the files as the cache keeps them, so a copy of `.tools/attestation/intel/` from a machine with network access serves as a collateral directory. Intel's collateral states the date of its next update, and it is rejected after that date.
+
+The link has these outcomes:
+
+| Status | When | Detail of the line |
+| --- | --- | --- |
+| `pass` | Intel rates the platform, the TDX module and the quoting enclave as up to date. | The detail states the rating `UpToDate` and where the collateral came from. The `tcb` values of the verdict then include `status`. |
+| `fail` | Intel gives any other rating, for example that the platform needs a microcode or firmware update. | The detail starts with `Intel's collateral does not rate the platform UpToDate:` and gives the status of Intel. |
+| `fail` | The collateral cannot be had, from the network or from the collateral directory. | The detail starts with `the TCB status was not evaluated: Intel's collateral is unavailable:`. |
+| `not-checked` | The quote is checked with `--emulation-root`. | `an emulated platform has no Intel TCB collateral; its TCB status is not evaluated`. |
+
+Only an up-to-date rating passes. The CLI has no option that accepts another rating. A verdict states a TCB status only when the status was evaluated.
+
+`--min-tcb HEX` sets a minimum for the TEE TCB SVN of the quote, as 32 hexadecimal digits with an optional `0x` prefix. The 16 bytes are one security version number for each component, in the order of the quote, and each component of the quote must be at least the given one. The verdict lists the value of the quote as `tee-tcb-svn`.
+
+### Measurements
+
+A TD quote reports five values: `MRTD`, which measures the initial memory of the TD and therefore the firmware, and the runtime measurement registers `RTMR0`, `RTMR1`, `RTMR2` and `RTMR3`.
+
+| Value | In `measurements.json` of a `tdx` build | Result in a verdict |
+| --- | --- | --- |
+| `MRTD`, `RTMR1`, `RTMR2` | Computed. | Compared; `match` or `mismatch`. |
+| `RTMR0` | Not computed, because it depends on the TD configuration that the host chooses. | `not-compared`, unless `--reference RTMR0=HEX` supplies the expected value. |
+| `RTMR3` | Not recorded. | Not listed. |
+
+Verify the evidence of a TD against a `tdx` output directory:
+
+```sh
+teesta verify output/tdx \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence console.log --nonce "$nonce"
+```
+
+In the text output, the `tcb` lines state the TEE TCB SVN, `MRSEAM` and the signer of the TDX module, the TD attributes, XFAM, the security versions of the quoting enclave, and the platform values of the PCK certificate. Once the TCB status was evaluated, they also state `status`. The JSON verdict has the same values under `tcb`.
+
+### A quote under a test chain
+
+`--emulation-root FILE` replaces the root certificate of Intel with the given root certificate. The quote is then checked against that root only, `tcb-status` is `not-checked`, and the verdict is `NOT rooted in hardware: emulation`. Without the option, a quote that a test chain signed fails at `vendor-chain`.
+
+The following output is the runtime part of a passing run for a quote that [`teesta emulate tdx`](/guides/emulation/) produced. The example leaves out the lines that list the certificates of the chain and most `tcb` lines, and shortens the registers.
+
+```text
+vendor-chain: pass (PCK certificate chains to the test-only emulation root; not an Intel root)
+report-signature: pass (the PCK key signs the QE report, the QE report binds the attestation key, and that key signs the quote)
+tcb-status: not-checked (an emulated platform has no Intel TCB collateral; its TCB status is not evaluated)
+freshness: pass (report data binds the key hash, nonce and user data)
+appraisal-policy: pass (debug is disabled)
+key-binding: pass (the report binds the expected key hash)
+measurements: pass (3 of 8 measurements compared, all match)
+depends on: a test-only chain or key that the verifier was given
+signing key: Intel PCK
+key hash: fcb321c266dd7bea35416f0fda3058d28d2bd538f99a06df24cb7cf06281c755
+tcb td-attributes: 0x0000000010000000
+tcb tee-tcb-svn: 05010900000000000000000000000000
+tcb xfam: 0x00000000000000e7
+measurement MRTD: match (expected 310e1607..., reported 310e1607...)
+measurement RTMR0: not-compared (depends on the TD configuration chosen by the host (TD HOB, ACPI tables, boot variables), not on the image alone)
+measurement RTMR1: match (expected 90d524a5..., reported 90d524a5...)
+measurement RTMR2: match (expected 8507cc6f..., reported 8507cc6f...)
+measurement cmdline_sha384: not-compared (not a value that the evidence reports)
+measurement initrd_sha384: not-compared (not a value that the evidence reports)
+measurement kernel_sha384: not-compared (not a value that the evidence reports)
+measurement uki_sha384: not-compared (not a value that the evidence reports)
+transparency SHA256SUMS.sigstore.json: index 4 in rekor-local
+transparency provenance.sigstore.json: index 5 in rekor-local
+runtime: pass (NOT rooted in hardware: emulation)
+```
+
+### The Intel TDX service of Google Cloud
+
+The service `gcp-tdx` of the `cvm` target has the evidence type `tdx`. Its quote can be inspected at platform level with `teesta attest inspect`, which checks the chain, the signatures, the TCB status and the freshness. The image link of the service is `none`: `MRTD` describes the firmware of Google, and the build records `gcp-tdx.RTMR1` and `gcp-tdx.RTMR2` as not computed. `teesta verify --service gcp-tdx` therefore fails at `image-link`. See [The cvm target and its services](/reference/cvm/#services-and-image-links).
+
+## Arm CCA evidence
+
+Inside a realm, `teesta attest evidence` collects a CCA attestation token through the TSM report interface of the kernel, whose provider is `arm_cca_guest`. `teesta attest inspect` and `teesta verify --evidence` appraise the token. The evidence document has `"tee": "cca"`, and its `report` is the token.
+
+A CCA token has two parts: a platform token, which the platform signs, and a realm token, which the realm attestation key signs.
+
+### The platform key
+
+The `teesta` binary pins no Arm vendor root. The platform token is verified against a platform public key that you supply with `--emulation-root FILE`. Because the key comes from the caller, every verdict for CCA evidence is `NOT rooted in hardware: emulation`. No hardware-rooted CCA verdict is possible with TEESTA.
+
+### Links
+
+| Link | What it checks |
+| --- | --- |
+| `vendor-chain` | The platform token is signed by the platform key that you supplied. |
+| `report-signature` | The realm token is signed by the realm attestation key, and the platform token binds that key. |
+| `freshness` | The challenge of the realm token is the 64-byte binding of the key hash, the nonce and the user data; see [Bind a key of the payload](#bind-a-key-of-the-payload). |
+| `appraisal-policy` | The lifecycle state of the platform is `secured`. `--min-tcb` is not available for Arm CCA; the link fails when the option is given. |
+| `key-binding` | The challenge binds the key hash that you passed with `--key-hash`. The line appears only with that option. |
+| `measurements` | The realm initial measurement of the token equals the reference value. |
+
+### Measurements
+
+The token reports `RIM`, the realm initial measurement. The `cca-emu` target records `RIM` as not computed, because the value depends on the layout that kvmtool generates at launch. `teesta verify` therefore compares it only when you supply the expected value:
+
+```sh
+teesta verify output/cca-emu \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence cca-console.log --nonce "$nonce" \
+  --emulation-root cca-platform.pub --reference RIM="$rim"
+```
+
+The output then has the line `measurement RIM: match (...)`, and the digests of the realm kernel, the initramfs and the command line are listed as `not-compared`. Without `--reference`, the verdict fails with `measurements: fail (no measurements were compared)`.
+
+TEESTA computes no `RIM`. The reference value must come from a source that the verifier trusts. `teesta attest inspect` prints the value that a token reports, as `measurement RIM: not-compared (reported c4c4...)`; a reference that is copied from the evidence itself shows nothing about the image.
+
+In the text output, the `tcb` lines state the platform profile, the implementation ID, the instance ID and the lifecycle state of the platform, and the hash algorithm of the realm. For a realm token that states them, the lines also show the realm instance ID and the MEC policy. The JSON verdict has the same values under `tcb`.
+
+### Evidence from cca-emu
+
+On the emulated stack of `cca-emu`, the platform token and the realm attestation key are public test values of TF-A. Anyone can forge such evidence. It is a check of the format and of the wiring only.
+
+The matching platform public key is the public half of the CCA test key of TF-A and TF-M. The key is the file `cca_platform.pem` in the `iat-verifier` test data of the TF-M tools repository. Extract the public key from it:
+
+```sh
+openssl ec -in cca_platform.pem -pubout -out cca-platform.pub
+```
+
+Pass `cca-platform.pub` with `--emulation-root`. [Run cca-emu with a request disk](#run-cca-emu-with-a-request-disk) shows how to get the evidence.
+
+## AWS Nitro Enclaves and EC2 instance attestation
+
+Two evidence types come from AWS:
+
+- `nitro` is the evidence of an AWS Nitro Enclave. Inside the enclave, `teesta attest evidence` asks the Nitro Secure Module for an attestation document. The targets `nitro` and `nitro-emu` produce this evidence.
+- `nitrotpm` is the evidence of Amazon EC2 instance attestation. On the instance, `teesta attest evidence` asks the NitroTPM for an attestation document. The service `aws-ec2` of the `cvm` target produces this evidence.
+
+The evidence document has `"tee": "nitro"` or `"tee": "nitrotpm"`, and its `report` is the attestation document that the Nitro Secure Module or the NitroTPM returned, which is a COSE_Sign1 message. `teesta attest inspect` and `teesta verify --evidence` appraise both types in the same way.
+
+<Aside type="caution" title="Not run on AWS">
+
+No enclave and no EC2 instance has produced evidence with TEESTA. The collectors were tested against stand-ins for the security module and the TPM, and the appraisal mostly with documents of a private test chain. [Limits](#limits) has the details.
+
+</Aside>
+
+### Links
+
+| Link | What it checks |
+| --- | --- |
+| `vendor-chain` | The certificate of the document chains through the certificates that the document carries to the AWS Nitro Enclaves root certificate, which is pinned in the `teesta` binary. The validity of the certificates is checked at the time stamp of the document, because the certificate of a document is valid for a few hours only. |
+| `report-signature` | The document is signed by its certificate, with an ES384 signature. |
+| `freshness` | The document carries the 64-byte binding in two of its fields: `public_key` holds the first 32 bytes, which are the key hash, and `nonce` holds the last 32 bytes, which bind the nonce and the user data. See [Bind a key of the payload](#bind-a-key-of-the-payload). |
+| `appraisal-policy` | For `nitro`, the enclave does not run in debug mode. `--min-tcb` has no meaning for either type; the link fails when the option is given. |
+| `key-binding` | The document binds the key hash that you passed with `--key-hash`. The line appears only with that option. |
+| `measurements` | The PCRs that the document reports equal the values of the build. |
+
+The pinned root certificate is the one that AWS publishes for Nitro Enclaves and for NitroTPM. Its subject is `C=US, O=Amazon, OU=AWS, CN=aws.nitro-enclaves`, and its SHA-256 fingerprint is:
+
+```text
+64:1A:03:21:A3:E2:44:EF:E4:56:46:31:95:D6:06:31:7E:D7:CD:CC:3C:17:56:E0:98:93:F3:C6:8F:79:BB:5B
+```
+
+A verdict that verifies against this root ends with `rooted in hardware` and has the line `depends on: AWS Nitro`, or the parties of the service with `--service`.
+
+### Debug mode of an enclave
+
+An enclave that runs in debug mode reports `PCR0`, `PCR1` and `PCR2` as zeros. Such a document fails at the `appraisal-policy` link:
+
+```text
+appraisal-policy: fail (PCR0, PCR1, PCR2 are all zero: the enclave runs in debug mode)
+```
+
+A NitroTPM document states no debug mode.
+
+### Measurements
+
+| Evidence type | What the document reports | What `teesta verify` compares |
+| --- | --- | --- |
+| `nitro` | The PCRs of the enclave, among them `PCR0`, `PCR1` and `PCR2`. | `PCR0`, `PCR1`, `PCR2` and `PCR8`, which the `nitro` and `nitro-emu` targets record as computed. |
+| `nitrotpm` | `PCR0` to `PCR23` of the SHA-384 bank of the TPM. | `aws-ec2.PCR4` and `aws-ec2.PCR12`, the measurements of the `aws-ec2` service of `cvm`. |
+
+Verify the evidence of an enclave against a `nitro` output directory:
+
+```sh
+teesta verify output/nitro \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence evidence.json --nonce "$nonce"
+```
+
+Verify the evidence of an EC2 instance against a `cvm` output directory with `--service aws-ec2`; see [Evidence of a service](#evidence-of-a-service).
+
+The guest tool is part of an enclave image, so adding it changes `PCR0`, `PCR1` and `PCR2` of an image with a payload, like every change of the content.
+
+### Test chains and the emulator
+
+- `--emulation-root FILE` replaces the AWS root certificate with the root certificate of a private test chain. The verdict is then `NOT rooted in hardware: emulation`; see [The emulation root](#the-emulation-root).
+- `--allow-unsigned` accepts the unsigned documents that the emulator of `nitro-emu` issues. The verdict is then `NOT rooted in hardware: no trusted signature`; see [Documents of an emulator that does not sign](#documents-of-an-emulator-that-does-not-sign).
+
+## Azure confidential VMs
+
+An Azure confidential VM does not hand its hardware report to the guest directly. Microsoft's paravisor runs inside the TEE of the VM and provides a virtual TPM. The evidence type `azure-vtpm` is the evidence of that virtual TPM, tied to the hardware report of the TEE. The services `azure-snp` and `azure-tdx` of the `cvm` target produce this evidence.
+
+The evidence document has `"tee": "azure-vtpm"`. Its `report` holds three parts:
+
+- The report of the paravisor, which the virtual TPM keeps. It contains the hardware report, which is an AMD SEV-SNP report or an Intel TDX report, and the runtime claims of the paravisor. The runtime claims carry the public attestation key of the virtual TPM.
+- A TPM quote over all 24 PCRs of the SHA-256 bank, which that attestation key signs.
+- The 24 PCR values.
+
+For a TDX instance, the evidence also carries the TD quote that the platform issued for the TDX report. For an SEV-SNP instance, it may carry the VCEK certificate.
+
+<Aside type="caution" title="Not run on Azure">
+
+No Azure confidential VM has produced evidence with TEESTA, and no genuine Azure evidence has passed the appraisal end to end. The collector was tested against stand-ins for the virtual TPM and the metadata service, and the appraisal with evidence that was built from private test chains and keys. [Limits](#limits) has the details.
+
+</Aside>
+
+### Collection
+
+`teesta attest evidence` reads the virtual TPM and writes nothing to it. The collector is available only on a machine whose TPM holds the report of the paravisor. On another machine, the guest tool reports a reason such as `/dev/tpmrm0 is not the virtual TPM of an Azure confidential VM: the TPM has no NV index 0x01400001, where the paravisor of an Azure confidential VM keeps its report`.
+
+| Instance | What collection needs |
+| --- | --- |
+| SEV-SNP | No network. When the instance metadata service of Azure answers, the tool adds the VCEK certificate to the evidence. |
+| TDX | Network access to the instance metadata service of Azure, which issues the TD quote for the TDX report. |
+
+An image of the `cvm` target brings up no network. With the image as it is built, evidence collection on an Azure TDX instance therefore fails. The message says that the instance metadata service did not answer, and that an image that brings up no network has no interface from which the service is reached.
+
+### Links
+
+The links are checked and printed in this order:
+
+| Link | What it checks |
+| --- | --- |
+| `vendor-chain` | The key that signed the hardware report chains to the root certificates of its vendor. This is the check of [SEV-SNP evidence](#verify-evidence-against-a-build) for an SEV-SNP report and the check of [Intel TDX evidence](#intel-tdx-evidence) for a TD quote. |
+| `report-signature` | The hardware report is signed, with the same check as for the evidence type of its TEE. |
+| `tcb-status` | For a TDX instance only: Intel rates the platform as up to date, as for [Intel TDX evidence](#tcb-status-and-intels-collateral). |
+| `vtpm-binding` | The report data of the hardware report is the hash of the runtime claims of the paravisor, and the runtime claims carry the attestation key of the virtual TPM. |
+| `vtpm-quote` | The attestation key signs a TPM quote, and the PCR digest of the quote is that of the 24 PCR values in the evidence. |
+| `freshness` | The qualifying data of the quote is the SHA-256 digest of the 64-byte binding of the key hash, the nonce and the user data; see [Bind a key of the payload](#bind-a-key-of-the-payload). |
+| `appraisal-policy` | The debug policy of the hardware report holds. With `--min-tcb`, the minimum is given in the format of the hardware TEE: 16 hexadecimal digits for SEV-SNP, 32 for TDX. |
+| `paravisor` | Present with the status `not-checked` when the measurement of the paravisor was compared with no reference. See [The measurement of the paravisor](#the-measurement-of-the-paravisor). |
+| `key-binding` | The evidence binds the key hash that you passed with `--key-hash`. The line appears only with that option. |
+| `measurements` | The PCR values of the quote equal the values of the build. |
+
+An SEV-SNP evidence document without the VCEK certificate is appraised with the certificate from AMD's key distribution service, which is cached under `.tools/attestation/amd/`, or with the certificate from `--collateral DIR`.
+
+### The measurement of the paravisor
+
+The hardware report measures the code that runs the virtual TPM. On an Azure confidential VM, that code is Microsoft's paravisor. The PCR values of the evidence are worth what that code is worth: a TEE that runs other code can state any PCR values under a genuine hardware report.
+
+TEESTA has no reference value for Microsoft's paravisor. By default, the measurement of the hardware report is therefore reported and compared with nothing, and the verdict says so in a link of its own:
+
+```text
+paravisor: not-checked (the SEV-SNP report measures the code that runs the virtual TPM; its measurement c4c4... was compared with no reference, so the PCR values are those of whatever code has that measurement. Supply the measurement of Microsoft's paravisor as a reference for PARAVISOR)
+```
+
+<Aside type="caution" title="What a verdict without a reference proves">
+
+A passing verdict with the link `paravisor: not-checked` proves that a genuine AMD or Intel TEE holds the key that signed the PCR values. It does not prove that the TEE runs Microsoft's paravisor.
+
+</Aside>
+
+A verifier who knows the measurement of the paravisor supplies it as a reference:
+
+```sh
+teesta verify output/cvm \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence console.log --nonce "$nonce" --service azure-snp \
+  --reference azure-snp.PARAVISOR="$paravisor"
+```
+
+The measurement is then compared like any other measurement, with the result `match` or `mismatch`, and the verdict has no `paravisor` link. For the service `azure-tdx`, the name is `azure-tdx.PARAVISOR`. The reference must come from a source that the verifier trusts; a value that is copied from the evidence itself shows nothing about the paravisor.
+
+### Measurements
+
+The evidence reports `PCR0` to `PCR23` of the SHA-256 bank of the virtual TPM, and `PARAVISOR`, which is the launch measurement of the SEV-SNP report or the `MRTD` of the TD quote.
+
+| Value | In `measurements.json` of a `cvm` build | Result in a verdict |
+| --- | --- | --- |
+| `azure-snp.PCR11`, `azure-tdx.PCR11` | Computed: the value that the stub of the unified kernel image extends into PCR 11. | Compared; `match` or `mismatch`. |
+| `azure-snp.PARAVISOR`, `azure-tdx.PARAVISOR` | Not computed, with the reason. | `not-compared`, unless `--reference` supplies the expected value. |
+| The other PCRs | Not recorded. | Not listed by `teesta verify`. |
+
+Verify the evidence of an Azure confidential VM against a `cvm` output directory with the service of the instance:
+
+```sh
+teesta verify output/cvm \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --evidence console.log --nonce "$nonce" --service azure-snp
+```
+
+The following lines are from the runtime part of a passing verdict. The evidence was built with a private test chain, so its `vendor-chain` line names the emulation root. The example shortens the hexadecimal values.
+
+```text
+vendor-chain: pass (VCEK certificate chains to the test-only emulation root; not an AMD root)
+report-signature: pass (report version 2 is signed by the VCEK)
+vtpm-binding: pass (the report data of the SEV-SNP report is the SHA-256 hash of the runtime claims of the paravisor, which carry the attestation key of the virtual TPM (HCLAkPub, RSA 2048))
+vtpm-quote: pass (the attestation key signs a quote of the TPM whose PCR digest is that of the 24 SHA-256 PCR values of the evidence)
+freshness: pass (the qualifying data of the quote is the SHA-256 digest of the binding of key hash, nonce and user data)
+appraisal-policy: pass (SEV-SNP report: debug is disabled)
+paravisor: not-checked (the SEV-SNP report measures the code that runs the virtual TPM; its measurement c4c4... was compared with no reference, so the PCR values are those of whatever code has that measurement. Supply the measurement of Microsoft's paravisor as a reference for PARAVISOR)
+measurements: pass (1 of 2 measurements compared, all match)
+service: azure-snp (image link: via-vtpm)
+signing key: VCEK, vTPM attestation key
+measurement azure-snp.PARAVISOR: not-compared (the build has no reference value for the paravisor)
+measurement azure-snp.PCR11: match (expected 0c0c..., reported 0c0c...)
+```
+
+In the text output, the `tcb` lines state the hardware TEE, the TCB values of the hardware report, the measurement of the paravisor, and the runtime claims of the VM as the paravisor states them, such as `vm-secure-boot`, `vm-console-enabled`, `vm-tpm-enabled`, `vm-tpm-persisted` and the unique ID of the VM. These claims are reported; no policy is applied to them. The JSON verdict has the same values under `tcb`.
+
+`teesta attest inspect` appraises the same evidence at platform level. It lists `PCR11` and `PARAVISOR` with the reported values as `not-compared`, and it has the `paravisor` link as well.
+
+### The hardware of a service
+
+`services.json` states the hardware TEE of each Azure service as `"hardware": "sev-snp"` or `"hardware": "tdx"`. Evidence of an SEV-SNP instance does not pass for `azure-tdx`, and evidence of a TDX instance does not pass for `azure-snp`, although both report the same PCR. The verdict then fails at the link `report-format`:
+
+```text
+report-format: fail (the evidence contains a hardware report of sev-snp, not of tdx as expected)
+```
+
+### Test chains
+
+`--emulation-root FILE` is passed to the checks of the hardware report: the file is a test chain for SEV-SNP reports or the root certificate of a test chain for TD quotes. The verdict is then `NOT rooted in hardware: emulation`; see [The emulation root](#the-emulation-root). A verdict that verifies against the root certificates of AMD or of Intel ends with `rooted in hardware`. With `--service`, its `depends on` line names the parties of the service: `depends on: AMD, Microsoft paravisor` for `azure-snp`, and `depends on: Intel, Microsoft paravisor` for `azure-tdx`. `teesta attest inspect` knows no service, and its line reads `depends on: Microsoft paravisor`.
+
+## Formats
+
+### Evidence document
+
+The evidence is a JSON document. Byte fields are base64.
+
+| Key | Content |
+| --- | --- |
+| `version` | `1`. |
+| `tee` | The evidence type: `sev-snp`, `tdx`, `cca`, `nitro`, `nitrotpm` or `azure-vtpm`. |
+| `nonce` | The nonce of the request. |
+| `keyHash` | Optional. The key hash of the request. |
+| `userData` | Optional. The user data of the request. |
+| `report` | For `sev-snp`, the raw SEV-SNP report with the certificate table that the host supplied. For `tdx`, the TD quote. For `cca`, the CCA attestation token. For `nitro` and `nitrotpm`, the attestation document that the Nitro Secure Module or the NitroTPM returned. For `azure-vtpm`, the report of the paravisor, the TPM quote with its signature, and the 24 PCR values. |
+| `endorsements` | Optional. Vendor collateral that accompanies the report. For `azure-vtpm`, the TD quote of a TDX instance, or the VCEK certificate of an SEV-SNP instance. |
+
+### Request disk
+
+A request disk starts with the line `TEESTA-REQUEST-1`, followed by a length of 4 bytes in big-endian order and a JSON object of that length:
+
+```json
+{"nonce": "<hex>", "keyHash": "<hex>", "userData": "<base64>", "tee": "<evidence type>"}
+```
+
+`keyHash`, `userData` and `tee` are optional. The image is padded with zero bytes to 64 KiB.
+
+### Vsock exchange
+
+Over a vsock connection, each side sends one message: a length of 4 bytes in big-endian order and a JSON object of that length. The listener sends the JSON object of a request disk. The guest answers with `{"evidence": <evidence document>}`, or with `{"error": "<reason>"}` when it could not collect evidence.
+
+## Limits
+
+- Evidence collection and appraisal exist for six evidence types: `sev-snp`, `tdx`, `cca`, `nitro`, `nitrotpm` and `azure-vtpm`. No evidence of any type has been collected on TEE hardware or on a cloud service. [What is attested where](/reference/attestation-overview/#what-has-been-validated) states what has been validated for each target and service.
+- Nothing has run on Azure: no VM and no script. The collector for the virtual TPM was tested against in-memory stand-ins for the virtual TPM and the metadata service. The appraisal was tested with evidence that was built from private test chains and keys, and its parsers also with recorded samples of real paravisor reports and TPM quotes from a public repository. No genuine Azure evidence has passed the appraisal end to end.
+- A verdict for Azure evidence compares the measurement of Microsoft's paravisor with nothing unless the verifier supplies a reference for `PARAVISOR`. Without a reference, the verdict proves that a genuine AMD or Intel TEE holds the key that signed the PCR values, and not that the TEE runs Microsoft's paravisor. TEESTA has no reference value for the paravisor.
+- On an Azure TDX instance, the TD quote comes from the instance metadata service, and the `cvm` image brings up no network. With the image as it is built, evidence collection for `azure-tdx` fails with a message that says so. `azure-snp` needs no network in the guest.
+- Whether an Azure confidential VM boots the `cvm` disk at all is unconfirmed. The image uses the generic kernel of the distribution behind the paravisor, an unsigned unified kernel image with Secure Boot off, and the Hyper-V storage driver as a module. Whether `PCR11` then holds the computed value is decided by a first run.
+- The Azure script has been exercised against a stand-in for the `az` client only.
+- Nothing has run in a TDX guest, on a TDX host or on Google Cloud. The TDX collector was tested against an in-memory stand-in for the kernel interface. The appraisal of TD quotes was tested with quotes that private test chains signed and with constructed collateral. The chain check and the signature checks were also tested with a genuine sample quote against the pinned Intel root certificate.
+- No genuine quote has passed the TCB status evaluation in the tests of TEESTA. The sample quote passes the chain check and the signature checks, and then finds no matching TCB level in Intel's current collateral. Whether TEESTA rates a current platform as up to date is decided by the first run on hardware.
+- Only an up-to-date rating of Intel passes the `tcb-status` link; no option accepts another rating. The PCK certificate is not checked against Intel's revocation lists.
+- The `MRTD`, `RTMR1` and `RTMR2` that a `tdx` build records are expected values that are computed offline. They have not been compared with a quote from hardware, and `teesta launch` has not been run on a TDX host. Emulated quotes state the recorded values and do not confirm them.
+- The Google Cloud script has been exercised against a stand-in for the `gcloud` client only.
+- Nothing has been run on AWS: no enclave, no EC2 instance and no script of `scripts/cloud/` or `tests/hardware/`. That an EC2 instance boots the `cvm` disk, finds the request volume and reports `PCR4` and `PCR12` as the build computed them is unconfirmed until a first run.
+- The collectors for Nitro Enclaves and for NitroTPM were tested against in-memory stand-ins for the security module and the TPM. The way in which the document is requested from the NitroTPM follows the source of AWS's own tool and has not been exercised against a real NitroTPM.
+- The appraisal of AWS documents was tested with documents that a private test chain signed. The chain check and the signature check were also tested with two genuine enclave documents from a public repository against the pinned AWS root certificate.
+- A `nitro-emu` image was built with the guest tool, and `PCR0` to `PCR2` were computed for it. The emulator run was not done, because it needs the vsock loopback module on the host. A verdict for `nitro-emu` evidence needs `--allow-unsigned` and proves nothing about the origin of the document.
+- `teesta launch` exists for the `sev-snp` and `tdx` targets only. `teesta emulate` exists for `sev-snp` and `tdx` and, as a boot test of the disk, for `cvm`; its evidence for a `cvm` output states no measurement of the image.
+- No `cvm` image has been run on a cloud service. Of its six services, `aws-ec2`, `azure-snp` and `azure-tdx` can pass `teesta verify --service`. The SEV-SNP reports of `aws-snp` and `gcp-snp` and the TD quote of `gcp-tdx` describe the firmware of the provider, not the image; such evidence can be inspected at platform level with `teesta attest inspect`. See [Limits of the cvm target](/reference/cvm/#limits).
+- The guest only produces evidence. Nothing inside the guest checks that the image matches a signed build; that check is `teesta verify`, run by the verifier.
+- A guest outside a TEE, for example under plain QEMU, reports that no TEE interface is usable and still runs its payload.
+- The SEV-SNP path has been tested with test certificate chains, with a fake guest device and under `teesta emulate`. It has not been tested on SEV-SNP hardware, and `teesta launch` has not been run on an SEV-SNP host.
+- The `LAUNCH_DIGEST` that a build records is an expected value that is computed offline. It has not been compared with a report from real hardware; see [Measurements](/reference/measurements/). Emulated evidence states the recorded value and does not confirm it.
+- Arm CCA collection and the `REQUEST_DISK` path of `cca-emu` have not been run in a realm. The appraisal was tested with generated tokens, with the platform token of the pinned TF-A, and with realm tokens of both profiles that the pinned firmware can state.
+- No verdict for Arm CCA evidence is rooted in hardware, because the platform key comes from the caller. Evidence from `cca-emu` is signed with public test keys.
+- The CLI launches no cloud instance and no enclave. With a launcher other than `teesta emulate`, `teesta launch` and `run-emu.sh`, attaching the request disk and capturing the console, or running the vsock listener, is the task of whoever launches the guest. The scripts under `scripts/cloud/` do this for AWS, for Google Cloud and for Azure.
+
+## Related pages
+
+- [Emulating SEV-SNP and TDX](/guides/emulation/) runs the evidence path on a machine without TEE hardware.
+- [Signing and verification with cosign](/guides/signing-and-verification/) describes the build chain that `teesta verify` checks first.
+- [Measurements](/reference/measurements/) describes the expected values of each family.
+- [What is attested where](/reference/attestation-overview/) has one table for all targets and services, and states what has been validated.
+- [The cvm target and its services](/reference/cvm/) describes the services of the `cvm` target and what each can attest.
+- The [CLI reference](/reference/cli/#teesta-attest) lists the options of `teesta attest`, `teesta verify`, `teesta emulate` and `teesta launch`.

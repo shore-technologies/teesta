@@ -1,0 +1,96 @@
+---
+title: Customising images with extensions
+description: Add files, initialisation, build tools or a stage to a shipped family with an add-on extension, or supply a complete build pipeline with a family extension.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+An extension is a directory that you pass to the CLI with `--extension DIR`. The option may be repeated. There are two kinds of extension, and a third way to change a build:
+
+| Need | Mechanism |
+| --- | --- |
+| The shipped family pipeline is suitable, but the guest needs extra files, initialisation, build tools or a stage. | An [add-on extension](#add-on-extensions). |
+| A new build pipeline, or a replacement for one. | A [family extension](#family-extensions). |
+| A change to a built-in pipeline itself. | [Ejecting the pipeline](/guides/ejecting-the-pipeline/). |
+
+<Aside type="caution">
+
+Extension code runs as part of your build. Only use extension directories that you trust.
+
+</Aside>
+
+## Add-on extensions
+
+An add-on extension contains one or more of these hooks:
+
+| Hook | Effect | Families |
+| --- | --- | --- |
+| `builder.sh` | An extra shell provisioner that runs when the family builder image is built. | All |
+| `rootfs/` | Files that are copied over the guest root filesystem. | `tdx`, `sev`, `cvm`, `cca` |
+| `init.sh` | Shell commands that are inserted into the generated guest `/init`, after the standard mounts and the kernel modules, and before the guest tool and the payload start. | `tdx`, `sev`, `cvm`, `cca` |
+| `stages/NN-name.sh` | A numbered stage hook that runs before the next higher-numbered stage of the family. | All |
+
+Pass the directory to a build, and to the builder command when the extension has a `builder.sh` hook:
+
+```sh
+teesta build tdx --payload ./payload --extension ./my-image-customization
+teesta builder tdx --extension ./my-image-customization
+```
+
+### Rules for hooks
+
+- The builder image is cached, and the `builder.sh` hook only affects a builder image when that image is built. Run `teesta builder <target> --extension DIR` again after you change the builder setup.
+- A stage name uses a two-digit prefix, such as `25-customize.sh`. A stage that would fall after the final stage of the family fails packaging, so choose a lower number.
+- The built-in `trusty` and `nitro` pipelines do not use `rootfs/` or `init.sh`. The build log warns when those hooks are present.
+- The name of the extension directory may contain only letters, digits, underscores and hyphens, and the directory must contain at least one hook.
+
+### How a build treats an add-on
+
+- The extension is mounted read-only in the build container.
+- The digest of the extension tree is recorded as an input in `manifest.json`.
+- An extension cannot enable Docker privileges or devices. Grant those separately with `--privileged` and `--device` on `teesta build`; see [Grant host access explicitly](/guides/cli-in-a-project/#grant-host-access-explicitly).
+
+### Example
+
+The repository contains a small example that uses all four hooks, [`examples/extensions/guest-banner/`](https://github.com/shore-technologies/teesta/tree/main/examples/extensions/guest-banner):
+
+```text
+guest-banner/
+├── builder.sh
+├── init.sh
+├── rootfs/
+│   └── etc/
+│       └── teesta-banner
+└── stages/
+    └── 25-guest-banner.sh
+```
+
+The stage of the example writes an extra output file. That file is covered by `SHA256SUMS` and is listed as a non-artifact output.
+
+## Family extensions
+
+A family extension provides a new or replacement build pipeline. It is a directory that contains:
+
+- `builder.pkrvars.hcl`
+- `builder.sh`
+- `pipeline.sh`
+- numbered stages
+- optionally, `targets/*.pkrvars.hcl`
+
+The `family` value in `builder.pkrvars.hcl` identifies the family. It must not shadow a built-in family or another supplied family. Target names must also be unique.
+
+```sh
+teesta list --extension ./custom-family
+teesta builder --family custom-family --extension ./custom-family
+teesta build custom-target --extension ./custom-family --payload ./payload
+```
+
+A family extension can replace the pipeline completely. It does not need to use the built-in family scripts, but it must preserve the pipeline contract:
+
+- The Packer build template mounts the family directory read-only at `/opt/images/families/<family>` and the shared scripts at `/opt/images/scripts`.
+- Numbered stages run in order.
+- Environment variables carry the target settings.
+- The final stage calls `scripts/lib/package.sh` to validate and checksum the outputs.
+- A custom family must call the shared `install_guest_base` helper to apply the `rootfs/` and `init.sh` hooks of add-on extensions. A family that builds no guest root filesystem sets `GUEST_HOOKS=unused` before it calls `run_stages`; the build log then warns when an add-on has those hooks.
+
+The [target and extension contract](/reference/target-contract/) describes the target files of a family. The built-in families in an [ejected pipeline](/guides/ejecting-the-pipeline/) have the same layout. The Armored Witness family is not part of TEESTA: it lives in the separate repository [teesta-witness](https://github.com/shore-technologies/teesta-witness) as a family extension that is used with `--extension`.

@@ -1,0 +1,177 @@
+---
+title: Quick start
+description: Build a first AMD SEV-SNP guest image without a payload, learn what the teesta guest tool does in the image, read the record that the build writes, and then build with your own payload.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+This page builds the `sev-snp` target, an AMD SEV-SNP guest image. The first build needs no application: a build without a payload yields an image that only runs the `teesta` guest tool. The page assumes that the `teesta` binary is on your `PATH` and that Docker is running, as described in [Installation](/start/installation/).
+
+Run the CLI from the root of the project that consumes the image. Payload, mount, cache and output paths are resolved relative to that directory.
+
+## Build a first image
+
+<Steps>
+
+1. List the available targets. Each line names a target and its family, and the services of a target that has them.
+
+   ```sh
+   teesta list
+   ```
+
+2. Build the image without a payload.
+
+   ```sh
+   teesta build sev-snp
+   ```
+
+   The CLI says which `teesta` binary it packages as the guest tool, and that the image has no payload:
+
+   ```text
+   Guest tool: /usr/local/bin/teesta
+   No payload: the image only runs the guest tool
+   ```
+
+</Steps>
+
+`teesta build` checks Docker, installs the pinned Packer if needed, initialises the Packer templates, builds the builder image of the target's family if it is missing, and then writes the artifacts to `output/<target>/`. The first build of a family takes longer, because it builds the builder image.
+
+## What the image does
+
+The image boots a Linux kernel with an initramfs. The generated `/init` of the guest mounts the pseudo filesystems, loads the kernel modules of the SEV-SNP guest interface, and runs the guest tool as `/teesta/teesta attest evidence --request auto`. It then starts the payload if the image has one, and powers the guest off.
+
+The guest tool collects attestation evidence from the TEE when a verifier asked for it with a request disk. Without a request disk, it prints `No request disk is attached; no evidence was produced`. [Runtime attestation](/guides/runtime-attestation/) describes how to request the evidence and how to verify it against the build. Evidence collection exists for AMD SEV-SNP, Intel TDX, Arm CCA, AWS Nitro Enclaves, Amazon EC2 instance attestation and Azure confidential VMs.
+
+An image without a payload does nothing else. It is a way to try a target, the build record and the verification before your application exists.
+
+## The guest tool
+
+The guest tool is the `teesta` binary itself. The targets `tdx`, `sev-snp`, `cvm`, `cca-emu`, `nitro` and `nitro-emu` package it into every image, with or without a payload.
+
+The tool has to run in the guest. It must therefore be a statically linked Linux binary for the architecture of the guest. The release binaries for Linux meet this requirement, and the build uses the running `teesta` executable when it does.
+
+| Target | Guest architecture | Release asset |
+| --- | --- | --- |
+| `tdx`, `sev-snp`, `cvm`, `nitro`, `nitro-emu` | `amd64` | `teesta-linux-amd64` |
+| `cca-emu` | `arm64` | `teesta-linux-arm64` |
+
+When the running executable cannot run in the guest, the build stops with exit status `2` and names the release asset to download. This is the case on macOS, on a host with another architecture than the guest, and with a dynamically linked binary. Download the asset and pass it with `--guest-tool`:
+
+```sh
+curl -fsSLO https://github.com/shore-technologies/teesta/releases/latest/download/teesta-linux-amd64
+teesta build sev-snp --guest-tool ./teesta-linux-amd64
+```
+
+[Verify a TEESTA release](/guides/signing-and-verification/#verify-a-teesta-release) shows how to check the downloaded binary first.
+
+The targets `trusty-qemu` and `trusty-imx95` package no guest tool; see [Targets](/reference/targets/#builds-without-a-payload).
+
+## What lands in the output directory
+
+The build writes its results to `output/sev-snp/`:
+
+| File | Content |
+| --- | --- |
+| `vmlinuz`, `initrd.cpio.gz`, `cmdline.txt` | The kernel, the initramfs with the guest tool, and the kernel command line for direct kernel boot. |
+| `firmware.fd`, `launch.json` | The firmware binary and the launch parameters that the launch digest was computed with. |
+| `SHA256SUMS` | The SHA-256 checksums of the output files. |
+| `manifest.json` | The target, family, payload, inputs with digests, tool versions and artifact digests. |
+| `measurements.json` | The measurements that a verifier is expected to see. |
+| `provenance.json` | The provenance statement of the build. |
+
+The files are owned by the user who ran the build.
+
+## Read the record
+
+`SHA256SUMS` lists the artifacts, `measurements.json` and `manifest.json` with their digests. The following output is from one `sev-snp` build without a payload. The digests depend on the `teesta` binary that the build packaged, so expect other digests in your build.
+
+```sh
+cat output/sev-snp/SHA256SUMS
+```
+
+```text
+83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd  vmlinuz
+8bd69373b15c1b1cf6ef91e0fdb51e7f5979aac7bcd4a3b0091311c8ab92e312  initrd.cpio.gz
+ddb6e6278468ce9a0da0de754a3991c5ea042fd9495f021c9b5156939712c653  cmdline.txt
+a50b4bca32ad9c040702d11b9b1dab221324eda84281e853ed6a013ee84bee9d  firmware.fd
+e8804e679626ae656120db39a5b949645a5a863967b1640524bb6d917fd85d58  launch.json
+a54a9b5c200e6ef22cc84764cc01020bf02da80a7d656182683e9d2b6c4aabfa  measurements.json
+06c04a92832201eeacf33d09e8766e62f3721d8e74cfaa2ba3ed80e593e19b73  manifest.json
+```
+
+`measurements.json` records the expected measurements. For `sev-snp`, the main entry is the SNP launch digest. The following entry is from the same build:
+
+```json title="output/sev-snp/measurements.json" wrap
+"LAUNCH_DIGEST": {
+  "algorithm": "sha384",
+  "method": "sev-snp-measure --mode snp --vcpus 1 --vcpu-type EPYC-v4 with OVMF.amdsev.fd (sha256:a50b4bca32ad9c040702d11b9b1dab221324eda84281e853ed6a013ee84bee9d) and kernel hashes",
+  "status": "computed",
+  "value": "6f3b00ea1b3918e3934dafb71ec91e7682c5905a3dce7157ab4fe0ebf84d0e42d9b854791e98f71259da84b16a7ea5fe"
+},
+```
+
+<Aside type="caution" title="The offline values are not checked against hardware">
+
+The measurements are expected values that are computed offline, during the build. They have not been compared with evidence from SEV-SNP hardware.
+
+</Aside>
+
+`manifest.json` records the inputs of the build with their digests. For this build, the inputs are busybox, the guest tool, the two kernel modules, the kernel and the firmware, and the payload is recorded with the kind `none`. [Build output](/reference/build-output/) describes the files in detail, and [Measurements](/reference/measurements/) explains which values are computed for each family.
+
+## Try runtime attestation without hardware
+
+This section is optional. It needs QEMU for x86-64 guests on the build host.
+
+`teesta emulate` boots the image under QEMU, outside a TEE, with a request for attestation evidence. A signer on the host answers the guest tool with reports that a test-only certificate chain signs. `teesta attest inspect` then appraises the evidence without the build, so the image needs no signature:
+
+```sh
+teesta emulate sev-snp
+teesta attest inspect .tools/emulation/sev-snp-evidence.json \
+  --emulation-root .tools/emulation/sev-snp/root.pem
+```
+
+The first command shows the console of the guest and writes the evidence file. The console has the line `tee-guest: sev-guest.ko not loaded: No such device`, which is normal: the emulated machine has no SEV-SNP guest device. The second command ends with this line:
+
+```text
+platform: pass (NOT rooted in hardware: emulation); image: not checked
+```
+
+The run shows that the image boots and that the guest tool collects evidence. It proves nothing about a security processor, because nothing measures the guest. To compare the evidence with the build, sign the build and use `teesta verify --evidence`; [Emulating SEV-SNP and TDX](/guides/emulation/) has the walkthrough. The same two commands work for a `tdx` build, with `tdx` in place of `sev-snp` in the target and in both paths.
+
+## Build with your own payload
+
+The payload is the application that runs in the guest. For `sev-snp`, the simplest payload is a directory with an executable file named `run`. The build copies the directory to `/payload` in the guest, and the guest starts `/payload/run` after the guest tool has run.
+
+<Steps>
+
+1. Create the payload directory and the `run` file.
+
+   ```sh title="payload/run"
+   #!/bin/sh
+   echo "hello from the guest: $(uname -m) $(uname -r)"
+   ```
+
+   ```sh
+   chmod +x payload/run
+   ```
+
+2. Build the image with the payload.
+
+   ```sh
+   teesta build sev-snp --payload ./payload
+   ```
+
+</Steps>
+
+The image still carries the guest tool, and the payload can call `/teesta/teesta attest evidence` itself.
+
+[Using the CLI in a project](/guides/cli-in-a-project/#choose-the-payload) describes the other kinds of payload: a container image and a prebuilt binary.
+
+## Next steps
+
+- [Sign the output and verify it](/guides/signing-and-verification/) with cosign.
+- [Verify a running guest](/guides/runtime-attestation/) against the signed build.
+- [Emulate SEV-SNP or TDX](/guides/emulation/) to run the evidence path without TEE hardware.
+- [Use the CLI in a project](/guides/cli-in-a-project/) with settings, mounts and caches.
+- [Customise the image](/guides/extensions/) with an extension.
+- Choose another [target](/reference/targets/), such as [`cvm`](/reference/cvm/), which builds a disk image for the confidential VM services of AWS, Google Cloud and Azure.

@@ -1,0 +1,86 @@
+---
+title: Private Sigstore testing
+description: Run the local private Sigstore end-to-end test and configure TEESTA to use a private trusted root and signing configuration.
+---
+
+TEESTA can use cosign with a private Sigstore instance by accepting the instance's trusted root and signing configuration as files. The repository includes an end-to-end test that starts an isolated upstream test environment, builds and signs two `sev-snp` images, and verifies the entire chain without writing to the public production or staging logs.
+
+## Run the private end-to-end test
+
+From a checkout, run:
+
+```sh
+make e2e
+```
+
+The test uses the upstream Sigstore scaffolding environment: a fake OIDC issuer for test identities, Fulcio, a certificate-transparency log, Rekor v1 and v2, and a timestamp authority. It builds a static Linux TEESTA binary and runs two builds with it:
+
+- A build without a payload. The image only runs the guest tool, which is the binary that builds it. The test signs and verifies the output, and checks that `manifest.json` records the digest of the binary as the input `guest-tool`, records no payload, and that `SHA256SUMS` covers `firmware.fd` and `launch.json`.
+- A build with a signed binary payload. The test signs a binary with `cosign`, verifies that signature before Packer starts, builds and signs the image output, and verifies both the checksum signature and SLSA provenance attestation.
+
+The test also expects rejection of modified artifacts and measurements, a substituted provenance bundle, incorrect builder and payload identities, corrupted Fulcio/CT/Rekor/TSA trust material, and verification of private signatures against production trust. It needs Docker Compose, Go, `jq`, and network access to fetch the pinned Sigstore scaffolding sources and build their service images. Containers and the temporary state directory are stopped and removed on exit; generated private keys are never committed.
+
+The fake issuer and its fixed test identity are for local testing only. The test stack binds published ports to loopback and refuses to start when its required ports or Docker resources are already in use. Do not expose it to an untrusted network or use it for production signing.
+
+To retain the generated source and trust files for inspection, set `TEESTA_SIGSTORE_STATE_DIR` to an empty directory before running `make e2e`. The test leaves an explicitly selected state directory in place; it can contain private test keys and must be protected.
+
+## Run the emulated attestation test
+
+A second test uses the same private stack for runtime attestation:
+
+```sh
+make e2e-attest
+```
+
+The test builds two `sev-snp` images, one without a payload and one with a binary payload, and signs them against the private stack. It boots them under QEMU with `teesta emulate` and verifies the attestation evidence against the signed builds, both from the console log and from the evidence file. It also expects these to be rejected:
+
+- evidence without an emulation root,
+- replayed evidence, which answers another nonce,
+- another key hash than the one that the report binds,
+- a modified report,
+- the root of another emulator,
+- a modified image,
+- `teesta launch` on a host without SEV-SNP,
+- the evidence of one build against the other build.
+
+The test also checks that a guest without a request disk prints no evidence.
+
+The test then builds and signs a `tdx` image and boots it with `teesta emulate`. It verifies the TD quote from the console against the signed build: `MRTD`, `RTMR1` and `RTMR2` match, and `RTMR0` is not compared. It expects these to be rejected:
+
+- a quote without an emulation root,
+- a replayed quote, which answers another nonce,
+- the root of the SEV-SNP emulator,
+- a reference for `RTMR0`, because the emulated quote states zeros for that register,
+- a modified quote,
+- SEV-SNP evidence for the `tdx` image, and TDX evidence for the `sev-snp` image,
+- `teesta launch` on a host without TDX.
+
+The test then covers the `cvm` target. It builds the target twice in the real builder and compares the two builds, which must be identical. It checks the layout of the disk, the VHD against the raw disk with `qemu-img`, the tar archive and the computed measurements. It boots the disk with `teesta emulate`, inspects the evidence with `teesta attest inspect`, and builds for one service. No `cvm` image runs on a cloud service in this test; see [The cvm target and its services](/reference/cvm/#limits).
+
+In addition to the requirements of `make e2e`, the test needs QEMU for x86-64 guests, `qemu-img` and `python3`. It uses KVM when it is available and the software emulation of QEMU otherwise. Every passing verdict in this test is `NOT rooted in hardware: emulation`; see [Emulating SEV-SNP and TDX](/guides/emulation/).
+
+## Configure a private instance
+
+A hosted private instance needs an OIDC issuer trusted by Fulcio, a certificate authority, a certificate-transparency log, a Rekor transparency log, a timestamp authority, and a way to distribute trusted root material. Sigstore's [scaffolding project](https://github.com/sigstore/scaffolding) and [scaffold Helm chart](https://github.com/sigstore/helm-charts/tree/main/charts/scaffold) provide upstream starting points for operating these services. Use persistent key custody and backups for a hosted environment; the local test stack is ephemeral and not a deployment recipe.
+
+Generate or obtain the private instance's cosign `trusted_root.json` and `signing_config.json` from that same instance. Supply those files to TEESTA and provide the OIDC token when needed:
+
+```sh
+teesta build sev-snp --payload ./app.bin --payload-kind binary \
+  --trusted-root ./trust/trusted_root.json \
+  --signing-config ./trust/signing_config.json \
+  --identity-token "$SIGSTORE_ID_TOKEN" \
+  --verify-payload \
+  --certificate-identity 'app@example.com' \
+  --certificate-oidc-issuer 'https://issuer.example.com' \
+  --sign
+
+teesta verify ./output/sev-snp \
+  --trusted-root ./trust/trusted_root.json \
+  --certificate-identity 'https://github.com/example/project/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+The binary must have its cosign bundle at `./app.bin.sigstore.json`, unless `--payload-bundle` names another file. Signing requires both trust files. Verification requires `--trusted-root` and the certificate identity and OIDC issuer that the policy expects. A build uses the same Sigstore instance for payload verification and output signing. Trust data is cached separately under `.tools/sigstore-private/`, not in the user's home directory.
+
+For the format and the full verification order, see [Signing and verification with cosign](/guides/signing-and-verification/). The public staging instance is useful for non-sensitive experiments, but its log is readable without credentials and has no service-level guarantee. A private instance is necessary when transparency records must not be public.

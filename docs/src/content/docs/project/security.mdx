@@ -1,0 +1,47 @@
+---
+title: Security policy
+description: How to report a suspected vulnerability in TEESTA privately, which reports are in scope, and the security limitations of specific targets.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+## Reporting a vulnerability
+
+Report a suspected vulnerability privately through GitHub's **Report a vulnerability** option on the **Security** tab of the [TEESTA repository](https://github.com/shore-technologies/teesta), if private vulnerability reporting is enabled. Do not disclose a suspected vulnerability in a public issue or pull request.
+
+The repository owner must enable GitHub private vulnerability reporting for this channel to be available. If the channel is unavailable, do not post sensitive details publicly. Ask the project maintainers through GitHub for a private reporting route.
+
+A report is most useful when it includes:
+
+- the affected component or target,
+- the impact,
+- the conditions that are needed to reproduce the issue,
+- a suggested mitigation.
+
+Do not include secrets, private signing keys or sensitive payloads in a report.
+
+## Scope
+
+A report is in scope when it affects the build pipeline, the scripts, the packaging, the target configuration or the documented security properties of the repository.
+
+The project also uses upstream tools, images and source projects. Identify the affected upstream component when it is known.
+
+## Security notes
+
+<Aside type="caution" title="The NXP key is a public development key">
+
+The public NXP development key that `trusty-imx95` uses is not suitable for production signing.
+
+</Aside>
+
+<Aside type="caution" title="The -emu targets are development tooling">
+
+Targets whose names end in `-emu` are development tooling. They do not provide attestation that is rooted in real hardware.
+
+</Aside>
+
+The [targets reference](/reference/targets/#limitations) describes these limitations and the details of each target.
+
+## Response
+
+There is no stated response-time commitment and no bug-bounty programme. Maintainers should acknowledge reports and coordinate disclosure with the reporter where possible.

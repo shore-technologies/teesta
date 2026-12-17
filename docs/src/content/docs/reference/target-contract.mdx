@@ -1,0 +1,214 @@
+---
+title: Target and extension contract
+description: The variables of a TEESTA target file, the settings of the guest families, the services of a target, the hooks of an add-on extension, the layout of a family extension, and the steps to add a target.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Each target is a Packer variable file at `extensions/<family>/targets/<target>.pkrvars.hcl`. Built-in families use the same structure as external family extensions. A repository can therefore add a new family, or replace an entire build pipeline, without changing TEESTA itself.
+
+## Target variables
+
+Each target file defines these variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `target` | The stable name of the output directory. It must match the file name. |
+| `family` | The built-in or supplied family whose pipeline builds the image. |
+| `payload_kind`, `payload_source` | The application source. `dir` and `binary` inputs are mounted read-only into the builder. `image` refers to an image in the Docker daemon of the host. An empty `payload_source` names no payload; the caller passes one with `--payload`, or builds without a payload when the target has a [guest tool](#guest-tool). |
+| `artifacts` | The exact names that the pipeline must produce in `output/<target>/`. A missing artifact fails the build. |
+| `measurements` | The names that must appear in `measurements.json`. Each one is computed, or explicitly not computed with a reason. |
+| `settings` | Family-specific values. They are exported as upper-case environment variables. The setting `services` declares the [services](#services) of a target. |
+| `cache_volume`, `docker_socket`, `builder_image` | Optional overrides. |
+| `guest_tool` | Optional. The [guest tool](#guest-tool) that the target packages into its images. |
+
+The current family-specific settings and output contracts are defined by the target files and the family scripts.
+
+## Guest tool
+
+A target can declare that its images carry the `teesta` binary as the guest tool:
+
+| Variable | Meaning |
+| --- | --- |
+| `guest_tool` | `teesta-linux-amd64` or `teesta-linux-arm64`. The value is the name of the TEESTA release asset and states the guest architecture. An empty value, which is the default, declares no guest tool. |
+| `guest_tool_path` | The path of the binary on the host. The driver of the build sets it: `teesta build` passes the running executable or the file from `--guest-tool`, and the Makefile passes the binary that it built or `GUEST_TOOL`. Do not set it in a target file. |
+
+```hcl title="extensions/sev/targets/sev-snp.pkrvars.hcl"
+guest_tool = "teesta-linux-amd64"
+```
+
+The built-in targets `tdx`, `sev-snp`, `cvm`, `nitro` and `nitro-emu` set `teesta-linux-amd64`, and `cca-emu` sets `teesta-linux-arm64`. The `trusty` targets set no guest tool.
+
+The following rules apply:
+
+- A target with `guest_tool` requires a usable binary for every build, with or without a payload. `teesta build` checks that the binary is a statically linked Linux ELF binary for the guest architecture and exits with status `2` otherwise.
+- A target with `guest_tool` and an empty `payload_source` can be built without a payload. The image then only runs the guest tool.
+- A target without `guest_tool` gets no tool, and `teesta build` rejects `--guest-tool` for it.
+- A custom family receives the path of the tool inside the build container in the environment variable `GUEST_TOOL`. The shared `install_guest_base` helper installs it as `/teesta/teesta` and records the input `guest-tool`.
+
+[Families](/reference/families/#the-guest-tool) describes what the built-in families do with the tool.
+
+## Settings of the guest families
+
+The `tdx`, `sev`, `cvm` and `cca` families read these settings in addition to their own:
+
+| Setting | Meaning |
+| --- | --- |
+| `payload_entrypoint` | The absolute path of the payload command in the guest. The default is `/payload/run`. |
+| `payload_args` | The arguments of the payload command; see [Payload arguments](#payload-arguments). |
+| `guest_modules` | The names of the kernel modules that the guest loads, separated by commas, in load order. The `sev-snp` target sets `tsm,sev-guest`, the `tdx` target sets `tsm,tdx-guest`, and the `cvm` target sets `tsm,sev-guest,tdx-guest,nvme,hv_storvsc`. An empty value installs none. |
+| `guest_modules_dir` | The module tree from which the modules are taken. The default is `/lib/modules/<version>` of the kernel in the builder image. |
+| `request_wait` | How long the guest tool waits for a request disk at boot, as a number of seconds such as `10s`. The generated `/init` then runs `teesta attest evidence --request auto --wait 10s`. The `cvm` target sets `10s`. With an empty value, which is the default, the tool looks for a request disk once. |
+
+The following rules apply to the kernel modules:
+
+- The modules that a named module depends on are installed and loaded before it, in load order. The build reads the dependencies from the `modules.dep` file of the module tree.
+- Each installed module, named or added as a dependency, is recorded in `manifest.json` as an input named `module-<name>`.
+- A module that the guest cannot load does not stop the boot. The console has one line for it, such as `tee-guest: tdx-guest.ko not loaded: No such device`. This is the normal result on a machine that does not have the device of the module.
+
+Set `request_wait` for a target whose guest gets its disks from storage drivers that are kernel modules. Such a driver finds its disks a moment after it is loaded.
+
+## Settings of the tdx family
+
+The `tdx` family reads these settings for the launch parameters that it writes to `launch.json`:
+
+| Setting | Meaning |
+| --- | --- |
+| `firmware` | The TDVF firmware binary in the builder image. `MRTD` is computed from it, and it becomes the artifact `firmware.fd`. The `tdx` target sets `/usr/share/ovmf/OVMF.fd`. |
+| `tdx_vcpus` | The number of vCPUs of the TD, which becomes `vcpus` in `launch.json`. The `tdx` target sets `1`. |
+| `tdx_min_memory_mib` | The least guest memory in MiB for which `RTMR1` and `RTMR2` hold, which becomes `minMemoryMiB` in `launch.json`. The `tdx` target sets `2817`. The value must be at least 256. |
+
+The family writes `firmware.fd` and `launch.json` when the target declares them as artifacts; `launch.json` needs `firmware.fd`. `teesta emulate` and `teesta launch` read `launch.json` and refuse a guest memory below `minMemoryMiB`; see [Build output](/reference/build-output/#artifacts-of-tdx).
+
+## Settings of the nitro family
+
+An enclave has no disk, so the guest tool of an enclave image gets its request over vsock. The `nitro` family reads these settings for an image that is built without a payload, whose command is the guest tool:
+
+| Setting | Meaning |
+| --- | --- |
+| `attest_vsock_port` | The vsock port of the parent of the enclave to which the guest tool connects. The `nitro` and `nitro-emu` targets set `9100`. The value must be a port number, and the build refuses `9000`, which is the port of the boot heartbeat of an enclave. |
+| `request_wait` | How long the guest tool waits for a listener on that port, as a number of seconds. The `nitro` and `nitro-emu` targets set `60s`. |
+
+The command of such an image is `/teesta/teesta attest evidence --vsock 3:<attest_vsock_port> --wait <request_wait>`. An image with a payload keeps the command of the payload; see [Families](/reference/families/#the-guest-tool-in-an-enclave-image).
+
+## Payload arguments
+
+The setting `payload_args` holds arguments for the payload, separated by spaces.
+
+- The `tdx`, `sev`, `cvm` and `cca` families append the arguments to the payload entrypoint in the generated guest `/init`.
+- The `nitro` family applies the arguments to a `binary` payload. It wraps the binary in an image whose `CMD` is the binary followed by the arguments.
+
+## Services
+
+A target can offer services. A service is one way to run the image of the target, with the evidence type that it issues and the measurements that tie the image to that evidence. The built-in `cvm` target has six services; see [The cvm target and its services](/reference/cvm/).
+
+```hcl title="extensions/cvm/targets/cvm.pkrvars.hcl"
+settings = {
+  services = "aws-ec2,aws-snp,gcp-tdx,gcp-snp,azure-snp,azure-tdx"
+}
+```
+
+| Element | Contract |
+| --- | --- |
+| The setting `services` | The names of the services of the target, separated by commas. A name consists of letters, digits, `_` and `-`. A target without this setting has no services. |
+| `teesta list` | Prints the services of a target after its family, as `services: NAME NAME ...`. |
+| `teesta build --service NAME` | Sets `services` to the named services, in the order of the target file. Without the option, the value of the target file applies. The family reads the selection from the environment variable `SERVICES`. |
+| `artifacts`, `measurements` | The target declares the artifacts and the measurements of every service. The family reduces both lists to those of the selected services before it packages the output. Name a measurement of a service `<service>.<register>`. |
+| `services.json` | The family writes this artifact with one profile for each selected service. `teesta verify --service` reads it. |
+
+`teesta verify --service NAME` reads these fields of `services.json`:
+
+| Field | Content |
+| --- | --- |
+| `version` | `1`. |
+| `services` | An object with one profile for each service, by service name. |
+| `evidence` | In a profile: the evidence type that the service issues. `teesta verify` accepts evidence of this type only. It can appraise the types `sev-snp`, `tdx`, `cca`, `nitro`, `nitrotpm` and `azure-vtpm`. |
+| `hardware` | In a profile with the evidence type `azure-vtpm`: the TEE whose hardware report the evidence must contain, `sev-snp` or `tdx`. Evidence with the report of the other TEE fails at the link `report-format`. |
+| `imageLink` | In a profile: `measured`, `via-vtpm` or `none`. A service with `none` cannot pass an image verdict. |
+| `measurements` | In a profile: the names of the measurements of the service in `measurements.json`, each of the form `<service>.<register>`. The register is the name under which the evidence reports the value, such as `PCR11` or `PARAVISOR` for the evidence type `azure-vtpm`. |
+| `dependsOn` | In a profile: the parties that a verdict for the service rests on. A verdict that is rooted in hardware repeats them. |
+
+A profile can hold other fields. The `cvm` family adds the provider, the disk file to register and the registration parameters.
+
+## Payload expectations
+
+- `trusty` expects an applet source checkout and the name of its app in the setting `trusty_app_name`; see the [family notes](/reference/families/#trusty).
+- `nitro` expects a Docker build context, a container image or a binary. It wraps a binary in a scratch image.
+- `tdx`, `sev`, `cvm` and `cca` package a guest filesystem into an initramfs.
+
+For the guest families, the payload entrypoint must be executable, and any ELF binary must match the guest architecture.
+
+The payload is optional for the targets with a [guest tool](#guest-tool). `manifest.json` then records the payload kind `none` and no `payload` input.
+
+## Add a target
+
+<Steps>
+
+1. Add `extensions/<family>/targets/<target>.pkrvars.hcl` with the variables above. For Trusty, use the actual project and registration file from the manifest of the board. Do not assume that the generic manifest has the vendor tree or the key layout.
+
+2. Declare only the exact artifacts and measurements that are needed, and document how to deploy or boot them.
+
+3. Validate the Packer syntax and run the smoke test in a checkout of the repository:
+
+   ```sh
+   packer validate -var-file=extensions/<family>/targets/<target>.pkrvars.hcl -var family_dir=extensions/<family> packer/build
+   make smoke
+   ```
+
+</Steps>
+
+The smoke test checks the target contract for every `extensions/*/targets/*.pkrvars.hcl` file.
+
+## Add-on extension hooks
+
+An add-on extension is a directory that is passed with the repeatable option `--extension DIR`. It includes one or more of these hooks:
+
+| Hook | Contract |
+| --- | --- |
+| `builder.sh` | An extra shell provisioner when the family builder image is built. The image is cached; rerun `teesta builder <target> --extension DIR` after changing the builder setup. |
+| `rootfs/` | Files that are copied over the guest root filesystem for the `tdx`, `sev`, `cvm` and `cca` families. |
+| `init.sh` | Shell commands that are inserted into the generated guest `/init` after the standard mounts and the kernel modules, and before the guest tool and the payload start. Available for `tdx`, `sev`, `cvm` and `cca`. |
+| `stages/NN-name.sh` | A numbered stage hook that runs before the next higher-numbered family stage. Stage names use a two-digit prefix such as `25-customize.sh`. A stage that would fall after the final stage of the family fails packaging. |
+
+The following rules apply:
+
+- The built-in `trusty` and `nitro` pipelines do not use `rootfs/` or `init.sh`. The build log warns when those hooks are present.
+- A custom family that builds no guest root filesystem sets `GUEST_HOOKS=unused` before it calls `run_stages`. The build log then warns in the same way.
+- A custom family must call the shared `install_guest_base` helper to apply `rootfs/` and `init.sh`. The helper also installs the guest tool and the kernel modules.
+- Add-ons are mounted read-only in the build container, and their tree digest is recorded in the output manifest.
+- Extensions cannot enable Docker privileges or devices. Grant those separately with `--privileged` and `--device` on `teesta build`.
+
+<Aside type="caution">
+
+The extension code runs as part of your build. Only use extension directories that you trust.
+
+</Aside>
+
+## Family extensions
+
+A family extension is a directory that contains `builder.pkrvars.hcl`, `builder.sh`, `pipeline.sh`, numbered stages and, optionally, `targets/*.pkrvars.hcl`.
+
+- Its `family` value identifies the family. The value must not shadow a built-in family or another supplied family.
+- Target names must be unique as well.
+- The Packer build template mounts the family directory read-only at `/opt/images/families/<family>` and the shared scripts at `/opt/images/scripts`.
+- The pipeline contract must be preserved: numbered stages run in order, environment variables carry the target settings, and the final stage calls `scripts/lib/package.sh` to validate and checksum the outputs.
+
+A family extension can replace the pipeline completely. It does not need to use the built-in family scripts.
+
+```sh
+teesta list --extension ./custom-family
+teesta builder --family custom-family --extension ./custom-family
+teesta build custom-target --extension ./custom-family --payload ./payload
+```
+
+## Pipeline export
+
+To edit a built-in pipeline, export it with `teesta eject [DIR]` and pass the resulting tree with `--pipeline-dir DIR`. The default directory is `teesta-pipeline`. Ejection refuses a destination that is not empty.
+
+The export is a full copy rather than a patch layer. A project that ejects the pipeline owns updating it from upstream. See [Ejecting the pipeline](/guides/ejecting-the-pipeline/).
+
+## Related pages
+
+- [Customising images with extensions](/guides/extensions/) shows how to use add-on and family extensions.
+- The [teesta-witness](https://github.com/shore-technologies/teesta-witness) repository holds a family extension that replaces the pipeline completely.
+- [Build output](/reference/build-output/) describes `manifest.json`, `measurements.json` and `SHA256SUMS`.

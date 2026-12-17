@@ -1,0 +1,43 @@
+---
+// Replaces Starlight's default site title through the `components` option in
+// astro.config.mjs. It renders the logo and the name with its first three
+// letters, TEE, in the accent colour.
+//
+// The image is the same file that the `logo` option in astro.config.mjs names.
+import logo from '../../assets/logo.svg';
+
+const { siteTitle, siteTitleHref } = Astro.locals.starlightRoute;
+const emphasis = siteTitle.slice(0, 3);
+const rest = siteTitle.slice(3);
+---
+
+<a href={siteTitleHref} class="site-title sl-flex" aria-label={siteTitle}>
+	<img src={logo.src} width={logo.width} height={logo.height} alt="" />
+	<span class="name" translate="no"><span class="emphasis">{emphasis}</span>{rest}</span>
+</a>
+
+<style>
+	.site-title {
+		align-items: center;
+		gap: var(--sl-nav-gap);
+		font-size: var(--sl-text-h4);
+		font-weight: 700;
+		color: var(--sl-color-text);
+		text-decoration: none;
+		white-space: nowrap;
+		min-width: 0;
+	}
+	.name {
+		overflow: hidden;
+	}
+	.emphasis {
+		color: var(--teesta-title-accent, var(--sl-color-text-accent));
+	}
+	img {
+		height: calc(var(--sl-nav-height) - 2 * var(--sl-nav-pad-y));
+		width: auto;
+		max-width: 100%;
+		object-fit: contain;
+		object-position: 0 50%;
+	}
+</style>
