@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version: "1.26.x"
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            goos=${target%/*}
+            goarch=${target#*/}
+            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" \
+                -o "dist/teesta-${goos}-${goarch}" ./cmd/teesta
+          done
+          (cd dist && sha256sum teesta-*) > teesta_checksums.txt
+          dist/teesta-linux-amd64 version | grep -F "teesta ${GITHUB_REF_NAME} ("
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+
+      - name: Sign release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          for binary in dist/teesta-*; do
+            cosign sign-blob --yes --bundle "${binary}.sigstore.json" "$binary"
+          done
+
+      - name: Sign release checksums
+        run: cosign sign-blob --yes --bundle dist/teesta_checksums.txt.sigstore.json teesta_checksums.txt
+
+      # The demo image is built without a payload: it only carries the guest
+      # tool, which is the release binary that builds it.
+      - name: Build and sign the demo image with the release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x dist/teesta-linux-amd64
+          dist/teesta-linux-amd64 build sev-snp --sign
+
+      - name: Verify the demo output and archive
+        env:
+          CERTIFICATE_IDENTITY: https://github.com/${{ github.workflow_ref }}
+          CERTIFICATE_OIDC_ISSUER: https://token.actions.githubusercontent.com
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist/teesta-linux-amd64 verify output/sev-snp \
+            --certificate-identity "$CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer "$CERTIFICATE_OIDC_ISSUER"
+          tool="sha256:$(sha256sum dist/teesta-linux-amd64 | cut -d ' ' -f 1)"
+          recorded="$(jq -r '.inputs[] | select(.name == "guest-tool") | .digest' output/sev-snp/manifest.json)"
+          if [[ "$recorded" != "$tool" ]]; then
+            echo "manifest.json records guest tool ${recorded}, the release binary is ${tool}" >&2
+            exit 1
+          fi
+          for file in SHA256SUMS SHA256SUMS.sigstore.json provenance.json provenance.sigstore.json manifest.json measurements.json firmware.fd launch.json; do
+            if [[ ! -s "output/sev-snp/${file}" ]]; then
+              echo "demo output is missing ${file}" >&2
+              exit 1
+            fi
+          done
+          tar -C output --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf teesta-demo-sev-snp.tar.gz sev-snp
+          mkdir "${RUNNER_TEMP}/demo"
+          tar -C "${RUNNER_TEMP}/demo" -xzf teesta-demo-sev-snp.tar.gz
+          if [[ "$(ls -A "${RUNNER_TEMP}/demo")" != "sev-snp" ]]; then
+            echo "teesta-demo-sev-snp.tar.gz must contain the single directory sev-snp/" >&2
+            exit 1
+          fi
+          dist/teesta-linux-amd64 verify "${RUNNER_TEMP}/demo/sev-snp" \
+            --certificate-identity "$CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer "$CERTIFICATE_OIDC_ISSUER"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME"
+          dist/teesta-* teesta_checksums.txt dist/teesta_checksums.txt.sigstore.json
+          teesta-demo-sev-snp.tar.gz
+          --generate-notes --verify-tag
