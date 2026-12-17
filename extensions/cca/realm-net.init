@@ -1,0 +1,4 @@
+# The kvmtool virtio-net link (tap on the CCA host: realm 10.10.0.2, host 10.10.0.1).
+/bin/busybox ip link set eth0 up
+/bin/busybox ip addr add 10.10.0.2/24 dev eth0
+/bin/busybox ip route add default via 10.10.0.1
