@@ -1,0 +1,10 @@
+.packer.d/
+.packer-plugin-cache/
+.tools/
+output/
+/teesta
+*.log
+*.tmp
+.idea/
+tests/hardware/results/
+__pycache__/

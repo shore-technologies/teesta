@@ -1,0 +1,70 @@
+{
+  "aws-ec2": {
+    "provider": "aws",
+    "evidence": "nitrotpm",
+    "imageLink": "measured",
+    "measurements": ["PCR4", "PCR12"],
+    "dependsOn": ["AWS Nitro"],
+    "artifact": "disk.raw",
+    "format": "raw",
+    "register": {"architecture": "x86_64", "bootMode": "uefi", "tpmSupport": "v2.0", "enaSupport": true},
+    "instance": {"requires": ["NitroTPM"]}
+  },
+  "aws-snp": {
+    "provider": "aws",
+    "evidence": "sev-snp",
+    "imageLink": "none",
+    "measurements": ["MEASUREMENT"],
+    "dependsOn": ["AMD", "AWS firmware"],
+    "artifact": "disk.raw",
+    "format": "raw",
+    "register": {"architecture": "x86_64", "bootMode": "uefi", "enaSupport": true},
+    "instance": {"requires": ["AmdSevSnp=enabled"], "families": ["m6a", "c6a", "r6a"]}
+  },
+  "gcp-tdx": {
+    "provider": "gcp",
+    "evidence": "tdx",
+    "imageLink": "none",
+    "measurements": ["MRTD", "RTMR1", "RTMR2"],
+    "dependsOn": ["Intel", "Google firmware"],
+    "artifact": "disk.raw.tar.gz",
+    "format": "raw-tar-gz",
+    "register": {"guestOsFeatures": ["UEFI_COMPATIBLE", "GVNIC", "TDX_CAPABLE"]},
+    "instance": {"requires": ["confidential-compute-type=TDX", "maintenance-policy=TERMINATE"], "families": ["c3"]}
+  },
+  "gcp-snp": {
+    "provider": "gcp",
+    "evidence": "sev-snp",
+    "imageLink": "none",
+    "measurements": ["MEASUREMENT"],
+    "dependsOn": ["AMD", "Google firmware"],
+    "artifact": "disk.raw.tar.gz",
+    "format": "raw-tar-gz",
+    "register": {"guestOsFeatures": ["UEFI_COMPATIBLE", "GVNIC", "SEV_SNP_CAPABLE"]},
+    "instance": {"requires": ["confidential-compute-type=SEV_SNP", "maintenance-policy=TERMINATE"], "families": ["n2d"]}
+  },
+  "azure-snp": {
+    "provider": "azure",
+    "evidence": "azure-vtpm",
+    "hardware": "sev-snp",
+    "imageLink": "via-vtpm",
+    "measurements": ["PCR11", "PARAVISOR"],
+    "dependsOn": ["AMD", "Microsoft paravisor"],
+    "artifact": "disk.vhd",
+    "format": "vhd-fixed",
+    "register": {"hyperVGeneration": "V2", "securityType": "ConfidentialVmSupported", "architecture": "x64"},
+    "instance": {"requires": ["security-type=ConfidentialVM", "secure-boot=disabled", "vtpm=enabled"], "families": ["DCasv5", "ECasv5"]}
+  },
+  "azure-tdx": {
+    "provider": "azure",
+    "evidence": "azure-vtpm",
+    "hardware": "tdx",
+    "imageLink": "via-vtpm",
+    "measurements": ["PCR11", "PARAVISOR"],
+    "dependsOn": ["Intel", "Microsoft paravisor"],
+    "artifact": "disk.vhd",
+    "format": "vhd-fixed",
+    "register": {"hyperVGeneration": "V2", "securityType": "ConfidentialVmSupported", "architecture": "x64"},
+    "instance": {"requires": ["security-type=ConfidentialVM", "secure-boot=disabled", "vtpm=enabled"], "families": ["DCesv5", "ECesv5"]}
+  }
+}
