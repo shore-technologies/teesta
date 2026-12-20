@@ -1,0 +1,649 @@
+# Builds, signs and publishes what a commit on a branch is released as:
+#
+#   main            the rolling prerelease "canary", signed on Sigstore staging
+#   release/X.Y.0   push: the next release candidate of the line
+#                   release.yml: the next release of the line
+#
+# Called by ci.yml after the checks pass, and by release.yml. Every signature
+# of a release is made by this workflow on its branch, so a verifier requires
+#   https://github.com/<repository>/.github/workflows/publish.yml@refs/heads/<branch>
+#
+# The release goes through teesta itself: the binary that the build job makes
+# signs and verifies the release files, the builder images and the container
+# image with `teesta sign` and `teesta verify`, builds the builder images
+# with `teesta build <target>`, and builds an image in the builder image that
+# it pulls and verifies as every released teesta does.
+#
+#   build     the release files, signed
+#   builders  one builder image per target, pushed and signed
+#   check     an image built with the release, in its published builder image
+#   release   the GitHub release
+#   image     the container image, pushed and signed
+#   selftest  what a user installs and pulls, without credentials
+name: Publish
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: push for a canary or release candidate, release for a release
+        required: true
+        type: string
+      version:
+        description: The version of a release; the next one of the line when empty
+        required: false
+        type: string
+        default: ""
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY:
+        description: Deploy key with write access to the Homebrew tap repository
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  SIGNER: https://github.com/${{ github.repository }}/.github/workflows/publish.yml@${{ github.ref }}
+  ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      sigstore_instance: ${{ steps.plan.outputs.sigstore_instance }}
+      latest: ${{ steps.plan.outputs.latest }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Decide what this commit is published as
+        id: plan
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TEESTA_RELEASE_TAGS="$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##')"
+          export TEESTA_RELEASE_TAGS
+          bash .github/release/plan.sh "$GITHUB_REF_NAME" "$MODE" "$VERSION" "$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and sign
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      # Every teesta command of this job signs and verifies on this instance.
+      TEESTA_SIGSTORE_INSTANCE: ${{ needs.plan.outputs.sigstore_instance }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.7"
+
+      - name: Build the binaries, packages and SBOMs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/release/build.sh "$VERSION" "$GITHUB_SHA" dist
+          dist/teesta-linux-amd64 version | grep -F "teesta ${VERSION} ("
+
+      # The binary that was just built signs the release that it belongs to,
+      # on the instance of TEESTA_SIGSTORE_INSTANCE. Each file gets the bundle
+      # <file>.sigstore.json beside it.
+      - name: Sign the binaries, the checksum list and the build record with teesta
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TEESTA_CACHE_DIR="${RUNNER_TEMP}/teesta-cache"
+          files=()
+          for file in teesta-linux-amd64 teesta-linux-arm64 teesta-darwin-amd64 teesta-darwin-arm64 teesta_checksums.txt release-provenance.json; do
+            files+=("dist/${file}")
+          done
+          dist/teesta-linux-amd64 sign "${files[@]}"
+
+      # Fails before anything is published when a signature does not carry the
+      # identity that the documentation tells verifiers to require.
+      - name: Verify the signatures as a user would
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TEESTA_CACHE_DIR="${RUNNER_TEMP}/teesta-cache"
+          (cd dist && sha256sum --check --quiet teesta_checksums.txt)
+          files=()
+          for file in teesta-linux-amd64 teesta-linux-arm64 teesta-darwin-amd64 teesta-darwin-arm64 teesta_checksums.txt release-provenance.json; do
+            [[ -s "dist/${file}.sigstore.json" ]] || { echo "dist/${file} has no signature bundle" >&2; exit 1; }
+            files+=("dist/${file}")
+          done
+          dist/teesta-linux-amd64 verify "${files[@]}" \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER"
+
+      - name: Attest the build provenance of the release files
+        if: needs.plan.outputs.channel != 'canary'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/teesta_checksums.txt
+
+      - name: Keep the files for the publishing jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The builder image of every target, built by the binary of this release
+  # with `teesta build <target>`, pushed and signed with `teesta sign`. A
+  # released teesta pulls the builder image of its version and verifies this
+  # signature before it builds in the image.
+  builders:
+    name: Builder image (${{ matrix.target }})
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [sev-snp, tdx, cvm, nitro, cca, trusty]
+    env:
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      LATEST: ${{ needs.plan.outputs.latest }}
+      TARGET: ${{ matrix.target }}
+      TEESTA_SIGSTORE_INSTANCE: ${{ needs.plan.outputs.sigstore_instance }}
+    steps:
+      - name: Fetch the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.7"
+
+      - name: Install Packer
+        uses: hashicorp/setup-packer@ce93c3c08a6c2ff2275bf4b54ff0d9a75f6c9789 # v3.4.0
+        with:
+          version: "1.16.3"
+
+      # Without a payload, `teesta build` prepares the builder image of the
+      # target and prints its name as the last line.
+      - name: Build the builder image with the binary of this release
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TEESTA_CACHE_DIR="${RUNNER_TEMP}/teesta-cache"
+          # The files lost their modes on the way through the artifact store.
+          chmod 0755 dist/teesta-linux-amd64
+          (cd dist && sha256sum --check --quiet --ignore-missing teesta_checksums.txt)
+          dist/teesta-linux-amd64 version | grep -F "teesta ${VERSION} ("
+          dist/teesta-linux-amd64 build "$TARGET" | tee "${RUNNER_TEMP}/prepare.log"
+          built="$(tail -n 1 "${RUNNER_TEMP}/prepare.log")"
+          if [[ "$built" != "Builder image: "* ]]; then
+            echo "teesta build ${TARGET} did not end with the name of a builder image" >&2
+            exit 1
+          fi
+          echo "image=${built#Builder image: }" >> "$GITHUB_OUTPUT"
+
+      - name: Push the image
+        id: push
+        shell: bash
+        env:
+          BUILT: ${{ steps.build.outputs.image }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repository="${IMAGE}/builder-${TARGET}"
+          tags=("$VERSION")
+          case "$CHANNEL" in
+            canary) tags+=(canary) ;;
+            rc) ;;
+            release) if [[ "$LATEST" == true ]]; then tags+=(latest); fi ;;
+            *) echo "unknown channel ${CHANNEL}" >&2; exit 1 ;;
+          esac
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for tag in "${tags[@]}"; do
+            docker tag "$BUILT" "${repository}:${tag}"
+            docker push --quiet "${repository}:${tag}"
+          done
+          digest="$(docker image inspect --format '{{json .RepoDigests}}' "${repository}:${VERSION}" |
+            jq -er --arg repository "$repository" '[.[] | select(startswith($repository + "@"))][0] | sub("^.*@"; "")')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "the pushed image ${repository}:${VERSION} has no registry digest" >&2
+            exit 1
+          fi
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      # The signature is in the registry, where a released teesta looks for
+      # it; the bundle file is the copy that the release carries.
+      - name: Sign the image with teesta and verify the signature as a user would
+        shell: bash
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          export TEESTA_CACHE_DIR="${RUNNER_TEMP}/teesta-cache"
+          repository="${IMAGE}/builder-${TARGET}"
+          mkdir -p builder
+          dist/teesta-linux-amd64 sign "${repository}@${DIGEST}" \
+            --bundle "builder/builder-${TARGET}.sigstore.json"
+          [[ -s "builder/builder-${TARGET}.sigstore.json" ]]
+          dist/teesta-linux-amd64 verify "${repository}@${DIGEST}" \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER"
+          printf '%s:%s@%s\n' "$repository" "$VERSION" "$DIGEST" > "builder/builder-${TARGET}.txt"
+
+      - name: Keep the signature and the reference for the release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: builder-${{ matrix.target }}
+          path: builder/
+          if-no-files-found: error
+          retention-days: 7
+
+  # A check of what is about to be released, used as a released teesta is
+  # used: the binary pulls the builder image of its version, verifies its
+  # signature, builds an image with itself as the payload, signs the output
+  # and verifies it. The image is not a release asset.
+  check:
+    name: Build an image with the release
+    needs: [plan, build, builders]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TEESTA_SIGSTORE_INSTANCE: ${{ needs.plan.outputs.sigstore_instance }}
+    steps:
+      - name: Fetch the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.7"
+
+      - name: Install Packer
+        uses: hashicorp/setup-packer@ce93c3c08a6c2ff2275bf4b54ff0d9a75f6c9789 # v3.4.0
+        with:
+          version: "1.16.3"
+
+      # A package that was just created can be private; the self-test at the
+      # end pulls without credentials.
+      - name: Build, sign and verify an image in the published builder image
+        shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          chmod 0755 dist/teesta-linux-amd64
+          (cd dist && sha256sum --check --quiet --ignore-missing teesta_checksums.txt)
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          dist/teesta-linux-amd64 build sev-snp dist/teesta-linux-amd64 \
+            --setting payload_args=version --sign | tee "${RUNNER_TEMP}/build.log"
+          if ! grep -q -F "Verified the builder image ${IMAGE}/builder-sev-snp@sha256:" "${RUNNER_TEMP}/build.log" ||
+            grep -q -F "Building the builder image" "${RUNNER_TEMP}/build.log"; then
+            echo "the build did not run in the published builder image of ${VERSION}" >&2
+            exit 1
+          fi
+          dist/teesta-linux-amd64 verify output/sev-snp \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER"
+          payload="sha256:$(sha256sum dist/teesta-linux-amd64 | cut -d ' ' -f 1)"
+          recorded="$(jq -r '.inputs[] | select(.name == "payload") | .digest' output/sev-snp/manifest.json)"
+          if [[ "$recorded" != "$payload" ]]; then
+            echo "manifest.json records payload ${recorded}, the built binary is ${payload}" >&2
+            exit 1
+          fi
+          builder="$(jq -r '.inputs[] | select(.name == "builder-image") | .reference' output/sev-snp/manifest.json)"
+          if [[ "$builder" != "${IMAGE}/builder-sev-snp:${VERSION}" ]]; then
+            echo "manifest.json records the builder image ${builder}, the published one is ${IMAGE}/builder-sev-snp:${VERSION}" >&2
+            exit 1
+          fi
+          for file in SHA256SUMS SHA256SUMS.sigstore.json provenance.json provenance.sigstore.json manifest.json measurements.json firmware.fd launch.json; do
+            if [[ ! -s "output/sev-snp/${file}" ]]; then
+              echo "the output is missing ${file}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Check that a production verification rejects a staging signature
+        if: needs.plan.outputs.sigstore_instance == 'staging'
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          dist/teesta-linux-amd64 verify output/sev-snp \
+            --sigstore-instance production \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER" \
+            > production-verify.log 2>&1 || status=$?
+          cat production-verify.log
+          if [[ "$status" -eq 0 ]] || grep -qx 'Verified OK' production-verify.log; then
+            echo "a production verification accepted the staging-signed output" >&2
+            exit 1
+          fi
+          if [[ "$status" -ne 1 ]]; then
+            echo "the production verification did not reach cosign (exit ${status})" >&2
+            exit 1
+          fi
+
+  release:
+    name: GitHub release
+    needs: [plan, build, builders, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      LATEST: ${{ needs.plan.outputs.latest }}
+    steps:
+      - name: Fetch the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Fetch the signatures of the builder images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: builder-*
+          path: builders
+          merge-multiple: true
+
+      - name: Publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One bundle per builder image, builder-<target>.sigstore.json. The
+          # checksum list covers the binaries, the packages and the SBOMs, as
+          # before.
+          for target in sev-snp tdx cvm nitro cca trusty; do
+            [[ -s "builders/builder-${target}.sigstore.json" ]] || { echo "builder-${target}.sigstore.json is missing" >&2; exit 1; }
+            cp "builders/builder-${target}.sigstore.json" dist/
+          done
+          case "$CHANNEL" in
+            canary)
+              # One rolling prerelease: the previous canary and its tag make
+              # room for this one.
+              if gh release view canary >/dev/null 2>&1; then
+                gh release delete canary --yes --cleanup-tag
+              fi
+              gh release create canary dist/* --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "Canary (${VERSION})" \
+                --notes "Built from \`main\` at ${GITHUB_SHA} after its checks passed. Signed on the Sigstore **staging** instance by \`${SIGNER}\`; for trying a change early, not for production use."
+              ;;
+            rc)
+              gh release create "$TAG" dist/* --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "$TAG" --generate-notes
+              ;;
+            release)
+              gh release create "$TAG" dist/* --target "$GITHUB_SHA" --latest="$LATEST" \
+                --title "$TAG" --generate-notes
+              ;;
+            *)
+              echo "unknown channel ${CHANNEL}" >&2
+              exit 1
+              ;;
+          esac
+
+  image:
+    name: Container image
+    needs: [plan, build, builders, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      # contents: write attaches the signature and the image list to the
+      # release.
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      LATEST: ${{ needs.plan.outputs.latest }}
+      TEESTA_SIGSTORE_INSTANCE: ${{ needs.plan.outputs.sigstore_instance }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.7"
+
+      - name: Build and push the image for amd64 and arm64
+        id: push
+        shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The files lost their modes on the way through the artifact store.
+          chmod 0755 dist/teesta-linux-amd64 dist/teesta-linux-arm64
+          (cd dist && sha256sum --check --quiet --ignore-missing teesta_checksums.txt)
+          tags=()
+          case "$CHANNEL" in
+            canary) tags+=(--tag "${IMAGE}:canary") ;;
+            rc) tags+=(--tag "${IMAGE}:${VERSION}") ;;
+            release)
+              tags+=(--tag "${IMAGE}:${VERSION}")
+              if [[ "$LATEST" == true ]]; then tags+=(--tag "${IMAGE}:latest"); fi
+              ;;
+            *) echo "unknown channel ${CHANNEL}" >&2; exit 1 ;;
+          esac
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --name teesta-publish --use
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+            --build-arg "VERSION=${VERSION}" --build-arg "COMMIT=${GITHUB_SHA}" \
+            --build-context source=. --file Dockerfile --push --metadata-file "${RUNNER_TEMP}/image.json" "${tags[@]}" dist
+          digest="$(jq -er '."containerimage.digest"' "${RUNNER_TEMP}/image.json")"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          docker run --rm "${IMAGE}@${digest}" version | grep -F "teesta ${VERSION} ("
+          # teesta downloads no tool: the image has to carry the two it runs.
+          docker run --rm --entrypoint packer "${IMAGE}@${digest}" version | grep -Fx "Packer v1.16.3"
+          docker run --rm --entrypoint cosign "${IMAGE}@${digest}" version 2>&1 | grep -E '^GitVersion:\s+v3\.1\.7$'
+
+      - name: Sign the image with teesta and verify the signature as a user would
+        shell: bash
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          export TEESTA_CACHE_DIR="${RUNNER_TEMP}/teesta-cache"
+          dist/teesta-linux-amd64 sign "${IMAGE}@${DIGEST}" \
+            --bundle teesta-image.sigstore.json
+          [[ -s teesta-image.sigstore.json ]]
+          dist/teesta-linux-amd64 verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER"
+
+      - name: Fetch the references of the builder images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: builder-*
+          path: builders
+          merge-multiple: true
+
+      # teesta_images.txt names every image of the release by its digest:
+      # one line NAME:TAG@sha256:DIGEST for the container image and for the
+      # builder image of each target.
+      - name: Attach the image signature and the image list to the release
+        shell: bash
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          name="$VERSION"
+          if [[ "$CHANNEL" == canary ]]; then name=canary; fi
+          {
+            printf '%s:%s@%s\n' "$IMAGE" "$name" "$DIGEST"
+            for target in sev-snp tdx cvm nitro cca trusty; do
+              cat "builders/builder-${target}.txt"
+            done
+          } > teesta_images.txt
+          if grep -v -E '^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$' teesta_images.txt; then
+            echo "teesta_images.txt has a line that is not NAME:TAG@sha256:DIGEST" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" teesta-image.sigstore.json teesta_images.txt
+
+  tap:
+    name: Homebrew tap
+    needs: [plan, release]
+    if: needs.plan.outputs.channel == 'release' && needs.plan.outputs.latest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Fetch the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Update the formula in the tap
+        shell: bash
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          TAP_REPOSITORY: ${{ github.repository_owner }}/homebrew-tap
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAP_DEPLOY_KEY" ]]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY is not set; the formula of ${VERSION} is the release asset teesta.rb and was not pushed to ${TAP_REPOSITORY}"
+            exit 0
+          fi
+          umask 077
+          mkdir -p "${RUNNER_TEMP}/tap-ssh"
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "${RUNNER_TEMP}/tap-ssh/key"
+          # GitHub's published Ed25519 host key.
+          printf 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n' > "${RUNNER_TEMP}/tap-ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i ${RUNNER_TEMP}/tap-ssh/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${RUNNER_TEMP}/tap-ssh/known_hosts"
+          git clone --depth 1 "git@github.com:${TAP_REPOSITORY}.git" "${RUNNER_TEMP}/tap"
+          mkdir -p "${RUNNER_TEMP}/tap/Formula"
+          cp dist/teesta.rb "${RUNNER_TEMP}/tap/Formula/teesta.rb"
+          cd "${RUNNER_TEMP}/tap"
+          git add Formula/teesta.rb
+          if git diff --cached --quiet; then
+            echo "the tap already has the formula of ${VERSION}"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "teesta ${VERSION}"
+          git push --quiet origin HEAD
+          rm -rf "${RUNNER_TEMP}/tap-ssh"
+
+  # Installs what was just published the way a user does: with the setup
+  # action, with the install script, and from the Debian package.
+  selftest:
+    name: Install what was published (${{ matrix.os }})
+    needs: [plan, release, image]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      SELECT: ${{ needs.plan.outputs.channel == 'canary' && 'canary' || needs.plan.outputs.version }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install with the setup action
+        id: setup
+        uses: ./
+        with:
+          version: ${{ env.SELECT }}
+
+      - name: Check the version on PATH
+        shell: bash
+        env:
+          REPORTED: ${{ steps.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          teesta version | grep -F "teesta ${VERSION} ("
+          [[ "$REPORTED" == "teesta ${VERSION} ("* ]]
+          teesta list
+
+      # The builder images are public packages: a user has no credentials for
+      # them. A package that GitHub created as private fails here.
+      - name: Prepare a builder image without credentials
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io > /dev/null 2>&1 || true
+          cd "$(mktemp -d)"
+          teesta build sev-snp | tee prepare.log
+          prepared="$(tail -n 1 prepare.log)"
+          if [[ "$prepared" != "Builder image: ghcr.io/${GITHUB_REPOSITORY}/builder-sev-snp@sha256:"* ]]; then
+            echo "::error::teesta ${VERSION} did not pull and verify its published builder image; if the package ghcr.io/${GITHUB_REPOSITORY}/builder-sev-snp is private, make it public"
+            exit 1
+          fi
+
+      - name: Install with the install script, requiring the signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEESTA_VERSION="$SELECT" TEESTA_VERIFY=cosign TEESTA_INSTALL_DIR="${RUNNER_TEMP}/script-install" sh docs/public/install.sh
+          "${RUNNER_TEMP}/script-install/teesta" version | grep -F "teesta ${VERSION} ("
+
+      - name: Install the Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          curl --fail --silent --show-error --location --remote-name "${base}/teesta-amd64.deb"
+          curl --fail --silent --show-error --location --remote-name "${base}/teesta_checksums.txt"
+          sha256sum --check --ignore-missing teesta_checksums.txt
+          sudo dpkg --install teesta-amd64.deb
+          /usr/bin/teesta version | grep -F "teesta ${VERSION} ("

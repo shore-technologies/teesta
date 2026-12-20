@@ -1,0 +1,87 @@
+name: Set up TEESTA
+description: Installs the teesta CLI of a release, after checking its checksum and its signature with cosign, and the Packer and cosign that it runs.
+author: Shore Technologies
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  version:
+    description: >-
+      The release to install: latest, canary, or a version such as 0.1.0 or
+      0.1.0-rc.1.
+    required: false
+    default: latest
+  install-cosign:
+    description: >-
+      Install cosign when the runner has none. With false, cosign must already
+      be on PATH: the signature of the release is always checked.
+    required: false
+    default: "true"
+  install-packer:
+    description: >-
+      Install Packer when the runner has none. teesta build runs the Packer on
+      PATH and downloads none. With false, a job that builds needs a Packer
+      1.x of its own.
+    required: false
+    default: "true"
+
+outputs:
+  version:
+    description: The line that `teesta version` prints.
+    value: ${{ steps.install.outputs.version }}
+  path:
+    description: The path of the installed binary.
+    value: ${{ steps.install.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the runner
+      id: runner
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS" in
+          Linux | macOS) ;;
+          *) echo "::error::TEESTA has releases for Linux and macOS runners, not for ${RUNNER_OS}"; exit 1 ;;
+        esac
+        if command -v cosign >/dev/null 2>&1; then
+          echo "cosign=present" >> "$GITHUB_OUTPUT"
+        else
+          echo "cosign=missing" >> "$GITHUB_OUTPUT"
+        fi
+        # Another program can have the name: only HashiCorp Packer 1.x counts.
+        if packer version 2>/dev/null </dev/null | head -n 1 | grep -Eq '^Packer v1\.'; then
+          echo "packer=present" >> "$GITHUB_OUTPUT"
+        else
+          echo "packer=missing" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install cosign
+      if: steps.runner.outputs.cosign == 'missing' && inputs.install-cosign == 'true'
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: "v3.1.7"
+
+    - name: Install Packer
+      if: steps.runner.outputs.packer == 'missing' && inputs.install-packer == 'true'
+      uses: hashicorp/setup-packer@ce93c3c08a6c2ff2275bf4b54ff0d9a75f6c9789 # v3.4.0
+      with:
+        version: "1.16.3"
+
+    - name: Install teesta
+      id: install
+      shell: bash
+      env:
+        TEESTA_VERSION: ${{ inputs.version }}
+        TEESTA_VERIFY: cosign
+        TEESTA_INSTALL_DIR: ${{ runner.temp }}/teesta/bin
+      run: |
+        set -euo pipefail
+        sh "${GITHUB_ACTION_PATH}/docs/public/install.sh"
+        echo "$TEESTA_INSTALL_DIR" >> "$GITHUB_PATH"
+        {
+          echo "version=$("${TEESTA_INSTALL_DIR}/teesta" version)"
+          echo "path=${TEESTA_INSTALL_DIR}/teesta"
+        } >> "$GITHUB_OUTPUT"

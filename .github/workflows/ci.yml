@@ -1,191 +1,41 @@
+# main is the canary branch and release/X.Y.0 branches carry the releases.
+# Every push and pull request runs the checks; a push that passes them is
+# published by publish.yml: main as the rolling canary, a release branch as
+# the next release candidate of its line.
 name: CI
 
 on:
   push:
     branches:
       - main
-  workflow_dispatch:
+      - "release/**"
+  pull_request:
 
 permissions:
   contents: read
 
+# One run per branch at a time, so that two pushes never plan the same
+# release candidate. A newer push to a pull request replaces the older run.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  checks:
+    name: checks
+    uses: ./.github/workflows/checks.yml
 
-      - name: Set up Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
-        with:
-          go-version: "1.26.x"
-
-      - name: Install smoke test prerequisites
-        shell: bash
-        run: |
-          set -euo pipefail
-          # cpio for the initramfs checks; sgdisk, mkfs.vfat and mtools so that
-          # the smoke test checks the real layout of the cvm disk.
-          missing=()
-          command -v cpio >/dev/null || missing+=(cpio)
-          command -v sgdisk >/dev/null || missing+=(gdisk)
-          command -v mkfs.vfat >/dev/null || missing+=(dosfstools)
-          command -v mcopy >/dev/null || missing+=(mtools)
-          if ((${#missing[@]})); then
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends "${missing[@]}"
-          fi
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test
-        run: make test
-
-  private-sigstore-e2e:
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+  publish:
+    name: publish
+    needs: checks
+    if: github.event_name == 'push'
     permissions:
-      contents: read
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
-        with:
-          go-version: "1.26.x"
-
-      - name: Run the private Sigstore end-to-end chain
-        run: make e2e
-
-  # Boots signed sev-snp images under QEMU with the emulator and verifies the
-  # evidence from their console. The reports are signed by a test-only chain;
-  # nothing in this job is rooted in hardware.
-  emulated-attestation:
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
-        with:
-          go-version: "1.26.x"
-
-      - name: Install QEMU
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
-
-      # Without access to /dev/kvm the emulator falls back to software
-      # emulation, which is slower and gives the same result.
-      - name: Allow KVM where the runner has it
-        run: |
-          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
-
-      - name: Run the emulated attestation end-to-end chain
-        run: make e2e-attest
-
-  # Runs the release demo chain against the Sigstore staging instance, so that
-  # pushes to main never write to the production transparency log.
-  staging-demo:
-    if: github.event_name == 'workflow_dispatch'
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
+      contents: write
       id-token: write
-    env:
-      # Keeps every teesta command of this job on staging even where a step
-      # does not pass --sigstore-instance; the flag overrides it.
-      TEESTA_SIGSTORE_INSTANCE: staging
-      # The identity of this workflow at this ref, which signs the demo output
-      # below.
-      CERTIFICATE_IDENTITY: https://github.com/${{ github.workflow_ref }}
-      CERTIFICATE_OIDC_ISSUER: https://token.actions.githubusercontent.com
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
-        with:
-          go-version: "1.26.x"
-
-      - name: Build the static Linux binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p demo
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
-            go build -trimpath -ldflags="-s -w -X main.version=ci-${GITHUB_SHA:0:12}" \
-              -o demo/teesta-linux-amd64 ./cmd/teesta
-          demo/teesta-linux-amd64 version | grep -F "teesta ci-${GITHUB_SHA:0:12} ("
-
-      # Built without a payload: the image only carries the guest tool, which
-      # is the binary built above.
-      - name: Build the demo image and sign it against Sigstore staging
-        shell: bash
-        run: |
-          set -euo pipefail
-          demo/teesta-linux-amd64 build sev-snp --sigstore-instance staging --sign
-
-      - name: Verify the demo image against staging
-        shell: bash
-        run: |
-          set -euo pipefail
-          demo/teesta-linux-amd64 verify sev-snp \
-            --sigstore-instance staging \
-            --certificate-identity "$CERTIFICATE_IDENTITY" \
-            --certificate-oidc-issuer "$CERTIFICATE_OIDC_ISSUER"
-          tool="sha256:$(sha256sum demo/teesta-linux-amd64 | cut -d ' ' -f 1)"
-          recorded="$(jq -r '.inputs[] | select(.name == "guest-tool") | .digest' output/sev-snp/manifest.json)"
-          if [[ "$recorded" != "$tool" ]]; then
-            echo "manifest.json records guest tool ${recorded}, the built binary is ${tool}" >&2
-            exit 1
-          fi
-
-      - name: Check that a production verification rejects the staging signature
-        shell: bash
-        run: |
-          set -euo pipefail
-          status=0
-          demo/teesta-linux-amd64 verify sev-snp \
-            --sigstore-instance production \
-            --certificate-identity "$CERTIFICATE_IDENTITY" \
-            --certificate-oidc-issuer "$CERTIFICATE_OIDC_ISSUER" \
-            > production-verify.log 2>&1 || status=$?
-          cat production-verify.log
-          if [[ "$status" -eq 0 ]] || grep -qx 'Verified OK' production-verify.log; then
-            echo "a production verification accepted the staging-signed output" >&2
-            exit 1
-          fi
-          if [[ "$status" -ne 1 ]]; then
-            echo "the production verification did not reach cosign (exit ${status})" >&2
-            exit 1
-          fi
-          echo "production verification rejected the staging signature, as required"
-
-      - name: Pack the demo output
-        shell: bash
-        run: |
-          set -euo pipefail
-          tar -C output --sort=name --owner=0 --group=0 --numeric-owner \
-            -czf teesta-demo-sev-snp.tar.gz sev-snp
-
-      - name: Upload the demo output
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: teesta-demo-sev-snp-staging
-          path: teesta-demo-sev-snp.tar.gz
-          if-no-files-found: error
-          retention-days: 14
+      packages: write
+      attestations: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      mode: push
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}

@@ -1,0 +1,19 @@
+name: teesta
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+maintainer: Shore Technologies
+description: Trusted execution images, built with care.
+vendor: Shore Technologies
+homepage: https://teesta.io
+license: MIT
+contents:
+  - src: ${TEESTA_PACKAGE_BINARY}
+    dst: /usr/bin/teesta
+    expand: true
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/doc/teesta/copyright
+    file_info:
+      mode: 0644

@@ -1,0 +1,170 @@
+# The checks that every commit passes before anything is published. Called by
+# ci.yml for pushes and pull requests and by release.yml before a release.
+name: Checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install the pinned check tools
+        run: make check-tools
+
+      - name: Lint shell scripts, Go code and workflows
+        run: make lint
+
+      - name: Install Packer
+        uses: hashicorp/setup-packer@ce93c3c08a6c2ff2275bf4b54ff0d9a75f6c9789 # v3.4.0
+        with:
+          version: "1.16.3"
+
+      # Packer fetches its Docker plugin from GitHub; the read-only token of
+      # this job keeps that request clear of the anonymous rate limit.
+      - name: Validate the Packer templates of every target
+        env:
+          PACKER_GITHUB_API_TOKEN: ${{ github.token }}
+        run: make validate
+
+      - name: Scan for known vulnerabilities
+        run: make vuln
+
+      - name: Check that the module files are tidy
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install smoke test prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          # cpio for the initramfs checks; sgdisk, mkfs.vfat and mtools so that
+          # the smoke test checks the real layout of the cvm disk.
+          missing=()
+          command -v cpio >/dev/null || missing+=(cpio)
+          command -v sgdisk >/dev/null || missing+=(gdisk)
+          command -v mkfs.vfat >/dev/null || missing+=(dosfstools)
+          command -v mcopy >/dev/null || missing+=(mtools)
+          if ((${#missing[@]})); then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends "${missing[@]}"
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: make test
+
+      - name: Test with the race detector
+        run: go test -race ./...
+
+  fuzz:
+    name: Fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: go.mod
+
+      - name: Fuzz every target briefly
+        run: make fuzz FUZZTIME=10s
+
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-failures
+          path: "**/testdata/fuzz/"
+          if-no-files-found: ignore
+          retention-days: 30
+
+  docs:
+    name: Documentation site
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Build the site and validate its links
+        working-directory: docs
+        run: |
+          npm ci
+          npm run build
+
+  private-sigstore-e2e:
+    name: Private Sigstore end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install Packer
+        uses: hashicorp/setup-packer@ce93c3c08a6c2ff2275bf4b54ff0d9a75f6c9789 # v3.4.0
+        with:
+          version: "1.16.3"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.7"
+
+      # The chain boots a signed guest image outside a TEE, and the disk of
+      # the cvm target with a software TPM. Without access to /dev/kvm QEMU
+      # emulates in software, which gives the same result.
+      - name: Install QEMU and swtpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 swtpm
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+
+      - name: Run the private Sigstore end-to-end chain
+        run: make e2e
