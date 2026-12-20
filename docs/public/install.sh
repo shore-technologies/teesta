@@ -115,11 +115,14 @@ main() {
 	esac
 	fetch() {
 		curl --fail --silent --show-error --location --proto "$protocols" --proto-redir "$protocols" --retry 3 --output "$2" "$1" ||
-			fail "download failed: $1"
+			fail "download failed: $1${3:+; $3}"
 	}
 
 	say "downloading ${asset} (${version}) from ${download}"
-	fetch "${download}/${asset}" "${work}/${asset}"
+	# There is no latest release until the first release is made.
+	hint=
+	[ "$version" != latest ] || hint="if TEESTA has no release yet, install the canary with TEESTA_VERSION=canary"
+	fetch "${download}/${asset}" "${work}/${asset}" "$hint"
 	fetch "${download}/teesta_checksums.txt" "${work}/teesta_checksums.txt"
 
 	expected="$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1 }' "${work}/teesta_checksums.txt")"

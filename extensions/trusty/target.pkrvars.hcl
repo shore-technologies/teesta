@@ -2,10 +2,10 @@ target           = "trusty"
 payload_kind     = "dir"
 payload_source   = ""
 payload_required = true
-# A build makes one profile: qemu is Trusty firmware with the app built in
-# and the runner that boots it under QEMU, imx95 is the app as a signed
-# loadable app for i.MX 95.
-profiles          = "qemu,imx95"
+# A build makes one profile: imx95 is the app as a signed loadable app for
+# i.MX 95, qemu is Trusty firmware with the app built in and the runner that
+# boots it under QEMU.
+profiles          = "imx95,qemu"
 profile_selection = "one"
 artifacts         = ["lk.bin", "lk.elf", "run-qemu.sh", "{app}.app", "{app}.elf"]
 measurements      = ["sha256:lk.bin", "sha256:lk.elf", "sha256:{app}.app", "sha256:{app}.elf"]

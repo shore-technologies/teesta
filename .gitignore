@@ -1,6 +1,5 @@
 .junie
 .packer.d/
-.packer-plugin-cache/
 .tools/
 .teesta/
 output/

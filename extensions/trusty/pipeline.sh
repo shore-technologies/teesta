@@ -35,8 +35,8 @@ case "$TRUSTY_PROFILE" in
     REGISTRATION_FILE="${REGISTRATION_FILE:-trusty/device/arm/generic-arm64/project/generic-arm64.mk}"
     profile_artifacts="{app}.app,{app}.elf"
     ;;
-  "") die "target ${TARGET} needs a profile: pass --profile qemu or --profile imx95" ;;
-  *) die "target ${TARGET} builds one profile at a time, qemu or imx95, got: ${TRUSTY_PROFILE}" ;;
+  "") die "target ${TARGET} needs a profile: pass --profile imx95 or --profile qemu" ;;
+  *) die "target ${TARGET} builds one profile at a time, imx95 or qemu, got: ${TRUSTY_PROFILE}" ;;
 esac
 require_value APP_MODE
 require_value REGISTRATION_FILE

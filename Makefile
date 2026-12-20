@@ -37,7 +37,7 @@ GOVULNCHECK ?= $(call check_tool,govulncheck)
 ACTIONLINT ?= $(call check_tool,actionlint)
 SCRIPTS := images/scripts/lib/*.sh images/scripts/qemu/*.sh .github/release/*.sh extensions/*/*.sh extensions/*/qemu/*.sh tests/fixtures/extensions/*/*.sh tests/fixtures/extensions/*/stages/*.sh tests/*.sh tests/fixtures/bin/* images/sigstore/*.sh docs/public/install.sh
 SHELLCHECK_SCRIPTS := $(wildcard $(SCRIPTS))
-PYTHON_SCRIPTS := extensions/trusty/40-register-app.py extensions/tdx/mrtd.py .github/release/provenance.py
+PYTHON_SCRIPTS := $(wildcard extensions/*/*.py .github/release/*.py tests/*.py tests/fixtures/*/*.py)
 FUZZTIME ?= 3s
 
 .PHONY: require-packer tools init fmt validate builder build cli-reference list run-qemu smoke test e2e check-tools lint vuln fuzz release-test install-test dist clean distclean
