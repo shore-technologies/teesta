@@ -22,7 +22,7 @@
 # site is a preview and asks search engines not to index it.
 
 # Node.js 24.24.0
-FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS pages
+FROM --platform=$BUILDPLATFORM node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS pages
 WORKDIR /site
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -37,7 +37,7 @@ RUN TEESTA_DOCS_SITE="$SITE" TEESTA_DOCS_PREVIEW="$PREVIEW" TEESTA_DOCS_VERSION=
 	node scripts/pages.mjs /pages \
 	&& node scripts/site.mjs --default "${VERSION#v}" --out /layout /pages
 
-FROM nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce AS server
+FROM nginx:1.31.0-alpine@sha256:2f07d83bf561b506400dc183b1b2003803e39efbd22451f848adaba14d28c7c7 AS server
 COPY nginx.conf /etc/nginx/nginx.conf
 # nginx runs as its unprivileged user and writes only below /tmp, so the
 # container can run with a read-only root file system and a tmpfs on /tmp.
