@@ -1,6 +1,8 @@
 package signing
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,7 +18,7 @@ func TestResolveInstanceDefaultsToProduction(t *testing.T) {
 	if instance.Name != InstanceProduction || !instance.IsProduction() || instance.InitializeArgs() != nil {
 		t.Fatalf("default instance = %#v", instance)
 	}
-	if !(Instance{}).IsProduction() || (Instance{}).CacheDir(".tools") != filepath.Join(".tools", "sigstore") {
+	if !(Instance{}).IsProduction() || (Instance{}).CacheDir("cache") != filepath.Join("cache", "sigstore") {
 		t.Fatal("the zero Instance is not the production instance with the existing trust cache")
 	}
 }
@@ -109,22 +111,69 @@ func TestResolveInstancePrivateFiles(t *testing.T) {
 }
 
 func TestEveryInstanceHasItsOwnTrustCache(t *testing.T) {
+	dir := t.TempDir()
+	roots := map[string]string{}
+	for name, contents := range map[string]string{"first": `{"instance":1}`, "second": `{"instance":2}`, "copy": `{"instance":1}`} {
+		roots[name] = filepath.Join(dir, name+".json")
+		if err := os.WriteFile(roots[name], []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := ResolveInstance("", "", roots["first"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ResolveInstance("", "", roots["second"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	seen := map[string]string{}
 	for _, instance := range []Instance{
 		{Name: InstanceProduction},
 		{Name: InstanceStaging},
-		{Name: InstancePrivate, TrustedRoot: "trusted_root.json"},
+		first,
+		second,
 	} {
-		dir := instance.CacheDir(".tools")
+		dir := instance.CacheDir("cache")
 		if other, duplicate := seen[dir]; duplicate {
-			t.Fatalf("%s and %s share the trust cache %s", instance.Name, other, dir)
+			t.Fatalf("%s and %s share the trust cache %s", instance.Description(), other, dir)
 		}
-		seen[dir] = instance.Name
-		if filepath.Dir(dir) != ".tools" {
-			t.Errorf("%s trust cache %s is not inside the tools directory", instance.Name, dir)
+		seen[dir] = instance.Description()
+		if filepath.Dir(dir) != "cache" {
+			t.Errorf("%s trust cache %s is not inside the cache directory", instance.Name, dir)
 		}
 	}
-	if got := (Instance{Name: InstanceProduction}).CacheDir(".tools"); got != filepath.Join(".tools", "sigstore") {
+	if got := (Instance{Name: InstanceProduction}).CacheDir("cache"); got != filepath.Join("cache", "sigstore") {
 		t.Fatalf("production trust cache moved to %s", got)
+	}
+	if got := (Instance{Name: InstanceStaging}).CacheDir("cache"); got != filepath.Join("cache", "sigstore-staging") {
+		t.Fatalf("staging trust cache moved to %s", got)
+	}
+
+	// The directory of a private instance is named after the first 16 hex
+	// digits of the SHA-256 of its trusted root.
+	if got, want := first.CacheDir("cache"), filepath.Join("cache", "sigstore-private-"+first.TrustedRootDigest[:16]); got != want || len(first.TrustedRootDigest) != 64 {
+		t.Fatalf("private trust cache = %s, want %s", got, want)
+	}
+	digest := sha256.Sum256([]byte(`{"instance":1}`))
+	if first.TrustedRootDigest != hex.EncodeToString(digest[:]) {
+		t.Fatalf("the digest of the trusted root is %s", first.TrustedRootDigest)
+	}
+	// The content names the directory, not the path of the file, and an
+	// Instance that ResolveInstance did not make gets the same one.
+	copied, err := ResolveInstance("", "", roots["copy"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if copied.CacheDir("cache") != first.CacheDir("cache") {
+		t.Errorf("one trusted root in two files has the trust caches %s and %s", first.CacheDir("cache"), copied.CacheDir("cache"))
+	}
+	if got := (Instance{Name: InstancePrivate, TrustedRoot: roots["first"]}).CacheDir("cache"); got != first.CacheDir("cache") {
+		t.Errorf("an instance without a recorded digest has the trust cache %s", got)
+	}
+	// A trusted root that cannot be read shares no directory with one
+	// that can.
+	if got := (Instance{Name: InstancePrivate, TrustedRoot: filepath.Join(dir, "absent.json")}).CacheDir("cache"); got != filepath.Join("cache", "sigstore-private-unreadable") {
+		t.Errorf("an unreadable trusted root has the trust cache %s", got)
 	}
 }

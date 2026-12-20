@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stand-in for readelf in the smoke test: a program asks for the interpreter
+# and the client library, the client library for the C library.
+case "$1:$(basename "$2")" in
+  -l:lib* | -l:ld-*) ;;
+  -l:*) printf '      [Requesting program interpreter: /lib/ld-linux-aarch64.so.1]\n' ;;
+  -d:libteec.so.2) printf ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]\n' ;;
+  -d:lib* | -d:ld-*) ;;
+  -d:*) printf ' 0x0000000000000001 (NEEDED)             Shared library: [libteec.so.2]\n' ;;
+esac

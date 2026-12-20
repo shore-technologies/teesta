@@ -2,6 +2,9 @@
 set -euo pipefail
 
 images_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The pipelines find the shared scripts through this variable; in a build
+# container the Packer template sets it.
+export TEESTA_SCRIPTS_DIR="${images_dir}/images/scripts"
 fixtures="${images_dir}/tests/fixtures"
 preserve_fixture=false
 if [[ -n "${FIXTURE_DIR:-}" ]]; then
@@ -47,7 +50,7 @@ expect_failure() {
   ok "refused: ${label}"
 }
 
-# check_output DIR TARGET FAMILY ARTIFACTS MEASUREMENTS: the output contract.
+# check_output DIR TARGET ARTIFACTS MEASUREMENTS: the output contract.
 check_output() {
   (cd "$1" && sha256sum -c SHA256SUMS >/dev/null)
   python3 - "$@" <<'PYEOF'
@@ -58,12 +61,12 @@ import re
 import sys
 
 output = pathlib.Path(sys.argv[1])
-target, family = sys.argv[2:4]
-artifacts = sys.argv[4].split(",")
-declared = sys.argv[5].split(",")
+target = sys.argv[2]
+artifacts = sys.argv[3].split(",")
+declared = [name for name in sys.argv[4].split(",") if name]
 
 manifest = json.loads((output / "manifest.json").read_text())
-assert manifest["target"] == target and manifest["family"] == family, manifest
+assert manifest["target"] == target and "pipeline" not in manifest, manifest
 assert [item["name"] for item in manifest["artifacts"]] == artifacts, manifest["artifacts"]
 for item in manifest["artifacts"]:
     data = (output / item["name"]).read_bytes()
@@ -76,7 +79,7 @@ assert manifest["tools"], "manifest records no tool versions"
 assert manifest["measurements"] == "measurements.json"
 
 measurements = json.loads((output / "measurements.json").read_text())
-assert measurements["target"] == target and measurements["family"] == family
+assert measurements["target"] == target and "pipeline" not in measurements, measurements
 for name in declared:
     entry = measurements["measurements"][name]
     if entry["status"] == "computed":
@@ -101,6 +104,141 @@ print(entry.get(sys.argv[3], ""))
 PYEOF
 }
 
+# The stand-in for QEMU: it states a version, lists the nitro-enclave machine
+# and writes the arguments of a boot to FAKE_QEMU_ARGS. The runners find it
+# on the PATH under the names of the QEMU binaries.
+qemu_bin="${tmp}/qemu-bin"
+mkdir -p "$qemu_bin"
+cat > "${qemu_bin}/qemu-system-x86_64" <<'QEMUEOF'
+#!/bin/sh
+case "$*" in
+  --version) printf 'QEMU emulator version %s\nCopyright (c) the fixture\n' "${FAKE_QEMU_VERSION:-11.1.2}"; exit 0 ;;
+  "-machine help") printf 'microvm              microvm (i386)\nnitro-enclave        AWS Nitro Enclave\n'; exit 0 ;;
+esac
+printf '%s\n' "$@" > "$FAKE_QEMU_ARGS"
+[ -z "${FAKE_QEMU_SLEEP:-}" ] || exec sleep "$FAKE_QEMU_SLEEP"
+QEMUEOF
+chmod +x "${qemu_bin}/qemu-system-x86_64"
+cp "${qemu_bin}/qemu-system-x86_64" "${qemu_bin}/qemu-system-aarch64"
+
+# run_runner LABEL COMMAND...: runs a run-qemu.sh; its status is in
+# runner_status, its output in LABEL.out and LABEL.err.
+run_runner() {
+  local label="$1"
+  shift
+  runner_status=0
+  PATH="${qemu_bin}:${fixtures}/bin:$PATH" "$@" > "${tmp}/${label}.out" 2> "${tmp}/${label}.err" < /dev/null || runner_status=$?
+}
+
+# The accelerator that a runner chooses on this machine.
+runner_accel=tcg
+runner_accelerator='TCG, /dev/kvm is not usable'
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+  runner_accel=kvm
+  runner_accelerator=KVM
+fi
+
+# The tools that a runner needs beside bash and QEMU, and no other: a runner
+# that is started with this PATH finds no swtpm, whatever this machine has.
+runner_tools="${tmp}/runner-tools"
+mkdir -p "$runner_tools" "${runner_tools}-sha256sum" "${tmp}/runner-tmp"
+for tool in bash dirname cat sleep mktemp rm; do
+  ln -s "$(command -v "$tool")" "${runner_tools}/${tool}"
+done
+ln -s "$(command -v sha256sum)" "${runner_tools}-sha256sum/sha256sum"
+runner_path="${qemu_bin}:${runner_tools}:${runner_tools}-sha256sum"
+
+# The stand-in for swtpm: it writes its arguments to FAKE_SWTPM_ARGS and its
+# process ID to FAKE_SWTPM_PID, puts a file into its state directory and
+# listens on its control socket until it is stopped.
+swtpm_bin="${tmp}/swtpm-bin"
+mkdir -p "$swtpm_bin"
+{
+  printf '#!%s\n' "$(command -v python3)"
+  cat <<'SWTPMEOF'
+import os
+import pathlib
+import socket
+import sys
+import time
+
+arguments = sys.argv[1:]
+pathlib.Path(os.environ["FAKE_SWTPM_ARGS"]).write_text("\n".join(arguments) + "\n")
+pathlib.Path(os.environ["FAKE_SWTPM_PID"]).write_text(str(os.getpid()))
+state = next(argument[len("dir="):] for argument in arguments if argument.startswith("dir="))
+pathlib.Path(state, "tpm2-00.permall").write_text("fixture state\n")
+control = socket.socket(socket.AF_UNIX)
+control.bind(next(argument.split("path=", 1)[1] for argument in arguments if argument.startswith("type=unixio,")))
+control.listen(1)
+time.sleep(600)
+SWTPMEOF
+} > "${swtpm_bin}/swtpm"
+chmod +x "${swtpm_bin}/swtpm"
+
+# check_runner DIR TARGET TEE FILE: what the run-qemu.sh of every target does
+# before it boots FILE. TEE is the TEE that QEMU emulates for the target; it
+# is empty for a target that boots outside a TEE.
+check_runner() {
+  local output="$1" target="$2" tee="$3" file="$4" runner first claim
+  runner="${output}/run-qemu.sh"
+  first="Booting ${target} under QEMU's emulation of ${tee}: not rooted in hardware"
+  claim='not rooted in hardware'
+  if [[ -z "$tee" ]]; then
+    first="Booting ${target} under QEMU, outside a TEE: nothing is measured"
+    claim='nothing is measured'
+  fi
+  [[ -x "$runner" ]]
+  grep -q '  run-qemu.sh$' "${output}/SHA256SUMS"
+  # The values of the build are in the script, and nothing of the checkout.
+  if grep -q -E -e '@[A-Z_]+@' -e "$images_dir" "$runner"; then
+    printf 'run-qemu.sh of %s holds a placeholder or the path of the checkout\n' "$target" >&2
+    exit 1
+  fi
+  if grep -q -e 'sev-snp-guest' -e 'tdx-guest' -e '-accel nitro' -e 'jq ' -e 'python' "$runner"; then
+    printf 'run-qemu.sh of %s launches a hardware TEE guest or reads JSON\n' "$target" >&2
+    exit 1
+  fi
+  ok "${target} run-qemu.sh: installed with the values of the build, recorded in SHA256SUMS"
+
+  run_runner "runner-${target}-help" bash "$runner" --help
+  [[ "$runner_status" == 0 && ! -s "${tmp}/runner-${target}-help.err" ]]
+  for text in 'Usage: run-qemu.sh' '--memory MIB' '--timeout SECONDS' '--qemu PATH' '-- ARGUMENTS' "$claim" 'Exit status: 0 the guest powered off; 1 ' '; 2 usage'; do
+    grep -q -F -- "$text" "${tmp}/runner-${target}-help.out"
+  done
+  ok "${target} run-qemu.sh: --help states the options and the exit statuses"
+
+  run_runner "runner-${target}-unknown" bash "$runner" --nope
+  [[ "$runner_status" == 2 && ! -s "${tmp}/runner-${target}-unknown.out" ]]
+  grep -q -F -- 'unknown option: --nope' "${tmp}/runner-${target}-unknown.err"
+  for option in --memory --timeout; do
+    run_runner "runner-${target}-bad-value" bash "$runner" "$option" many
+    [[ "$runner_status" == 2 ]]
+    grep -q -F -- "${option} takes a number" "${tmp}/runner-${target}-bad-value.err"
+  done
+  ok "${target} run-qemu.sh: exit status 2 for an unknown option and for a value that is no number"
+
+  rm -rf -- "${output}-modified"
+  cp -a "$output" "${output}-modified"
+  printf 'x' >> "${output}-modified/${file}"
+  run_runner "runner-${target}-modified" bash "${output}-modified/run-qemu.sh"
+  [[ "$runner_status" == 1 ]]
+  [[ "$(head -n 1 "${tmp}/runner-${target}-modified.out")" == "$first" ]]
+  grep -q -F -- "${file} does not match SHA256SUMS" "${tmp}/runner-${target}-modified.err"
+  rm -f -- "${output}-modified/SHA256SUMS"
+  run_runner "runner-${target}-no-sums" bash "${output}-modified/run-qemu.sh"
+  [[ "$runner_status" == 1 ]]
+  grep -q -F -- 'no SHA256SUMS beside the script' "${tmp}/runner-${target}-no-sums.err"
+  rm -rf -- "${output}-modified"
+  ok "${target} run-qemu.sh: its first line, then exit status 1 for a file that does not match SHA256SUMS"
+
+  run_runner "runner-${target}-no-qemu" bash "$runner" --qemu "${tmp}/no-such-qemu"
+  [[ "$runner_status" == 1 ]]
+  [[ "$(head -n 1 "${tmp}/runner-${target}-no-qemu.out")" == "$first" ]]
+  grep -q -F -- "${tmp}/no-such-qemu" "${tmp}/runner-${target}-no-qemu.err"
+  grep -q -F -- 'not found' "${tmp}/runner-${target}-no-qemu.err"
+  ok "${target} run-qemu.sh: exit status 1 for a QEMU that is not there"
+}
+
 # --- target contract --------------------------------------------------------
 
 python3 - "$images_dir" <<'PYEOF'
@@ -109,27 +247,38 @@ import re
 import sys
 
 root = pathlib.Path(sys.argv[1])
-required = ("target", "family", "payload_kind", "payload_source", "artifacts", "measurements", "settings")
-expected = {"trusty-qemu", "trusty-imx95", "nitro", "nitro-emu", "tdx", "cca-emu", "sev-snp", "cvm"}
-targets = sorted((root / "extensions").glob("*/targets/*.pkrvars.hcl"))
-assert expected == {path.name.split(".")[0] for path in targets}, targets
+required = ("target", "payload_kind", "payload_source", "artifacts", "measurements", "settings")
+expected = {"trusty", "nitro", "tdx", "cca", "sev-snp", "cvm", "optee"}
+# What a build without --profile makes: every profile (all), none (any), or
+# nothing before a profile is chosen (one).
+selections = {"sev-snp": "any", "tdx": "any", "nitro": "any", "cca": "all", "optee": "all", "cvm": "all", "trusty": "one"}
+targets = sorted((root / "extensions").glob("*/target.pkrvars.hcl"))
+assert expected == {path.parent.name for path in targets}, targets
 for path in targets:
     text = path.read_text()
     for name in required:
-        assert re.search(rf"^{name}\s*=", text, re.M), f"{path.name} does not declare {name}"
+        assert re.search(rf"^{name}\s*=", text, re.M), f"{path} does not declare {name}"
     value = lambda name: re.search(rf'^{name}\s*=\s*"([^"]*)"', text, re.M).group(1)
-    assert value("target") == path.name.split(".")[0], f"{path.name}: target does not match the file name"
-    assert (root / "extensions" / value("family") / "pipeline.sh").is_file(), f"{path.name}: unknown family"
-    assert (root / "extensions" / value("family") / "builder.sh").is_file(), f"{path.name}: family has no builder"
-    assert value("payload_kind") in ("dir", "image", "binary"), f"{path.name}: bad payload_kind"
+    assert value("target") == path.parent.name, f"{path}: target does not match its directory"
+    assert not re.search(r"^pipeline\s*=", text, re.M), f"{path}: a built-in target is its own pipeline"
+    assert (path.parent / "pipeline.sh").is_file(), f"{path}: the target has no pipeline"
+    assert (path.parent / "builder.sh").is_file(), f"{path}: the target has no builder"
+    builder = (path.parent / "builder.pkrvars.hcl").read_text()
+    assert re.search(rf'^target\s*=\s*"{re.escape(path.parent.name)}"', builder, re.M), f"{path}: builder.pkrvars.hcl names another target"
+    assert value("payload_kind") in ("dir", "image", "binary"), f"{path}: bad payload_kind"
     for name in ("artifacts", "measurements"):
-        assert re.search(rf'^{name}\s*=\s*\[\s*"[^"]+"', text, re.M), f"{path.name}: {name} is empty"
-    if value("family") == "trusty":
-        # The applet is the caller's: a built-in target names no app, crate or build flag of one.
-        owned = re.findall(r"^\s*(trusty_app_name|trusty_vendor_crates|trusty_first_party_crates|trusty_build_env|trusty_extra_crate\w*)\s*=", text, re.M)
-        assert not owned, f"{path.name} presets applet-specific settings: {owned}"
+        assert re.search(rf'^{name}\s*=\s*\[\s*"[^"]+"', text, re.M), f"{path}: {name} is empty"
+    # Every target has the qemu profile, which adds run-qemu.sh to the output.
+    assert "qemu" in value("profiles").split(","), f"{path}: the target has no qemu profile"
+    selection = re.search(r'^profile_selection\s*=\s*"([^"]*)"', text, re.M)
+    assert (selection.group(1) if selection else "all") == selections[value("target")], f"{path}: profile_selection"
+    assert '"run-qemu.sh"' in re.search(r"^artifacts\s*=\s*\[(.*?)\]", text, re.M | re.S).group(1), f"{path}: run-qemu.sh is no artifact"
+    if value("target") == "trusty":
+        # The applet is the caller's: its app, crates and build variables are in its own file.
+        owned = re.findall(r"^\s*(trusty_config|trusty_crates_registry)\s*=", text, re.M)
+        assert not owned, f"{path} presets applet-specific settings: {owned}"
 PYEOF
-ok "every extensions/*/targets/*.pkrvars.hcl declares the common contract"
+ok "every extensions/*/target.pkrvars.hcl declares the common contract"
 
 python3 - "$images_dir" <<'PYEOF'
 import pathlib
@@ -137,98 +286,62 @@ import re
 import sys
 
 root = pathlib.Path(sys.argv[1])
-declared = set(re.findall(r'^variable\s+"([^"]+)"', (root / "packer/build/variables.pkr.hcl").read_text(), re.M))
-# The guest architecture of a family: GUEST_ARCH of its pipeline, or the
-# linux/amd64 builder platform of the Packer template for an EIF.
-assets = {"x86_64": "teesta-linux-amd64", "aarch64": "teesta-linux-arm64"}
-tools = {}
-referenced = set()
-for path in sorted((root / "extensions").glob("*/targets/*.pkrvars.hcl")):
+declared = set(re.findall(r'^variable\s+"([^"]+)"', (root / "images/build/variables.pkr.hcl").read_text(), re.M))
+required = set()
+for path in sorted((root / "extensions").glob("*/target.pkrvars.hcl")):
     text = path.read_text()
     undeclared = set(re.findall(r"^([a-z_]+)\s*=", text, re.M)) - declared
-    assert not undeclared, f"{path.name} sets variables the build template does not declare: {sorted(undeclared)}"
-    assert "demo" not in text, f"{path.name} still declares a demo payload"
+    assert not undeclared, f"{path} sets variables the build template does not declare: {sorted(undeclared)}"
     value = lambda name: (re.search(rf'^{name}\s*=\s*"([^"]*)"', text, re.M) or [None, ""])[1]
     source = value("payload_source")
     if source:
-        assert (root / source).exists(), f"{path.name}: payload_source {source} does not exist"
-        referenced.add(source.split("/")[1] if source.startswith("examples/") else source)
-    asset = value("guest_tool")
-    if not asset:
-        continue
-    pipeline = (root / "extensions" / value("family") / "pipeline.sh").read_text()
-    arch = re.search(r"^GUEST_ARCH=(\w+)$", pipeline, re.M)
-    assert asset == assets[arch.group(1) if arch else "x86_64"], f"{path.name}: {asset} does not match the guest architecture"
-    assert "GUEST_TOOL" in pipeline, f"{path.name}: the family pipeline does not pass the guest tool on"
-    assert "PAYLOAD_KIND=none" in pipeline, f"{path.name}: the family pipeline does not handle a build without a payload"
-    tools[path.name.split(".")[0]] = asset
-assert tools == {
-    "tdx": "teesta-linux-amd64",
-    "sev-snp": "teesta-linux-amd64",
-    "nitro": "teesta-linux-amd64",
-    "nitro-emu": "teesta-linux-amd64",
-    "cca-emu": "teesta-linux-arm64",
-    "cvm": "teesta-linux-amd64",
-}, tools
-assert not {"demo_payload", "demo_payload_args", "demo"} & declared, "the build template still declares demo payload variables"
-assert {"guest_tool", "guest_tool_path"} <= declared
-samples = {path.name for path in (root / "examples").iterdir()} - {"extensions"}
-assert samples <= referenced, f"sample payloads no target refers to: {sorted(samples - referenced)}"
-assert (root / "examples/extensions/guest-banner/init.sh").is_file()
+        assert (root / source).exists(), f"{path}: payload_source {source} does not exist"
+    elif re.search(r"^payload_required\s*=\s*true$", text, re.M):
+        required.add(path.parent.name)
+# Every built-in target packages a payload of the caller and nothing else.
+assert required == {"tdx", "sev-snp", "nitro", "cca", "cvm", "trusty", "optee"}, required
+assert "payload_required" in declared
+# The hook example is a test fixture, not part of the embedded or released pipeline.
+assert not (root / "examples").exists()
+assert (root / "tests/fixtures/extensions/guest-banner/init.sh").is_file()
 PYEOF
-ok "guest tool contract: the TEESTA CLI for the guest architecture in every guest target, no demo payload"
+ok "payload contract: every built-in target needs a payload of the caller and packages nothing of its own"
 
 make_plan() {
   env -u MAKEFLAGS -u MFLAGS -u MAKEOVERRIDES \
-    make -n -C "$images_dir" build PACKER=packer GO=go GUEST_TOOL_DIR=.tools/guest-tool GUEST_TOOL= PAYLOAD= PAYLOAD_KIND= "$@"
+    make -n -C "$images_dir" build PACKER=packer PAYLOAD= PAYLOAD_KIND= "$@"
 }
-make_plan TARGET=sev-snp > "${tmp}/make-sev.plan"
-grep -q "GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath" "${tmp}/make-sev.plan"
-grep -q -- '-o ".tools/guest-tool/teesta-linux-amd64" ./cmd/teesta' "${tmp}/make-sev.plan"
-grep -q -- '-var "guest_tool_path=.tools/guest-tool/teesta-linux-amd64"' "${tmp}/make-sev.plan"
-make_plan TARGET=cca-emu > "${tmp}/make-cca.plan"
-grep -q "GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath" "${tmp}/make-cca.plan"
-grep -q -- '-var "guest_tool_path=.tools/guest-tool/teesta-linux-arm64"' "${tmp}/make-cca.plan"
 make_plan TARGET=tdx PAYLOAD=/srv/payload > "${tmp}/make-own.plan"
 grep -q -- '-var "payload_source=/srv/payload"' "${tmp}/make-own.plan"
-grep -q -- '-var "guest_tool_path=.tools/guest-tool/teesta-linux-amd64"' "${tmp}/make-own.plan"
 make_plan TARGET=nitro PAYLOAD_KIND=image PAYLOAD=registry.example/app:1.0 > "${tmp}/make-image.plan"
 grep -q -- '-var "payload_kind=image"' "${tmp}/make-image.plan"
-make_plan TARGET=tdx GUEST_TOOL=/opt/teesta-linux-amd64 > "${tmp}/make-given.plan"
-grep -q -- '-var "guest_tool_path=/opt/teesta-linux-amd64"' "${tmp}/make-given.plan"
-make_plan TARGET=trusty-qemu > "${tmp}/make-trusty.plan"
-for plan in sev cca own image given trusty; do
-  if grep -q -e 'payload_source=.tools' -e 'demo' -e 'payload_ref' "${tmp}/make-${plan}.plan"; then
-    printf 'make build passes a demo payload: %s\n' "$plan" >&2
-    exit 1
-  fi
-done
-for plan in given trusty; do
-  if grep -q -e 'go build' "${tmp}/make-${plan}.plan"; then
-    printf 'make build cross-builds a guest tool that is not needed: %s\n' "$plan" >&2
-    exit 1
-  fi
-done
-if grep -q -e 'guest_tool_path' "${tmp}/make-trusty.plan" || grep -q -e 'payload_source' "${tmp}/make-sev.plan"; then
-  printf 'make build passes a guest tool to a target without one, or a payload to a build without one\n' >&2
-  exit 1
-fi
-ok "make build: the guest tool is cross-built for the guest unless GUEST_TOOL names one; no payload unless given"
+ok "make build: passes the payload of the caller and nothing else"
 
 # --- trusty -----------------------------------------------------------------
 
 trusty="${tmp}/trusty"
 applet="${tmp}/applet"
-extra="${tmp}/extra-crates"
-keys="${tmp}/signing-keys"
+registry="${tmp}/crates-registry"
+# The key pair of the applet lies in the applet, beside the app and its crates.
+keys="${applet}/keys"
 fake_bin="${tmp}/bin"
 crypto_repo_dir="${tmp}/extra-crate-repo"
 bad_crypto_repo_dir="${tmp}/extra-crate-repo-without-rules"
 crypto_repo="file://${crypto_repo_dir}"
 bad_crypto_repo="file://${bad_crypto_repo_dir}"
-mkdir -p "$trusty" "$keys" "$fake_bin"
 cp -R "${fixtures}/trusty/applet" "$applet"
-cp -R "${fixtures}/trusty/extra-crates" "$extra"
+mkdir -p "$trusty" "$keys" "$fake_bin"
+
+# A stand-in for the crate registry: the releases of two crates, as the
+# registry serves them.
+for release in alpha-1.0.0 beta-0.2.0; do
+  mkdir -p "${tmp}/crate-sources/${release}/src" "${registry}/${release%-*}"
+  printf '%s\n' '// fixture vendor source' > "${tmp}/crate-sources/${release}/src/lib.rs"
+  printf '[package]\nname = "%s"\n' "${release%-*}" > "${tmp}/crate-sources/${release}/Cargo.toml"
+  tar -C "${tmp}/crate-sources" -czf "${registry}/${release%-*}/${release}.crate" "$release"
+done
+alpha_sha256="$(sha256sum "${registry}/alpha/alpha-1.0.0.crate" | cut -d ' ' -f 1)"
+beta_sha256="$(sha256sum "${registry}/beta/beta-0.2.0.crate" | cut -d ' ' -f 1)"
 
 python3 - "$fixtures" "$trusty" "$keys" "$crypto_repo_dir" "$bad_crypto_repo_dir" <<'PYEOF'
 import pathlib
@@ -276,151 +389,450 @@ done
 crypto_commit="$(git -C "$crypto_repo_dir" rev-parse HEAD)"
 bad_crypto_commit="$(git -C "$bad_crypto_repo_dir" rev-parse HEAD)"
 
-run_trusty() {
-  local target="$1" output="$2" resolver="$3" kind="${4:-dir}" app="${5-fixture_ta}"
-  local project mode registration anchor artifacts measurements extra_dir="" repo="$crypto_repo" ref="$crypto_commit"
-  case "$resolver" in
-    git-sha) ;;
-    git-branch) ref=fixture-trusty ;;
-    local) extra_dir="$extra" ;;
-    empty)
-      extra_dir="${tmp}/empty-crates"
-      mkdir -p "$extra_dir"
+# write_trusty_app VARIANT: the description of the fixture app in the applet.
+# `pinned` is the complete one; the other variants change one thing in it.
+write_trusty_app() {
+  local variant="$1" app='app = "fixture_ta"' flag='FIXTURE_FEATURE = true'
+  local alpha_digest="$alpha_sha256" repo="$crypto_repo" rev="$crypto_commit" git_rules="" top="" more=""
+  local key_pair=$'private_key = "keys/privateKey0.der"\npublic_key = "keys/publicKey0.der"'
+  local signing=$'[signing]\n'"$key_pair"
+  # Two variants over a top level that signs with the key pair of the applet:
+  # dev replaces the key; release keeps it, moves it to another key slot,
+  # adds a variable, replaces a crate and adds one.
+  local variants=$'[variant.dev.signing]\nkey = "nxp-development"\n\n[variant.release.signing]\nkey_id = 3\n\n[variant.release.env]\nFIXTURE_RELEASE = "yes"\n\n[[variant.release.crates]]\nname = "fixture_opt"\npath = "crates/fixture_lib"\n\n[[variant.release.crates]]\nname = "release_only"\npath = "crates/fixture_opt"'
+  case "$variant" in
+    pinned) ;;
+    no-file)
+      rm -f -- "${applet}/teesta-trusty.toml"
+      return
       ;;
-    bad-rules)
-      repo="$bad_crypto_repo"
-      ref="$bad_crypto_commit"
-      ;;
-    unknown-ref) ref=no-such-ref ;;
-    *) printf 'unknown extra crate resolver fixture: %s\n' "$resolver" >&2; exit 2 ;;
+    no-app) app="" ;;
+    bad-app) app='app = "../fixture_ta"' ;;
+    other-app) app='app = "missing_ta"' ;;
+    unknown-key) top='vendor = ["alpha"]' ;;
+    bad-variable) flag='"FIXTURE FEATURE" = true' ;;
+    branch) rev=fixture-trusty ;;
+    unknown-commit) rev="$(printf '0%.0s' {1..40})" ;;
+    git-without-rules) repo="$bad_crypto_repo" rev="$bad_crypto_commit" ;;
+    git-with-rules) repo="$bad_crypto_repo" rev="$bad_crypto_commit" git_rules='rules = "trusty/rules/extra_crypto"' ;;
+    wrong-checksum) alpha_digest="$(printf '0%.0s' {1..64})" ;;
+    two-sources) more=$'[[crates]]\nname = "gamma"\npath = "crates/fixture_lib"\nversion = "1.0.0"' ;;
+    listed-twice) more=$'[[crates]]\nname = "alpha"\npath = "crates/fixture_lib"' ;;
+    path-outside) more=$'[[crates]]\nname = "gamma"\npath = "../outside"' ;;
+    registry-without-rules) more=$'[[crates]]\nname = "gamma"\nversion = "1.0.0"\nsha256 = "'"$alpha_sha256"'"' ;;
+    nxp-development) signing=$'[signing]\nkey = "nxp-development"' ;;
+    unsigned) signing=$'[signing]\nkey = "none"' ;;
+    no-signing) signing="" ;;
+    key-slot) signing+=$'\nkey_id = 7' ;;
+    key-and-files) signing+=$'\nkey = "none"' ;;
+    unknown-signing-key) signing=$'[signing]\nkey = "other"' ;;
+    unknown-signing-entry) signing+=$'\nalgorithm = "p256"' ;;
+    bad-key-slot) signing+=$'\nkey_id = 256' ;;
+    one-key-file) signing=$'[signing]\npublic_key = "keys/publicKey0.der"' ;;
+    missing-private-key) signing=$'[signing]\nprivate_key = "keys/absent.der"\npublic_key = "keys/publicKey0.der"' ;;
+    key-outside) signing=$'[signing]\nprivate_key = "../keys/privateKey0.der"\npublic_key = "keys/publicKey0.der"' ;;
+    key-in-app) signing=$'[signing]\nprivate_key = "trusty/app/fixture_ta/privateKey0.der"\npublic_key = "keys/publicKey0.der"' ;;
+    key-in-crate) signing=$'[signing]\nprivate_key = "keys/privateKey0.der"\npublic_key = "crates/fixture_lib/publicKey0.der"' ;;
+    development-key-slot) signing=$'[signing]\nkey = "nxp-development"\nkey_id = 1' ;;
+    variants) more="$variants" ;;
+    default-variant) top='default_variant = "dev"' more="$variants" ;;
+    unknown-default-variant) top='default_variant = "staging"' more="$variants" ;;
+    variants-only) signing="" more="$variants" ;;
+    bad-variant) more=$'[variant.dev.signing]\nkey = "nxp-development"\nkey_id = 2' ;;
+    unknown-variant-entry) more=$'[variant.dev]\napp = "other_ta"' ;;
+    *) printf 'unknown variant of the fixture app: %s\n' "$variant" >&2; exit 2 ;;
   esac
-  if [[ "$target" == trusty-qemu ]]; then
-    project=qemu-generic-arm64-test-debug
-    mode=builtin
-    registration=trusty/device/arm/generic-arm64/project/generic-arm-inc.mk
-    anchor=$'TRUSTY_BUILTIN_USER_TASKS := \\\n'
-    artifacts=lk.bin,lk.elf
-    measurements=sha256:lk.bin,sha256:lk.elf
-  else
-    project=generic-arm64
-    mode=loadable
-    registration=trusty/device/arm/generic-arm64/project/generic-arm64.mk
-    anchor=""
-    artifacts='{app}.app,{app}.elf'
-    measurements='sha256:{app}.app,sha256:{app}.elf'
-  fi
+  cat > "${applet}/teesta-trusty.toml" <<TOMLEOF
+${app}
+${top}
 
-  TARGET="$target" \
+[env]
+${flag}
+
+${signing}
+
+[[crates]]
+name = "fixture_lib"
+path = "crates/fixture_lib"
+
+[[crates]]
+name = "fixture_opt"
+path = "crates/fixture_opt"
+
+[[crates]]
+name = "alpha"
+version = "1.0.0"
+sha256 = "${alpha_digest}"
+rules = "trusty/vendor/alpha"
+
+[[crates]]
+name = "beta"
+version = "0.2.0"
+sha256 = "${beta_sha256}"
+rules = "trusty/vendor/beta"
+
+[[crates]]
+name = "extra_crypto"
+git = "${repo}"
+rev = "${rev}"
+subdir = "crates/extra_crypto"
+${git_rules}
+
+${more}
+TOMLEOF
+}
+mkdir -p "${applet}/trusty/rules/extra_crypto"
+printf '# rules of the applet for a crate without its own\n' > "${applet}/trusty/rules/extra_crypto/rules.mk"
+
+run_trusty() {
+  local profile="$1" output="$2" variant="$3" kind="${4:-dir}"
+  write_trusty_app "$variant"
+  # The artifacts and measurements that the target file declares; the
+  # pipeline picks those of the profile and its Trusty project.
+  TARGET=trusty \
+  PIPELINE=trusty \
+  PROFILES="$profile" \
   PAYLOAD_KIND="$kind" \
   PAYLOAD_SOURCE="$applet" \
   PAYLOAD_REF=applet \
   TRUSTY_SKIP_SYNC=true \
   CACHE_DIR="$trusty" \
-  EXTRA_CRATES_DIR="$extra_dir" \
-  TRUSTY_APP_NAME="$app" \
-  TRUSTY_VENDOR_CRATES=alpha,beta \
-  TRUSTY_FIRST_PARTY_CRATES=fixture_lib,fixture_opt \
-  TRUSTY_BUILD_ENV=FIXTURE_FEATURE=true \
-  TRUSTY_EXTRA_CRATE=extra_crypto \
-  TRUSTY_EXTRA_CRATE_REPO="$repo" \
-  TRUSTY_EXTRA_CRATE_REF="$ref" \
-  TRUSTY_EXTRA_CRATE_SUBDIR=crates/extra_crypto \
-  SIGNING_KEYS_DIR="$keys" \
+  TRUSTY_CRATES_REGISTRY="file://${registry}" \
   TRUSTY_MANIFEST_URL=fixture://manifest \
   TRUSTY_MANIFEST_BRANCH=fixture-main \
-  TRUSTY_PROJECT="$project" \
-  APP_MODE="$mode" \
-  REGISTRATION_FILE="$registration" \
-  REGISTRATION_ANCHOR="$anchor" \
-  ARTIFACT_NAMES="$artifacts" \
-  MEASUREMENT_NAMES="$measurements" \
+  ARTIFACT_NAMES='lk.bin,lk.elf,run-qemu.sh,{app}.app,{app}.elf' \
+  MEASUREMENT_NAMES='sha256:lk.bin,sha256:lk.elf,sha256:{app}.app,sha256:{app}.elf' \
   OUTPUT_DIR="$output" \
   HOST_UID="$(id -u)" \
   HOST_GID="$(id -g)" \
   bash "${images_dir}/extensions/trusty/pipeline.sh"
 }
 
-run_trusty trusty-qemu "${tmp}/output/trusty-qemu" git-sha > "${tmp}/trusty-qemu.log"
+run_trusty qemu "${tmp}/output/trusty-profile-qemu" pinned > "${tmp}/trusty-profile-qemu.log"
 git -C "$trusty" diff --exit-code -- trusty/device/arm/generic-arm64/project/generic-arm-inc.mk >/dev/null
-[[ -f "${tmp}/output/trusty-qemu/lk.bin" && -f "${tmp}/output/trusty-qemu/lk.elf" ]]
+[[ -f "${tmp}/output/trusty-profile-qemu/lk.bin" && -f "${tmp}/output/trusty-profile-qemu/lk.elf" ]]
 [[ -f "${trusty}/trusty/user/base/lib/alpha/src/lib.rs" ]]
+[[ -f "${trusty}/trusty/user/base/lib/alpha/rules.mk" && -f "${trusty}/trusty/user/base/lib/alpha/Cargo.toml" ]]
 [[ ! -f "${applet}/trusty/vendor/alpha/src/lib.rs" ]]
-ok "trusty builtin: registration restored, vendor sources fetched into a temporary copy"
-check_output "${tmp}/output/trusty-qemu" trusty-qemu trusty lk.bin,lk.elf sha256:lk.bin,sha256:lk.elf
-[[ "$(measurement "${tmp}/output/trusty-qemu/measurements.json" sha256:lk.bin value)" == \
-  "$(sha256sum "${tmp}/output/trusty-qemu/lk.bin" | cut -d ' ' -f 1)" ]]
-grep -q '  BUILD_INFO.txt$' "${tmp}/output/trusty-qemu/SHA256SUMS"
-python3 - "${tmp}/output/trusty-qemu/manifest.json" "$crypto_repo" "$crypto_commit" <<'PYEOF'
+ok "trusty builtin: registration restored, registry crates fetched outside the applet and laid under their rules"
+check_output "${tmp}/output/trusty-profile-qemu" trusty lk.bin,lk.elf,run-qemu.sh sha256:lk.bin,sha256:lk.elf
+[[ "$(measurement "${tmp}/output/trusty-profile-qemu/measurements.json" sha256:lk.bin value)" == \
+  "$(sha256sum "${tmp}/output/trusty-profile-qemu/lk.bin" | cut -d ' ' -f 1)" ]]
+# The runner is an artifact of the profile, not a measurement of the image.
+if grep -q 'run-qemu' "${tmp}/output/trusty-profile-qemu/measurements.json"; then
+  printf 'the runner of the qemu profile is recorded as a measurement\n' >&2
+  exit 1
+fi
+grep -q '  BUILD_INFO.txt$' "${tmp}/output/trusty-profile-qemu/SHA256SUMS"
+python3 - "${tmp}/output/trusty-profile-qemu/manifest.json" "$crypto_repo" "$crypto_commit" "file://${registry}" "$alpha_sha256" <<'PYEOF'
 import json
 import pathlib
 import sys
 
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert manifest["trusty"]["profile"] == "qemu"
 assert manifest["trusty"]["project"] == "qemu-generic-arm64-test-debug"
 assert manifest["trusty"]["app_mode"] == "builtin"
-assert manifest["trusty"]["extra_crate"] == {
-    "name": "extra_crypto",
-    "source": "git",
-    "repo": sys.argv[2],
-    "ref": sys.argv[3],
-    "commit": sys.argv[3],
-    "path": "crates/extra_crypto",
-}
+assert "signing_key" not in manifest["trusty"]
+assert manifest["trusty"]["app"] == "fixture_ta" and manifest["trusty"]["app_path"] == "trusty/app/fixture_ta"
+assert manifest["trusty"]["config"] == "teesta-trusty.toml"
+crates = {crate["name"]: crate for crate in manifest["trusty"]["crates"]}
+assert list(crates) == ["fixture_lib", "fixture_opt", "alpha", "beta", "extra_crypto"], list(crates)
+assert crates["fixture_lib"]["source"] == "path" and crates["fixture_lib"]["path"] == "crates/fixture_lib"
+assert crates["fixture_lib"]["digest"].startswith("sha256:")
+assert crates["alpha"] == {
+    "name": "alpha", "source": "registry", "package": "alpha", "version": "1.0.0",
+    "url": sys.argv[4] + "/alpha/alpha-1.0.0.crate", "digest": "sha256:" + sys.argv[5],
+    "rules": "trusty/vendor/alpha", "rules_digest": crates["alpha"]["rules_digest"],
+}, crates["alpha"]
+assert crates["alpha"]["rules_digest"].startswith("sha256:")
+assert crates["extra_crypto"] == {
+    "name": "extra_crypto", "source": "git", "repo": sys.argv[2], "commit": sys.argv[3],
+    "path": "crates/extra_crypto", "digest": "git:" + sys.argv[3],
+}, crates["extra_crypto"]
+# Every crate is an input of the build, with its digest.
+inputs = {item["name"]: item for item in manifest["inputs"]}
+assert inputs["crate-alpha"] == {
+    "name": "crate-alpha", "kind": "crate", "reference": sys.argv[4] + "/alpha/alpha-1.0.0.crate", "digest": "sha256:" + sys.argv[5],
+}, inputs["crate-alpha"]
+assert inputs["crate-extra_crypto"]["kind"] == "git" and inputs["crate-extra_crypto"]["digest"] == "git:" + sys.argv[3]
+assert inputs["crate-fixture_opt"]["kind"] == "dir" and inputs["crate-fixture_opt"]["digest"] == crates["fixture_opt"]["digest"]
+assert [name for name in inputs if name.startswith("crate-")] == [
+    "crate-fixture_lib", "crate-fixture_opt", "crate-alpha", "crate-beta", "crate-extra_crypto"]
 PYEOF
-ok "trusty builtin: artifact digests and pinned extra crate provenance"
+grep -q "^crate alpha: crate file://${registry}/alpha/alpha-1.0.0.crate (sha256:${alpha_sha256})\$" "${tmp}/output/trusty-profile-qemu/BUILD_INFO.txt"
+grep -q "^crate extra_crypto: git ${crypto_repo} (crates/extra_crypto) (git:${crypto_commit})\$" "${tmp}/output/trusty-profile-qemu/BUILD_INFO.txt"
+ok "trusty builtin: artifact digests; every crate of the app is recorded with its source and digest"
 
-run_trusty trusty-imx95 "${tmp}/output/trusty-imx95" git-branch > "${tmp}/trusty-imx95.log"
+run_trusty imx95 "${tmp}/output/trusty-profile-imx95-caller-key" pinned > "${tmp}/trusty-profile-imx95-caller-key.log"
 git -C "$trusty" diff --exit-code -- trusty/device/arm/generic-arm64/project/generic-arm64.mk >/dev/null
-check_output "${tmp}/output/trusty-imx95" trusty-imx95 trusty fixture_ta.app,fixture_ta.elf \
+check_output "${tmp}/output/trusty-profile-imx95-caller-key" trusty fixture_ta.app,fixture_ta.elf \
   sha256:fixture_ta.app,sha256:fixture_ta.elf
+[[ ! -e "${tmp}/output/trusty-profile-imx95-caller-key/run-qemu.sh" ]]
+if grep -q 'run-qemu' "${tmp}/output/trusty-profile-imx95-caller-key/SHA256SUMS" "${tmp}/output/trusty-profile-imx95-caller-key/manifest.json"; then
+  printf 'the imx95 profile records the runner of the qemu profile\n' >&2
+  exit 1
+fi
+ok "trusty: run-qemu.sh is an artifact of the qemu profile and not of the imx95 profile"
 if find "${tmp}/output" -type f -name '*Key*' -print -quit | grep -q .; then
   printf 'signing key file was copied into output\n' >&2
   exit 1
 fi
-if grep -R -F -q 'fixture-private-key-not-for-output' "${tmp}/output"; then
-  printf 'private key contents were copied into output\n' >&2
+if grep -R -F -q 'fixture-private-key-not-for-output' "${tmp}/output" "$trusty"; then
+  printf 'private key contents were copied into the output or the Trusty source tree\n' >&2
   exit 1
 fi
-ok "trusty loadable: {app} artifact names follow trusty_app_name, signing keys stay out of the output"
+ok "trusty loadable: {app} artifact names follow the app of the description, signing keys stay out of the output and the source tree"
 
-python3 - "${tmp}/output/trusty-imx95/manifest.json" "$crypto_commit" <<'PYEOF'
+python3 - "${tmp}/output/trusty-profile-imx95-caller-key/manifest.json" "$crypto_commit" <<'PYEOF'
 import json
 import pathlib
 import sys
 
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert manifest["trusty"]["extra_crate"]["source"] == "git"
-assert manifest["trusty"]["extra_crate"]["ref"] == "fixture-trusty"
-assert manifest["trusty"]["extra_crate"]["commit"] == sys.argv[2]
-assert any(item["name"] == "signing-public-key" for item in manifest["inputs"])
+assert [crate["commit"] for crate in manifest["trusty"]["crates"] if crate["source"] == "git"] == [sys.argv[2]]
+assert [item["reference"] for item in manifest["inputs"] if item["name"] == "signing-public-key"] == ["keys/publicKey0.der"]
+assert manifest["trusty"]["signing_key"] == "caller" and manifest["trusty"]["signing_key_id"] == 0
+assert "variant" not in manifest["trusty"]
+assert manifest["trusty"]["profile"] == "imx95"
+assert manifest["trusty"]["project"] == "generic-arm64" and manifest["trusty"]["app_mode"] == "loadable"
 PYEOF
-ok "trusty loadable: branch ref resolved to a recorded commit"
+ok "trusty loadable: profile, project, signing key and crates in the record"
 
-run_trusty trusty-qemu "${tmp}/output/local-override" local > "${tmp}/trusty-local.log"
-python3 - "${tmp}/output/local-override/manifest.json" <<'PYEOF'
+# The description of the app says how a loadable app is signed: with a key
+# pair of the applet, with NXP's published development key, or not at all.
+grep -q '^signed with: key ID 0 supplied by the caller (public key sha256:' "${tmp}/output/trusty-profile-imx95-caller-key/BUILD_INFO.txt"
+expect_failure trusty-no-signing 'teesta-trusty.toml does not say how the loadable app is signed: under \[signing\], name your key pair with private_key and public_key, or set key = "nxp-development" for NXP.s public development key, or key = "none" for an unsigned app$' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" no-signing
+expect_failure trusty-missing-private-key 'signing key not found in the applet: keys/absent.der, which teesta-trusty.toml names' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" missing-private-key
+expect_failure trusty-one-key-file 'signing in teesta-trusty.toml names one key file: a key pair needs private_key and public_key' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" one-key-file
+expect_failure trusty-key-and-files 'signing in teesta-trusty.toml names both key and key files' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" key-and-files
+expect_failure trusty-unknown-signing-key 'signing in teesta-trusty.toml: key must be nxp-development or none, got: other' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" unknown-signing-key
+expect_failure trusty-unknown-signing-entry 'signing in teesta-trusty.toml has unknown keys: algorithm; it takes key, private_key, public_key and key_id' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" unknown-signing-entry
+expect_failure trusty-bad-key-slot 'signing in teesta-trusty.toml: key_id must be a number from 0 to 255, got: 256' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" bad-key-slot
+expect_failure trusty-key-outside 'private_key in signing in teesta-trusty.toml must be a path in the applet, got: ../keys/privateKey0.der' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" key-outside
+expect_failure trusty-key-in-app 'private_key trusty/app/fixture_ta/privateKey0.der lies in the app directory (trusty/app/fixture_ta), which is copied into the Trusty source tree' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" key-in-app
+expect_failure trusty-key-in-crate 'public_key crates/fixture_lib/publicKey0.der lies in the crate fixture_lib (crates/fixture_lib)' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" key-in-crate
+expect_failure trusty-development-key-slot 'NXP.s development key is key 0, got key_id = 1' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-signing" development-key-slot
+[[ ! -e "${tmp}/output/trusty-refused-signing/manifest.json" ]]
+# A build that signs nothing does not need the key files of the description.
+run_trusty qemu "${tmp}/output/trusty-qemu-missing-key" missing-private-key > "${tmp}/trusty-qemu-missing-key.log"
+run_trusty qemu "${tmp}/output/trusty-qemu-no-signing" no-signing > "${tmp}/trusty-qemu-no-signing.log"
+ok "trusty imx95: the description names the key pair of the applet; the qemu profile needs none"
+
+# The key ID is the key slot of the apploader: it reaches the registration,
+# the names of the key files and the record.
+run_trusty imx95 "${tmp}/output/trusty-key-slot" key-slot > "${tmp}/trusty-key-slot.log"
+grep -q '^signed with: key ID 7 supplied by the caller (public key sha256:' "${tmp}/output/trusty-key-slot/BUILD_INFO.txt"
+[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["trusty"]["signing_key_id"])' "${tmp}/output/trusty-key-slot/manifest.json")" == 7 ]]
+ok "trusty imx95: key_id selects the key slot"
+
+nxp_pins=(NXP_RELEASE_TAG=fixture-release "NXP_KEY_URL=file://${keys}"
+  "NXP_PRIVATE_KEY_SHA256=$(sha256sum "${keys}/privateKey0.der" | cut -d ' ' -f 1)"
+  "NXP_PUBLIC_KEY_SHA256=$(sha256sum "${keys}/publicKey0.der" | cut -d ' ' -f 1)")
+# trusty_with NAME=VALUE... -- ARGUMENTS: run_trusty with these variables.
+trusty_with() {
+  local assignments=()
+  while [[ "$1" != "--" ]]; do
+    assignments+=("$1")
+    shift
+  done
+  shift
+  (
+    export "${assignments[@]}"
+    run_trusty "$@"
+  )
+}
+trusty_with "${nxp_pins[@]}" -- imx95 "${tmp}/output/trusty-profile-imx95-nxp-development" nxp-development \
+  > "${tmp}/trusty-profile-imx95-nxp-development.log"
+check_output "${tmp}/output/trusty-profile-imx95-nxp-development" trusty fixture_ta.app,fixture_ta.elf \
+  sha256:fixture_ta.app,sha256:fixture_ta.elf
+grep -q '^signed with: NXP development key ID 0 (release fixture-release); this key is public and not for shipped firmware$' \
+  "${tmp}/output/trusty-profile-imx95-nxp-development/BUILD_INFO.txt"
+[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["trusty"]["signing_key"])' "${tmp}/output/trusty-profile-imx95-nxp-development/manifest.json")" == nxp-development ]]
+grep -q "WARNING: the app is signed with NXP's published development key, which is public; do not ship this build" "${tmp}/trusty-profile-imx95-nxp-development.log"
+if grep -q 'WARNING: the app is' "${tmp}/trusty-profile-imx95-caller-key.log"; then
+  printf 'a build signed with the key of the caller warned about its signing\n' >&2
+  exit 1
+fi
+expect_failure trusty-development-key-wrong-digest 'SHA-256 mismatch' \
+  trusty_with "${nxp_pins[@]}" "NXP_PRIVATE_KEY_SHA256=$(printf '0%.0s' {1..64})" -- \
+  imx95 "${tmp}/output/trusty-nxp-development-wrong-digest" nxp-development
+# The pins of the development key do not apply to a key of the caller.
+trusty_with "${nxp_pins[@]}" "NXP_PRIVATE_KEY_SHA256=$(printf '0%.0s' {1..64})" -- \
+  imx95 "${tmp}/output/trusty-caller-key-with-pins" pinned > "${tmp}/trusty-caller-key-with-pins.log"
+python3 - "${images_dir}/extensions/trusty/target.pkrvars.hcl" <<'PYEOF'
+import pathlib
+import sys
+
+target = pathlib.Path(sys.argv[1]).read_text()
+assert 'profiles          = "qemu,imx95"' in target and 'profile_selection = "one"' in target
+# The development key is pinned.
+for name in ("nxp_key_url", "nxp_private_key_sha256", "nxp_public_key_sha256"):
+    assert name in target, name
+PYEOF
+ok "trusty imx95: key = nxp-development signs with the pinned NXP key, warns and says so in the record"
+
+# An unsigned app: no key reaches the build, and the record says so.
+run_trusty imx95 "${tmp}/output/trusty-unsigned" unsigned > "${tmp}/trusty-unsigned.log"
+check_output "${tmp}/output/trusty-unsigned" trusty fixture_ta.app,fixture_ta.elf sha256:fixture_ta.app,sha256:fixture_ta.elf
+grep -q '^not signed: the apploader of a device refuses this app until it is signed$' "${tmp}/output/trusty-unsigned/BUILD_INFO.txt"
+grep -q 'WARNING: the app is not signed; the apploader of a device refuses an unsigned app' "${tmp}/trusty-unsigned.log"
+python3 - "${tmp}/output/trusty-unsigned/manifest.json" <<'PYEOF'
 import json
 import pathlib
 import sys
 
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert manifest["trusty"]["extra_crate"]["source"] == "local"
-assert any(item["name"] == "extra_crypto" and item["digest"].startswith("sha256:") for item in manifest["inputs"])
-assert manifest["trusty"]["extra_crate"]["path"].endswith("extra-crates/extra_crypto")
+assert manifest["trusty"]["signing_key"] == "none" and "signing_key_id" not in manifest["trusty"], manifest["trusty"]
+assert not [item for item in manifest["inputs"] if item["name"] == "signing-public-key"]
 PYEOF
-ok "trusty: local extra crate override"
+ok "trusty imx95: key = none builds an unsigned app and records it"
 
-expect_failure trusty-empty-override 'EXTRA_CRATES_DIR is set but does not contain extra_crypto' \
-  run_trusty trusty-qemu "${tmp}/output/empty-override" empty
-expect_failure trusty-missing-rules 'extra_crypto source at crates/extra_crypto is missing rules.mk' \
-  run_trusty trusty-qemu "${tmp}/output/missing-rules" bad-rules
-expect_failure trusty-unknown-ref 'could not fetch extra_crypto ref' \
-  run_trusty trusty-qemu "${tmp}/output/unknown-ref" unknown-ref
+# Variants: one description for several builds. The top level applies to all
+# of them; a variant lays its variables, crates and signing over it.
+fixture_env="${trusty}/build-root/build-generic-arm64/fixture-env.txt"
+run_trusty imx95 "${tmp}/output/trusty-variant-none" variants > "${tmp}/trusty-variant-none.log"
+[[ "$(<"$fixture_env")" == "FIXTURE_FEATURE=true" ]]
+python3 - "${tmp}/output/trusty-variant-none/manifest.json" <<'PYEOF'
+import json
+import pathlib
+import sys
+
+trusty = json.loads(pathlib.Path(sys.argv[1]).read_text())["trusty"]
+assert "variant" not in trusty and trusty["signing_key"] == "caller" and trusty["signing_key_id"] == 0, trusty
+assert [crate["name"] for crate in trusty["crates"]] == ["fixture_lib", "fixture_opt", "alpha", "beta", "extra_crypto"]
+PYEOF
+TRUSTY_VARIANT=release run_trusty imx95 "${tmp}/output/trusty-variant-release" variants > "${tmp}/trusty-variant-release.log"
+[[ "$(<"$fixture_env")" == $'FIXTURE_FEATURE=true\nFIXTURE_RELEASE=yes' ]]
+grep -q '^variant: release$' "${tmp}/output/trusty-variant-release/BUILD_INFO.txt"
+grep -q '^signed with: key ID 3 supplied by the caller' "${tmp}/output/trusty-variant-release/BUILD_INFO.txt"
+python3 - "${tmp}/output/trusty-variant-release/manifest.json" <<'PYEOF'
+import json
+import pathlib
+import sys
+
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+trusty = manifest["trusty"]
+assert trusty["variant"] == "release" and trusty["signing_key"] == "caller" and trusty["signing_key_id"] == 3, trusty
+crates = {crate["name"]: crate for crate in trusty["crates"]}
+# The crate of the variant took the place of the one with its name, and the
+# new crate of the variant comes last.
+assert list(crates) == ["fixture_lib", "fixture_opt", "alpha", "beta", "extra_crypto", "release_only"], list(crates)
+assert crates["fixture_opt"]["path"] == "crates/fixture_lib" and crates["release_only"]["path"] == "crates/fixture_opt"
+assert any(item["name"] == "crate-release_only" for item in manifest["inputs"])
+PYEOF
+trusty_with "${nxp_pins[@]}" TRUSTY_VARIANT=dev -- imx95 "${tmp}/output/trusty-variant-dev" variants > "${tmp}/trusty-variant-dev.log"
+[[ "$(python3 -c 'import json,sys; t = json.load(open(sys.argv[1]))["trusty"]; print(t["variant"], t["signing_key"])' "${tmp}/output/trusty-variant-dev/manifest.json")" == "dev nxp-development" ]]
+ok "trusty: a variant lays its variables, crates and signing over the top level of the description"
+
+trusty_with "${nxp_pins[@]}" -- imx95 "${tmp}/output/trusty-default-variant" default-variant > "${tmp}/trusty-default-variant.log"
+[[ "$(python3 -c 'import json,sys; t = json.load(open(sys.argv[1]))["trusty"]; print(t["variant"], t["signing_key"])' "${tmp}/output/trusty-default-variant/manifest.json")" == "dev nxp-development" ]]
+TRUSTY_VARIANT=release run_trusty imx95 "${tmp}/output/trusty-default-variant-other" default-variant > "${tmp}/trusty-default-variant-other.log"
+[[ "$(python3 -c 'import json,sys; t = json.load(open(sys.argv[1]))["trusty"]; print(t["variant"], t["signing_key"])' "${tmp}/output/trusty-default-variant-other/manifest.json")" == "release caller" ]]
+ok "trusty: default_variant names the variant of a build that selects none"
+
+expect_failure trusty-unknown-variant 'teesta-trusty.toml has no variant staging; its variants are: dev, release' \
+  trusty_with TRUSTY_VARIANT=staging -- imx95 "${tmp}/output/trusty-refused-variant" variants
+expect_failure trusty-variant-of-a-file-without-variants 'teesta-trusty.toml has no variant release; its variants are: none' \
+  trusty_with TRUSTY_VARIANT=release -- imx95 "${tmp}/output/trusty-refused-variant" pinned
+expect_failure trusty-unknown-default-variant 'default_variant in teesta-trusty.toml names no variant of the file (dev, release), got: staging' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-variant" unknown-default-variant
+expect_failure trusty-variants-without-signing 'does not say how the loadable app is signed: .*; the variants of the file are: dev, release, and --setting trusty_variant=NAME selects one' \
+  run_trusty imx95 "${tmp}/output/trusty-refused-variant" variants-only
+# Every variant of the file is checked, also one that the build does not select.
+expect_failure trusty-bad-variant 'variant.dev.signing in teesta-trusty.toml: NXP.s development key is key 0, got key_id = 2' \
+  run_trusty qemu "${tmp}/output/trusty-refused-variant" bad-variant
+expect_failure trusty-unknown-variant-entry 'variant.dev in teesta-trusty.toml has unknown keys: app; a variant takes env, crates and signing' \
+  run_trusty qemu "${tmp}/output/trusty-refused-variant" unknown-variant-entry
+[[ ! -e "${tmp}/output/trusty-refused-variant/manifest.json" ]]
+
+# A build makes one profile, and the artifacts of the other one do not stay.
+cp -a "${tmp}/output/trusty-profile-imx95-caller-key" "${tmp}/output/trusty-switch"
+run_trusty qemu "${tmp}/output/trusty-switch" pinned > "${tmp}/trusty-switch.log"
+check_output "${tmp}/output/trusty-switch" trusty lk.bin,lk.elf,run-qemu.sh sha256:lk.bin,sha256:lk.elf
+if [[ -e "${tmp}/output/trusty-switch/fixture_ta.app" || -e "${tmp}/output/trusty-switch/fixture_ta.elf" ]]; then
+  printf 'a qemu build left the artifacts of an earlier imx95 build\n' >&2
+  exit 1
+fi
+run_trusty imx95 "${tmp}/output/trusty-switch" pinned > "${tmp}/trusty-switch-back.log"
+check_output "${tmp}/output/trusty-switch" trusty fixture_ta.app,fixture_ta.elf sha256:fixture_ta.app,sha256:fixture_ta.elf
+if [[ -e "${tmp}/output/trusty-switch/lk.bin" || -e "${tmp}/output/trusty-switch/run-qemu.sh" ]]; then
+  printf 'an imx95 build left the artifacts of an earlier qemu build\n' >&2
+  exit 1
+fi
+expect_failure trusty-no-profile 'target trusty needs a profile: pass --profile qemu or --profile imx95' \
+  run_trusty "" "${tmp}/output/no-profile" pinned
+expect_failure trusty-two-profiles 'target trusty builds one profile at a time' \
+  run_trusty qemu,imx95 "${tmp}/output/two-profiles" pinned
+expect_failure trusty-unknown-profile 'target trusty builds one profile at a time, qemu or imx95, got: board' \
+  run_trusty board "${tmp}/output/unknown-profile" pinned
+ok "trusty: one profile per build, chosen by the caller"
+
+# A Git crate without rules of its own takes them from the applet.
+run_trusty qemu "${tmp}/output/git-with-rules" git-with-rules > "${tmp}/trusty-git-with-rules.log"
+grep -qx '# rules of the applet for a crate without its own' "${trusty}/trusty/user/base/lib/extra_crypto/rules.mk"
+python3 - "${tmp}/output/git-with-rules/manifest.json" "$bad_crypto_commit" <<'PYEOF'
+import json
+import pathlib
+import sys
+
+crate = [crate for crate in json.loads(pathlib.Path(sys.argv[1]).read_text())["trusty"]["crates"] if crate["name"] == "extra_crypto"][0]
+assert crate["commit"] == sys.argv[2] and crate["rules"] == "trusty/rules/extra_crypto" and crate["rules_digest"].startswith("sha256:"), crate
+PYEOF
+ok "trusty: a crate takes its rules from a directory of the applet, which is recorded"
+
+expect_failure trusty-git-without-rules 'crate extra_crypto has no rules.mk; name a directory of the applet that holds one with rules' \
+  run_trusty qemu "${tmp}/output/trusty-refused" git-without-rules
+expect_failure trusty-branch-as-rev 'crate extra_crypto needs rev as a full commit hash, got: fixture-trusty' \
+  run_trusty qemu "${tmp}/output/trusty-refused" branch
+expect_failure trusty-unknown-commit 'could not fetch commit 0000000000000000000000000000000000000000 of crate extra_crypto' \
+  run_trusty qemu "${tmp}/output/trusty-refused" unknown-commit
+expect_failure trusty-wrong-checksum "SHA-256 mismatch for crate alpha (file://${registry}/alpha/alpha-1.0.0.crate): got ${alpha_sha256}, expected 0000" \
+  run_trusty qemu "${tmp}/output/trusty-refused" wrong-checksum
+expect_failure trusty-registry-without-rules 'crate gamma needs rules, the directory of the applet that holds its rules.mk' \
+  run_trusty qemu "${tmp}/output/trusty-refused" registry-without-rules
+expect_failure trusty-two-sources 'crate gamma needs exactly one source' \
+  run_trusty qemu "${tmp}/output/trusty-refused" two-sources
+expect_failure trusty-listed-twice 'crate alpha is listed more than once in teesta-trusty.toml' \
+  run_trusty qemu "${tmp}/output/trusty-refused" listed-twice
+expect_failure trusty-path-outside 'path of crate gamma must be a path in the applet, got: ../outside' \
+  run_trusty qemu "${tmp}/output/trusty-refused" path-outside
+expect_failure trusty-unknown-key 'teesta-trusty.toml has unknown keys: vendor; it takes app, app_path, env, crates, signing, variant and default_variant' \
+  run_trusty qemu "${tmp}/output/trusty-refused" unknown-key
+expect_failure trusty-bad-variable 'env in teesta-trusty.toml has an invalid variable name: FIXTURE FEATURE' \
+  run_trusty qemu "${tmp}/output/trusty-refused" bad-variable
 expect_failure trusty-image-payload 'takes the applet source checkout as a dir payload' \
-  run_trusty trusty-qemu "${tmp}/output/image-payload" git-sha image
-expect_failure trusty-no-app-name 'trusty_app_name is not set' \
-  run_trusty trusty-qemu "${tmp}/output/no-app-name" git-sha dir ""
-expect_failure trusty-bad-app-name 'trusty_app_name must be a plain directory name' \
-  run_trusty trusty-qemu "${tmp}/output/bad-app-name" git-sha dir ../fixture_ta
+  run_trusty qemu "${tmp}/output/trusty-refused" pinned image
+expect_failure trusty-no-description 'the applet has no teesta-trusty.toml: describe the app there' \
+  run_trusty qemu "${tmp}/output/trusty-refused" no-file
+expect_failure trusty-no-app 'teesta-trusty.toml names no app: add app = "NAME"' \
+  run_trusty qemu "${tmp}/output/trusty-refused" no-app
+expect_failure trusty-bad-app 'app must be a plain directory name, got: ../fixture_ta' \
+  run_trusty qemu "${tmp}/output/trusty-refused" bad-app
+expect_failure trusty-app-without-rules 'the applet has no trusty/app/missing_ta/rules.mk for the app missing_ta that teesta-trusty.toml names' \
+  run_trusty qemu "${tmp}/output/trusty-refused" other-app
+expect_failure trusty-description-outside 'trusty_config must be a path in the applet, got: ../teesta-trusty.toml' \
+  env TRUSTY_CONFIG=../teesta-trusty.toml bash -c "$(declare -f run_trusty write_trusty_app); $(declare -p applet alpha_sha256 beta_sha256 crypto_repo crypto_commit bad_crypto_repo bad_crypto_commit trusty registry keys tmp images_dir); run_trusty qemu '${tmp}/output/trusty-refused' pinned"
+[[ ! -e "${tmp}/output/trusty-refused/manifest.json" ]]
+# Another file of the applet can hold the description.
+write_trusty_app pinned
+mkdir -p "${applet}/build"
+mv "${applet}/teesta-trusty.toml" "${applet}/build/app.toml"
+TRUSTY_CONFIG=build/app.toml bash -c "$(declare -f run_trusty); write_trusty_app() { :; }; $(declare -p applet trusty registry keys tmp images_dir); run_trusty qemu '${tmp}/output/trusty-other-file' pinned" > "${tmp}/trusty-other-file.log"
+[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["trusty"]["config"])' "${tmp}/output/trusty-other-file/manifest.json")" == build/app.toml ]]
+rm -rf -- "${applet}/build"
+ok "trusty: the description of the app can be another file of the applet"
 git -C "$trusty" diff --exit-code -- trusty/device >/dev/null
 ok "trusty: registration restored after failed builds"
 
@@ -433,80 +845,138 @@ expect_failure trusty-manifest-mismatch 'source cache manifest mismatch' \
   bash "${images_dir}/extensions/trusty/10-sync-source.sh"
 rm -f -- "${trusty}/.images-manifest-source"
 
-qemu_run="${trusty}/build-root/build-qemu-generic-arm64-test-debug/run"
-python3 - "$qemu_run" <<'PYEOF'
-import pathlib
-import sys
+# The runner of the qemu profile. Trusty's QEMU and its generated runner are
+# in the source tree, so run-qemu.sh starts that runner in a container of the
+# builder image; the stand-in for Docker runs the command of the container
+# here, and the stand-in for Trusty's runner records its arguments.
+trusty_qemu="${tmp}/output/trusty-profile-qemu"
+trusty_build="${trusty}/build-root/build-qemu-generic-arm64-test-debug"
+trusty_first="Booting trusty under QEMU's emulation of Arm TrustZone: not rooted in hardware"
+# shellcheck disable=SC2016 # the stand-in expands its own arguments
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$(dirname "$0")/run.args"\n' > "${trusty_build}/run"
+chmod +x "${trusty_build}/run"
+grep -qx 'target=trusty' "${trusty_qemu}/run-qemu.sh"
+grep -qx 'project=qemu-generic-arm64-test-debug' "${trusty_qemu}/run-qemu.sh"
+grep -qx "builder_image=''" "${trusty_qemu}/run-qemu.sh"
+TRUSTY_SOURCE_VOLUME="$trusty" check_runner "$trusty_qemu" trusty 'Arm TrustZone' lk.bin
+grep -q -F -- '--builder-image REF' "${tmp}/runner-trusty-help.out"
+grep -q -F -- 'TRUSTY_SOURCE_VOLUME' "${tmp}/runner-trusty-help.out"
 
-runner = pathlib.Path(sys.argv[1])
-runner.parent.mkdir(parents=True, exist_ok=True)
-runner.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
-runner.chmod(0o755)
-PYEOF
-qemu_args="$(TRUSTY_QEMU_IN_CONTAINER=true TRUSTY_SOURCE_DIR="$trusty" \
-  TRUSTY_PROJECT=qemu-generic-arm64-test-debug ALTERNATE_QEMU=/opt/alternate-qemu \
-  bash "${images_dir}/extensions/trusty/qemu-run.sh")"
-[[ "$qemu_args" == $'--qemu\n/opt/alternate-qemu\n--\n-nographic' ]]
-ok "trusty: QEMU runner arguments"
+# A build that was not told its builder image leaves the image to the caller.
+: > "${tmp}/trusty-docker.log"
+FAKE_DOCKER_LOG="${tmp}/trusty-docker.log" TRUSTY_SOURCE_VOLUME="$trusty" \
+  run_runner trusty-runner-no-image bash "${trusty_qemu}/run-qemu.sh"
+[[ "$runner_status" == 2 ]]
+grep -q -F -- 'the build named no builder image: pass --builder-image REF' "${tmp}/trusty-runner-no-image.err"
+[[ ! -s "${tmp}/trusty-docker.log" ]]
+printf 'fixture alternate QEMU\n' > "${tmp}/alternate-qemu"
+FAKE_DOCKER_LOG="${tmp}/trusty-docker.log" TRUSTY_SOURCE_VOLUME="$trusty" \
+  run_runner trusty-runner bash "${trusty_qemu}/run-qemu.sh" --builder-image tee-builder-trusty:fixture \
+  --memory 2048 --qemu "${tmp}/alternate-qemu" --timeout 30 -- -d guest_errors
+[[ "$runner_status" == 0 ]]
+[[ "$(<"${tmp}/trusty-runner.out")" == "$trusty_first" ]]
+[[ "$(<"${trusty_build}/run.args")" == "--qemu"$'\n'"${tmp}/alternate-qemu"$'\n--\n-nographic\n-m\n2048\n-d\nguest_errors' ]]
+grep -q -F -- "--volume ${trusty}:/workspace/trusty --volume ${trusty_qemu}:/workspace/output:ro --env TRUSTY_QEMU_IN_CONTAINER=true --env TRUSTY_SOURCE_DIR=/workspace/trusty --volume ${tmp}/alternate-qemu:/opt/alternate-qemu:ro tee-builder-trusty:fixture bash /workspace/output/run-qemu.sh --memory 2048 --qemu /opt/alternate-qemu -- -d guest_errors" "${tmp}/trusty-docker.log"
+ok "trusty run-qemu.sh: Trusty's runner of the source tree, in the builder image that the caller names"
+
+# The builder image of the build is written into the runner.
+BUILDER_IMAGE_REF=tee-builder-trusty:0123456789ab BUILDER_IMAGE_DIGEST="sha256:$(printf '0%.0s' {1..64})" \
+  run_trusty qemu "${tmp}/output/trusty-qemu-builder" pinned > "${tmp}/trusty-qemu-builder.log"
+check_output "${tmp}/output/trusty-qemu-builder" trusty lk.bin,lk.elf,run-qemu.sh sha256:lk.bin,sha256:lk.elf
+grep -qx 'builder_image=tee-builder-trusty:0123456789ab' "${tmp}/output/trusty-qemu-builder/run-qemu.sh"
+rm -f -- "${trusty_build}/run.args"
+: > "${tmp}/trusty-docker.log"
+FAKE_DOCKER_LOG="${tmp}/trusty-docker.log" TRUSTY_SOURCE_VOLUME="$trusty" \
+  run_runner trusty-runner-builder bash "${tmp}/output/trusty-qemu-builder/run-qemu.sh"
+[[ "$runner_status" == 0 ]]
+[[ "$(<"${trusty_build}/run.args")" == $'--\n-nographic' ]]
+grep -q -F -- ' tee-builder-trusty:0123456789ab bash /workspace/output/run-qemu.sh --' "${tmp}/trusty-docker.log"
+# Without the volume of the build machine, nothing is started.
+: > "${tmp}/trusty-docker.log"
+FAKE_DOCKER_LOG="${tmp}/trusty-docker.log" run_runner trusty-runner-no-volume bash "${tmp}/output/trusty-qemu-builder/run-qemu.sh"
+[[ "$runner_status" == 1 ]]
+grep -q -F -- 'the Docker volume tee-trusty-source with the Trusty source tree is not on this machine' "${tmp}/trusty-runner-no-volume.err"
+FAKE_DOCKER_LOG="${tmp}/trusty-docker.log" FAKE_DOCKER_VOLUMES=tee-trusty-source \
+  run_runner trusty-runner-missing-image bash "${tmp}/output/trusty-qemu-builder/run-qemu.sh" --builder-image missing:latest
+[[ "$runner_status" == 1 ]]
+grep -q -F -- 'the builder image missing:latest is not on this machine' "${tmp}/trusty-runner-missing-image.err"
+if grep -q '^run ' "${tmp}/trusty-docker.log"; then
+  printf 'run-qemu.sh of trusty started a container without the builder image or the source volume\n' >&2
+  exit 1
+fi
+ok "trusty run-qemu.sh: the builder image of the build is written into it; it needs that image and the source volume"
+
+# The source tree was built again since: its lk.bin is not the one of the output.
+rm -f -- "${trusty_build}/run.args"
+cp "${trusty_build}/lk.bin" "${tmp}/trusty-lk.bin"
+printf 'fixture:another lk.bin' > "${trusty_build}/lk.bin"
+TRUSTY_SOURCE_VOLUME="$trusty" run_runner trusty-runner-other-tree bash "${tmp}/output/trusty-qemu-builder/run-qemu.sh"
+cp "${tmp}/trusty-lk.bin" "${trusty_build}/lk.bin"
+[[ "$runner_status" == 1 && ! -e "${trusty_build}/run.args" ]]
+[[ "$(<"${tmp}/trusty-runner-other-tree.out")" == "$trusty_first" ]]
+grep -q -F -- 'lk.bin of the Trusty source tree is not the lk.bin of this output' "${tmp}/trusty-runner-other-tree.err"
+ok "trusty run-qemu.sh: refuses a source tree whose lk.bin is not the one that the build recorded"
 
 extension_order_dir="${tmp}/extension-order"
-extension_order_family="${tmp}/extension-family"
+extension_order_target="${tmp}/extension-target"
 extension_order_log="${tmp}/extension-order.log"
-mkdir -p "${extension_order_dir}/stages" "$extension_order_family" "${tmp}/extension-tmp"
+mkdir -p "${extension_order_dir}/stages" "$extension_order_target" "${tmp}/extension-tmp"
 for stage in 10-one 20-two 50-three 60-four; do
-  printf 'printf "family-%s\\n" >> "$ORDER_FILE"\n' "$stage" > "${extension_order_family}/${stage}.sh"
+  # shellcheck disable=SC2016 # write a runtime command; ORDER_FILE expands when it runs
+  printf 'printf "target-%s\\n" >> "$ORDER_FILE"\n' "$stage" > "${extension_order_target}/${stage}.sh"
 done
 for stage in 05-before 35-between; do
+  # shellcheck disable=SC2016 # write a runtime command; ORDER_FILE expands when it runs
   printf 'printf "extension-%s\\n" >> "$ORDER_FILE"\n' "$stage" > "${extension_order_dir}/stages/${stage}.sh"
 done
 PIPELINE_TMP="${tmp}/extension-tmp" EXTENSIONS_DIR="$extension_order_dir" ORDER_FILE="$extension_order_log" \
-  bash -c 'source "$1/scripts/lib/common.sh"; run_stages "$2" 10-one.sh 20-two.sh; run_stages "$2" 50-three.sh 60-four.sh' \
-  _ "$images_dir" "$extension_order_family"
-[[ "$(<"$extension_order_log")" == $'extension-05-before\nfamily-10-one\nfamily-20-two\nextension-35-between\nfamily-50-three\nfamily-60-four' ]]
-ok "extensions: stages run before the next higher family stage across split stage lists"
+  bash -c 'source "$1/images/scripts/lib/common.sh"; run_stages "$2" 10-one.sh 20-two.sh; run_stages "$2" 50-three.sh 60-four.sh' \
+  _ "$images_dir" "$extension_order_target"
+[[ "$(<"$extension_order_log")" == $'extension-05-before\ntarget-10-one\ntarget-20-two\nextension-35-between\ntarget-50-three\ntarget-60-four' ]]
+ok "extensions: stages run before the next higher target stage across split stage lists"
 
 unused_guest_hooks="${tmp}/unused-guest-hooks"
 mkdir -p "${unused_guest_hooks}/rootfs" "${tmp}/unused-guest-hooks-tmp"
-PIPELINE_TMP="${tmp}/unused-guest-hooks-tmp" EXTENSIONS_DIR="$unused_guest_hooks" FAMILY=nitro ORDER_FILE="${tmp}/unused-order.log" \
-  bash -c 'source "$1/scripts/lib/common.sh"; run_stages "$2" 10-one.sh' \
-  _ "$images_dir" "$extension_order_family" > "${tmp}/unused-guest-hooks.log"
+PIPELINE_TMP="${tmp}/unused-guest-hooks-tmp" EXTENSIONS_DIR="$unused_guest_hooks" PIPELINE=nitro ORDER_FILE="${tmp}/unused-order.log" \
+  bash -c 'source "$1/images/scripts/lib/common.sh"; run_stages "$2" 10-one.sh' \
+  _ "$images_dir" "$extension_order_target" > "${tmp}/unused-guest-hooks.log"
 grep -q 'does not use rootfs/ or init.sh hooks' "${tmp}/unused-guest-hooks.log"
 for hooks in unused ""; do
   rm -rf "${tmp}/unused-guest-hooks-tmp"
   mkdir -p "${tmp}/unused-guest-hooks-tmp"
-  PIPELINE_TMP="${tmp}/unused-guest-hooks-tmp" EXTENSIONS_DIR="$unused_guest_hooks" FAMILY=external GUEST_HOOKS="$hooks" ORDER_FILE="${tmp}/unused-order.log" \
-    bash -c 'source "$1/scripts/lib/common.sh"; run_stages "$2" 10-one.sh' \
-    _ "$images_dir" "$extension_order_family" > "${tmp}/unused-guest-hooks-${hooks:-default}.log"
+  PIPELINE_TMP="${tmp}/unused-guest-hooks-tmp" EXTENSIONS_DIR="$unused_guest_hooks" PIPELINE=external GUEST_HOOKS="$hooks" ORDER_FILE="${tmp}/unused-order.log" \
+    bash -c 'source "$1/images/scripts/lib/common.sh"; run_stages "$2" 10-one.sh' \
+    _ "$images_dir" "$extension_order_target" > "${tmp}/unused-guest-hooks-${hooks:-default}.log"
 done
-grep -q 'family external does not use rootfs/ or init.sh hooks' "${tmp}/unused-guest-hooks-unused.log"
+grep -q 'target pipeline external does not use rootfs/ or init.sh hooks' "${tmp}/unused-guest-hooks-unused.log"
 if grep -q 'does not use rootfs/ or init.sh hooks' "${tmp}/unused-guest-hooks-default.log"; then
-  printf 'a family of unknown kind was reported as not using guest hooks\n' >&2
+  printf 'a pipeline of unknown kind was reported as not using guest hooks\n' >&2
   exit 1
 fi
-ok "extensions: unused guest hooks are reported by families without guest rootfs support"
+ok "extensions: unused guest hooks are reported by targets without guest rootfs support"
 
 late_extension="${tmp}/late-extension"
 mkdir -p "${late_extension}/stages"
 printf 'true\n' > "${late_extension}/stages/65-too-late.sh"
-expect_failure extension-stage-too-late 'did not run before the family' \
+# shellcheck disable=SC2016 # the sourced code is evaluated by the child shell
+expect_failure extension-stage-too-late 'did not run before the target pipeline' \
   env PIPELINE_TMP="${tmp}/extension-tmp" EXTENSIONS_DIR="$late_extension" \
-  bash -c 'source "$1/scripts/lib/common.sh"; verify_extension_stages' _ "$images_dir"
+  bash -c 'source "$1/images/scripts/lib/common.sh"; verify_extension_stages' _ "$images_dir"
 
 # --- nitro ------------------------------------------------------------------
 
 run_nitro() {
-  local target="$1" output="$2" kind="$3" source="$4" emu="${5:-false}" parent="${6:-}" artifacts
-  artifacts=enclave.eif,build.json,pcrs.json
-  [[ "$emu" != true ]] || artifacts+=,run-emu.sh,emulator.Dockerfile
+  local output="$1" kind="$2" source="$3" profiles="${4:-}" parent="${5:-}"
   PATH="${fixtures}/bin:$PATH" \
   FAKE_DOCKER_LOG="${tmp}/docker.log" \
-  TARGET="$target" \
+  TARGET=nitro \
+  PIPELINE=nitro \
+  PROFILES="$profiles" \
   PAYLOAD_KIND="$kind" \
   PAYLOAD_SOURCE="$source" \
   PAYLOAD_REF="$(basename "$source")" \
-  NITRO_EMU="$emu" \
   PARENT_CONFIG_DIR="$parent" \
-  ARTIFACT_NAMES="$artifacts" \
+  ARTIFACT_NAMES=enclave.eif,build.json,pcrs.json,run-qemu.sh,emulator.Dockerfile \
   MEASUREMENT_NAMES=PCR0,PCR1,PCR2 \
   OUTPUT_DIR="$output" \
   HOST_UID="$(id -u)" \
@@ -514,99 +984,146 @@ run_nitro() {
   bash "${images_dir}/extensions/nitro/pipeline.sh"
 }
 
-run_nitro nitro "${tmp}/output/nitro" image registry.example/app:1.0 > "${tmp}/nitro.log"
-check_output "${tmp}/output/nitro" nitro nitro enclave.eif,build.json,pcrs.json PCR0,PCR1,PCR2
+run_nitro "${tmp}/output/nitro" image registry.example/app:1.0 > "${tmp}/nitro.log"
+check_output "${tmp}/output/nitro" nitro enclave.eif,build.json,pcrs.json PCR0,PCR1,PCR2
 [[ "$(<"${tmp}/output/nitro/enclave.eif")" == 'fixture-eif:registry.example/app:1.0' ]]
 [[ "$(measurement "${tmp}/output/nitro/measurements.json" PCR0 value)" == *0a00 ]]
 [[ "$(measurement "${tmp}/output/nitro/measurements.json" PCR2 value)" == *0a02 ]]
 [[ "$(measurement "${tmp}/output/nitro/measurements.json" PCR8 method)" == *'not signed'* ]]
-[[ ! -e "${tmp}/output/nitro/run-emu.sh" ]]
-ok "nitro: EIF from an image payload, PCR0/1/2 recorded from nitro-cli"
+[[ ! -e "${tmp}/output/nitro/run-qemu.sh" && ! -e "${tmp}/output/nitro/emulator.Dockerfile" ]]
+ok "nitro: EIF from an image payload, PCR0/1/2 recorded from nitro-cli, no emulator files without the qemu profile"
 
-run_nitro nitro-emu "${tmp}/output/nitro-emu" dir "${fixtures}/payload/enclave" true "${fixtures}/nitro/parent" \
-  > "${tmp}/nitro-emu.log"
-check_output "${tmp}/output/nitro-emu" nitro-emu nitro \
-  enclave.eif,build.json,pcrs.json,run-emu.sh,emulator.Dockerfile PCR0,PCR1,PCR2
-grep -q -- "build -t tee-payload-nitro-emu:build ${fixtures}/payload/enclave" "${tmp}/docker.log"
-[[ -x "${tmp}/output/nitro-emu/run-emu.sh" ]]
-grep -q '  vsock-table.json$' "${tmp}/output/nitro-emu/SHA256SUMS"
-[[ ! -e "${tmp}/output/nitro-emu/vsock-routes" ]]
-ok "nitro-emu: directory payload built, emulator helpers and parent configuration packaged"
+run_nitro "${tmp}/output/nitro-emulator-profile" dir "${fixtures}/payload/enclave" qemu "${fixtures}/nitro/parent" \
+  > "${tmp}/nitro-emulator-profile.log"
+check_output "${tmp}/output/nitro-emulator-profile" nitro \
+  enclave.eif,build.json,pcrs.json,run-qemu.sh,emulator.Dockerfile PCR0,PCR1,PCR2
+grep -q -- "build -t tee-payload-nitro:build ${fixtures}/payload/enclave" "${tmp}/docker.log"
+[[ -x "${tmp}/output/nitro-emulator-profile/run-qemu.sh" ]]
+grep -q '  vsock-table.json$' "${tmp}/output/nitro-emulator-profile/SHA256SUMS"
+[[ ! -e "${tmp}/output/nitro-emulator-profile/vsock-routes" ]]
+# The same payload without the profile: the same enclave image and PCRs, and
+# the emulator files of the earlier build are gone from the directory.
+cp -a "${tmp}/output/nitro-emulator-profile" "${tmp}/output/nitro-plain"
+run_nitro "${tmp}/output/nitro-plain" dir "${fixtures}/payload/enclave" "" "${fixtures}/nitro/parent" > "${tmp}/nitro-plain.log"
+check_output "${tmp}/output/nitro-plain" nitro enclave.eif,build.json,pcrs.json PCR0,PCR1,PCR2
+for file in enclave.eif build.json pcrs.json measurements.json; do
+  cmp -s "${tmp}/output/nitro-plain/${file}" "${tmp}/output/nitro-emulator-profile/${file}"
+done
+[[ "$(measurement "${tmp}/output/nitro-plain/measurements.json" PCR0 value)" == "$(measurement "${tmp}/output/nitro-emulator-profile/measurements.json" PCR0 value)" ]]
+[[ ! -e "${tmp}/output/nitro-plain/run-qemu.sh" && ! -e "${tmp}/output/nitro-plain/emulator.Dockerfile" ]]
+if grep -q -e 'run-qemu' -e 'emulator' "${tmp}/output/nitro-plain/SHA256SUMS" "${tmp}/output/nitro-plain/manifest.json"; then
+  printf 'a nitro build without the qemu profile records the emulator files\n' >&2
+  exit 1
+fi
+expect_failure nitro-unknown-profile 'the nitro target has the profile qemu, got: imx95' \
+  run_nitro "${tmp}/output/nitro-bad" image registry.example/app:1.0 imx95
+ok "nitro qemu profile: runner, emulator image and parent configuration packaged; the enclave image, its PCRs and its measurements are the same without it"
+
+# The runner of the qemu profile, with the values of its build: the target,
+# the EIF and the outbound routes of the vsock table.
+nitro_qemu="${tmp}/output/nitro-emulator-profile"
+nitro_first="Booting nitro under QEMU's emulation of AWS Nitro Enclaves: not rooted in hardware"
+grep -qx 'target=nitro' "${nitro_qemu}/run-qemu.sh"
+grep -qx 'eif_name=enclave.eif' "${nitro_qemu}/run-qemu.sh"
+grep -qx "outbound_routes=('8001 host.example 443')" "${nitro_qemu}/run-qemu.sh"
+run_nitro "${tmp}/output/nitro-qemu-no-parent" image registry.example/app:1.0 qemu > "${tmp}/nitro-qemu-no-parent.log"
+grep -qx 'outbound_routes=()' "${tmp}/output/nitro-qemu-no-parent/run-qemu.sh"
+mkdir -p "${tmp}/nitro-bad-parent"
+printf '{"host.example": 8001}\n' > "${tmp}/nitro-bad-parent/vsock-table.json"
+expect_failure nitro-bad-vsock-table 'is not HOST:PORT and a vsock port' \
+  run_nitro "${tmp}/output/nitro-bad" image registry.example/app:1.0 qemu "${tmp}/nitro-bad-parent"
+# The image of emulator.Dockerfile runs the script of the output that is
+# mounted into it, so it holds the values of no build.
+grep -qx 'ENTRYPOINT \["bash", "/output/run-qemu.sh"\]' "${nitro_qemu}/emulator.Dockerfile"
+if grep -q -E '^(COPY|ADD) [^-]' "${nitro_qemu}/emulator.Dockerfile"; then
+  printf 'emulator.Dockerfile copies files of a build into the image\n' >&2
+  exit 1
+fi
+check_runner "$nitro_qemu" nitro 'AWS Nitro Enclaves' enclave.eif
+FAKE_QEMU_VERSION=9.1.0 run_runner nitro-runner-old-qemu bash "${nitro_qemu}/run-qemu.sh"
+[[ "$runner_status" == 1 ]]
+grep -q -F -- 'is QEMU 9.1: the boot needs 9.2 or later' "${tmp}/nitro-runner-old-qemu.err"
+ok "nitro run-qemu.sh: exit status 1 for a QEMU that is too old"
+
+# The boot itself needs KVM, as the nitro-enclave machine does. The stand-ins
+# for vhost-device-vsock and socat take the place of the vsock plumbing.
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+  mkdir -p "${tmp}/nitro-bin"
+  cat > "${tmp}/nitro-bin/vhost-device-vsock" <<'VSOCKEOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_VSOCK_LOG"
+socket="${2#*socket=}"
+exec python3 -c 'import socket, sys, time; listener = socket.socket(socket.AF_UNIX); listener.bind(sys.argv[1]); time.sleep(120)' "${socket%%,*}"
+VSOCKEOF
+  cat > "${tmp}/nitro-bin/socat" <<'SOCATEOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_VSOCK_LOG"
+exec sleep 120
+SOCATEOF
+  chmod +x "${tmp}/nitro-bin/vhost-device-vsock" "${tmp}/nitro-bin/socat"
+  FAKE_QEMU_SLEEP=1 PATH="${tmp}/nitro-bin:$PATH" FAKE_VSOCK_LOG="${tmp}/nitro-vsock.log" FAKE_QEMU_ARGS="${tmp}/nitro-qemu.args" \
+    run_runner nitro-runner bash "${nitro_qemu}/run-qemu.sh" --memory 2048 --timeout 30 -- -d guest_errors
+  [[ "$runner_status" == 0 ]]
+  [[ "$(<"${tmp}/nitro-runner.out")" == "$nitro_first" ]]
+  nitro_args="$(tr '\n' ' ' < "${tmp}/nitro-qemu.args")"
+  [[ "$nitro_args" == "-M nitro-enclave,vsock=c,id=tee-nitro-emulator -kernel ${nitro_qemu}/enclave.eif -m 2048 -smp 2 -enable-kvm -cpu host "*" -serial file:${nitro_qemu}/console.log -chardev socket,id=c,path="*" -d guest_errors " ]]
+  if grep -q -e 'sev-snp-guest' -e 'tdx-guest' -e 'accel' "${tmp}/nitro-qemu.args"; then
+    printf 'run-qemu.sh of nitro launches a guest of a hardware TEE\n' >&2
+    exit 1
+  fi
+  grep -q 'guest-cid=16,socket=.*,forward-cid=1,forward-listen=8080$' "${tmp}/nitro-vsock.log"
+  grep -qx 'VSOCK-LISTEN:9000,reuseaddr,fork EXEC:cat' "${tmp}/nitro-vsock.log"
+  grep -qx 'VSOCK-LISTEN:8001,reuseaddr,fork TCP:host.example:443' "${tmp}/nitro-vsock.log"
+  grep -q '^TCP-LISTEN:18080,bind=127.0.0.1,reuseaddr,fork ' "${tmp}/nitro-vsock.log"
+  [[ -f "${nitro_qemu}/console.log" ]]
+  FAKE_QEMU_SLEEP=60 PATH="${tmp}/nitro-bin:$PATH" FAKE_VSOCK_LOG="${tmp}/nitro-vsock.log" FAKE_QEMU_ARGS="${tmp}/nitro-qemu.args" \
+    run_runner nitro-runner-timeout bash "${nitro_qemu}/run-qemu.sh" --timeout 1
+  [[ "$runner_status" == 1 ]]
+  grep -q -F -- 'the guest did not power off within 1 seconds' "${tmp}/nitro-runner-timeout.err"
+  rm -f -- "${nitro_qemu}/console.log"
+  ok "nitro run-qemu.sh: the vsock plumbing and QEMU's nitro-enclave machine with the EIF; exit status 0 after the power-off, 1 after the timeout"
+else
+  printf '# nitro: the boot of run-qemu.sh was not checked here: /dev/kvm is not usable\n'
+fi
 
 printf 'fixture enclave binary\n' > "${tmp}/enclave-binary"
 chmod +x "${tmp}/enclave-binary"
 FAKE_DOCKER_DOCKERFILE="${tmp}/nitro-binary.Dockerfile" \
-  run_nitro nitro "${tmp}/output/nitro-binary" binary "${tmp}/enclave-binary" > "${tmp}/nitro-binary.log"
-check_output "${tmp}/output/nitro-binary" nitro nitro enclave.eif,build.json,pcrs.json PCR0,PCR1,PCR2
+  run_nitro "${tmp}/output/nitro-binary" binary "${tmp}/enclave-binary" > "${tmp}/nitro-binary.log"
+check_output "${tmp}/output/nitro-binary" nitro enclave.eif,build.json,pcrs.json PCR0,PCR1,PCR2
 [[ "$(<"${tmp}/nitro-binary.Dockerfile")" == $'FROM scratch\nCOPY payload /payload\nCMD ["/payload"]' ]]
-FAKE_DOCKER_DOCKERFILE="${tmp}/nitro-demo.Dockerfile" PAYLOAD_ARGS='version --plain "quoted"' \
-  run_nitro nitro "${tmp}/output/nitro-demo" binary "${tmp}/enclave-binary" > "${tmp}/nitro-demo.log"
-check_output "${tmp}/output/nitro-demo" nitro nitro enclave.eif,build.json,pcrs.json PCR0,PCR1,PCR2
-[[ "$(<"${tmp}/nitro-demo.Dockerfile")" == $'FROM scratch\nCOPY payload /payload\nCMD ["/payload", "version", "--plain", "\\"quoted\\""]' ]]
+FAKE_DOCKER_DOCKERFILE="${tmp}/nitro-args.Dockerfile" PAYLOAD_ARGS='version --plain "quoted"' \
+  run_nitro "${tmp}/output/nitro-args" binary "${tmp}/enclave-binary" > "${tmp}/nitro-args.log"
+check_output "${tmp}/output/nitro-args" nitro enclave.eif,build.json,pcrs.json PCR0,PCR1,PCR2
+[[ "$(<"${tmp}/nitro-args.Dockerfile")" == $'FROM scratch\nCOPY payload /payload\nCMD ["/payload", "version", "--plain", "\\"quoted\\""]' ]]
 ok "nitro: binary payload wrapped in a scratch image, PAYLOAD_ARGS appended to its CMD"
 
 expect_failure nitro-missing-image 'payload image not found' \
-  run_nitro nitro "${tmp}/output/nitro-bad" image missing:latest
+  run_nitro "${tmp}/output/nitro-bad" image missing:latest
 expect_failure nitro-no-dockerfile 'payload directory has no Dockerfile' \
-  run_nitro nitro "${tmp}/output/nitro-bad" dir "${fixtures}/payload/no-dockerfile"
+  run_nitro "${tmp}/output/nitro-bad" dir "${fixtures}/payload/no-dockerfile"
 expect_failure nitro-not-executable 'payload binary is not executable' \
-  run_nitro nitro "${tmp}/output/nitro-bad" binary "${fixtures}/payload/not-executable/run"
+  run_nitro "${tmp}/output/nitro-bad" binary "${fixtures}/payload/not-executable/run"
 expect_failure nitro-no-payload 'payload_source is not set' \
-  run_nitro nitro "${tmp}/output/nitro-bad" dir ""
+  run_nitro "${tmp}/output/nitro-bad" dir ""
 [[ ! -e "${tmp}/output/nitro-bad/manifest.json" ]]
 ok "nitro: refused payloads leave no manifest"
 
-printf 'fixture guest tool\n' > "${tmp}/nitro-guest-tool"
-chmod +x "${tmp}/nitro-guest-tool"
-FAKE_DOCKER_DOCKERFILE="${tmp}/nitro-tool.Dockerfile" GUEST_TOOL="${tmp}/nitro-guest-tool" GUEST_TOOL_REF=teesta-linux-amd64 \
-  run_nitro nitro "${tmp}/output/nitro-tool" dir "" > "${tmp}/nitro-tool.log"
-(cd "${tmp}/output/nitro-tool" && sha256sum -c SHA256SUMS >/dev/null)
-[[ "$(<"${tmp}/nitro-tool.Dockerfile")" == $'FROM scratch\nCOPY teesta /teesta/teesta\nCMD ["/teesta/teesta", "attest", "evidence", "--vsock", "3:9100", "--wait", "60s"]' ]]
-python3 - "${tmp}/output/nitro-tool/manifest.json" "$(sha256sum "${tmp}/nitro-guest-tool" | cut -d ' ' -f 1)" <<'PYEOF'
+# The enclave image is the payload's image as it is: nothing is added to it.
+python3 - "${tmp}/output/nitro/manifest.json" <<'PYEOF'
 import json
 import pathlib
 import sys
 
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert manifest["payload"] == {"kind": "none", "reference": "none"}, manifest["payload"]
-assert manifest["inputs"] == [
-    {"name": "guest-tool", "kind": "binary", "reference": "teesta-linux-amd64", "digest": "sha256:" + sys.argv[2]}
-], manifest["inputs"]
+assert [item["name"] for item in manifest["inputs"]] == ["payload"], manifest["inputs"]
+assert manifest["payload"]["kind"] == "image", manifest["payload"]
 PYEOF
-ok "nitro: without a payload the enclave image is the guest tool alone, which asks the parent for a request over vsock"
-
-FAKE_DOCKER_DOCKERFILE="${tmp}/nitro-tool-port.Dockerfile" GUEST_TOOL="${tmp}/nitro-guest-tool" ATTEST_VSOCK_PORT=7000 REQUEST_WAIT=5s \
-  run_nitro nitro "${tmp}/output/nitro-tool-port" dir "" > "${tmp}/nitro-tool-port.log"
-grep -q -F '"--vsock", "3:7000", "--wait", "5s"]' "${tmp}/nitro-tool-port.Dockerfile"
-run_nitro_tool() {
-  GUEST_TOOL="${tmp}/nitro-guest-tool" ATTEST_VSOCK_PORT="$1" REQUEST_WAIT="$2" run_nitro nitro "${tmp}/output/nitro-bad" dir ""
-}
-expect_failure nitro-heartbeat-port "attest_vsock_port 9000 is the port of the enclave's boot heartbeat" run_nitro_tool 9000 60s
-expect_failure nitro-bad-port 'attest_vsock_port must be a vsock port number' run_nitro_tool parent 60s
-expect_failure nitro-bad-wait 'request_wait must be a number of seconds' run_nitro_tool 9100 soon
-[[ ! -e "${tmp}/output/nitro-bad/manifest.json" ]]
-ok "nitro: the vsock port and the wait of the guest tool are settings, and the heartbeat port is refused"
-
-# With a payload the tool is added to the payload's image; its command stays.
-: > "${tmp}/docker.log"
-FAKE_DOCKER_DOCKERFILE="${tmp}/nitro-payload-tool.Dockerfile" GUEST_TOOL="${tmp}/nitro-guest-tool" GUEST_TOOL_REF=teesta-linux-amd64 \
-  run_nitro nitro "${tmp}/output/nitro-payload-tool" image registry.example/app:1.0 > "${tmp}/nitro-payload-tool.log"
-[[ "$(<"${tmp}/nitro-payload-tool.Dockerfile")" == $'FROM registry.example/app:1.0\nCOPY teesta /teesta/teesta' ]]
-[[ "$(<"${tmp}/output/nitro-payload-tool/enclave.eif")" == 'fixture-eif:tee-payload-nitro:guest-tool' ]]
-python3 - "${tmp}/output/nitro-payload-tool/manifest.json" "$(sha256sum "${tmp}/nitro-guest-tool" | cut -d ' ' -f 1)" <<'PYEOF'
-import json
-import pathlib
-import sys
-
-manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
-inputs = {item["name"]: item for item in manifest["inputs"]}
-assert inputs["payload"]["kind"] == "image" and inputs["payload"]["reference"] == "app:1.0", inputs["payload"]
-assert inputs["guest-tool"] == {"name": "guest-tool", "kind": "binary", "reference": "teesta-linux-amd64", "digest": "sha256:" + sys.argv[2]}, inputs["guest-tool"]
-PYEOF
-FAKE_DOCKER_DOCKERFILE="${tmp}/nitro-binary-tool.Dockerfile" GUEST_TOOL="${tmp}/nitro-guest-tool" \
-  run_nitro nitro "${tmp}/output/nitro-binary-tool" binary "${tmp}/enclave-binary" > "${tmp}/nitro-binary-tool.log"
-[[ "$(<"${tmp}/nitro-binary-tool.Dockerfile")" == $'FROM tee-payload-nitro:build\nCOPY teesta /teesta/teesta' ]]
-ok "nitro: with a payload the guest tool is added to the payload's image and recorded as an input"
+if grep -q -e 'teesta' "${tmp}/nitro-binary.Dockerfile" "${tmp}/nitro-args.Dockerfile"; then
+  printf 'the enclave image of a binary payload holds more than the payload\n' >&2
+  exit 1
+fi
+ok "nitro: the enclave image is the payload alone, and the payload is the only recorded input"
 
 # --- tdx --------------------------------------------------------------------
 
@@ -637,12 +1154,25 @@ image[len(image) - 0x20 - len(table) : len(image) - 0x20] = table
 pathlib.Path(sys.argv[1]).write_bytes(image)
 PYEOF
 
+# The module tree stands in for /lib/modules/<version> of the builder. The
+# kernel modules of the TEE guest interface go into every image.
+guest_modules="${tmp}/guest-modules/6.8.0-fixture"
+mkdir -p "${guest_modules}/kernel/drivers/virt/coco/sev-guest"
+printf 'fixture module tsm\n' > "${guest_modules}/kernel/drivers/virt/coco/tsm.ko"
+printf 'fixture module sev-guest\n' > "${tmp}/sev-guest.ko"
+if command -v zstd >/dev/null 2>&1; then
+  zstd -q -c "${tmp}/sev-guest.ko" > "${guest_modules}/kernel/drivers/virt/coco/sev-guest/sev-guest.ko.zst"
+else
+  cp "${tmp}/sev-guest.ko" "${guest_modules}/kernel/drivers/virt/coco/sev-guest/sev-guest.ko"
+fi
+printf 'fixture module tdx-guest\n' > "${guest_modules}/kernel/drivers/virt/coco/tdx-guest.ko"
 run_guest() {
-  local family="$1" target="$2" output="$3" kind="$4" source="$5" artifacts="$6" measurements="$7"
-  shift 7
+  local target="$1" output="$2" kind="$3" source="$4" artifacts="$5" measurements="$6"
+  shift 6
   env PATH="${fixtures}/bin:$PATH" \
     FAKE_DOCKER_ROOTFS="${tmp}/image-rootfs" \
     TARGET="$target" \
+    PIPELINE="$target" \
     PAYLOAD_KIND="$kind" \
     PAYLOAD_SOURCE="$source" \
     PAYLOAD_REF="$(basename "$source")" \
@@ -654,8 +1184,9 @@ run_guest() {
     OUTPUT_DIR="$output" \
     HOST_UID="$(id -u)" \
     HOST_GID="$(id -g)" \
+    GUEST_MODULES_DIR="$guest_modules" \
     "$@" \
-    bash "${images_dir}/extensions/${family}/pipeline.sh"
+    bash "${images_dir}/extensions/${target}/pipeline.sh"
 }
 initrd_list() {
   gzip -dc "$1" | cpio -t --quiet
@@ -663,9 +1194,9 @@ initrd_list() {
 guest_artifacts=vmlinuz,initrd.cpio.gz,cmdline.txt
 tdx_measurements=MRTD,RTMR0,RTMR1,RTMR2
 
-run_guest tdx tdx "${tmp}/output/tdx" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
+run_guest tdx "${tmp}/output/tdx" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
   FIRMWARE="$tdvf" KERNEL_CMDLINE='console=ttyS0 rdinit=/init fixture=1' > "${tmp}/tdx.log"
-check_output "${tmp}/output/tdx" tdx tdx "$guest_artifacts" "$tdx_measurements"
+check_output "${tmp}/output/tdx" tdx "$guest_artifacts" "$tdx_measurements"
 initrd_list "${tmp}/output/tdx/initrd.cpio.gz" > "${tmp}/tdx-initrd.list"
 grep -qx 'init' "${tmp}/tdx-initrd.list"
 grep -qx 'payload/run' "${tmp}/tdx-initrd.list"
@@ -676,11 +1207,11 @@ grep -qx '/payload/run' "${tmp}/tdx-initrd/init"
 cmp -s "${tmp}/output/tdx/vmlinuz" "${fixtures}/guest/vmlinuz"
 ok "tdx: payload, busybox and init staged into the initramfs"
 
-banner_extension="${images_dir}/examples/extensions/guest-banner"
-run_guest tdx tdx "${tmp}/output/tdx-extension" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
-  FIRMWARE="$tdvf" EXTENSIONS_DIR="$banner_extension" TEESTA_SCRIPTS_DIR="${images_dir}/scripts" \
+banner_extension="${images_dir}/tests/fixtures/extensions/guest-banner"
+run_guest tdx "${tmp}/output/tdx-extension" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
+  FIRMWARE="$tdvf" EXTENSIONS_DIR="$banner_extension" \
   > "${tmp}/tdx-extension.log"
-check_output "${tmp}/output/tdx-extension" tdx tdx "$guest_artifacts" "$tdx_measurements"
+check_output "${tmp}/output/tdx-extension" tdx "$guest_artifacts" "$tdx_measurements"
 grep -q 'extension-guest-banner' "${tmp}/output/tdx-extension/manifest.json"
 grep -qx 'guest-banner.txt' "${tmp}/output/tdx-extension/SHA256SUMS" || grep -q 'guest-banner.txt' "${tmp}/output/tdx-extension/SHA256SUMS"
 initrd_list "${tmp}/output/tdx-extension/initrd.cpio.gz" | grep -qx 'etc/teesta-banner'
@@ -699,14 +1230,30 @@ ok "extensions: builder metadata, manifest input, stage output and guest init/ro
 [[ "$(measurement "${tmp}/output/tdx/measurements.json" RTMR2 status)" == computed ]]
 ok "tdx: MRTD from the TDVF metadata, RTMR1/RTMR2 from tdx-measure, RTMR0 not-computed"
 
-run_guest tdx tdx "${tmp}/output/tdx-again" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
+run_guest tdx "${tmp}/output/tdx-again" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
   FIRMWARE="$tdvf" KERNEL_CMDLINE='console=ttyS0 rdinit=/init fixture=1' > "${tmp}/tdx-again.log"
 cmp -s "${tmp}/output/tdx/initrd.cpio.gz" "${tmp}/output/tdx-again/initrd.cpio.gz"
 ok "tdx: the initramfs is reproducible"
 
-run_guest tdx tdx "${tmp}/output/tdx-offline" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
+# A target file of the caller that builds with the pipeline of tdx: the record
+# names the target and the pipeline it was built with.
+run_guest tdx "${tmp}/output/custom-target" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
+  FIRMWARE="$tdvf" TARGET=my-tdx > "${tmp}/custom-target.log"
+python3 - "${tmp}/output/custom-target" <<'PYEOF'
+import json
+import pathlib
+import sys
+
+output = pathlib.Path(sys.argv[1])
+for name in ("manifest.json", "measurements.json"):
+    record = json.loads((output / name).read_text())
+    assert record["target"] == "my-tdx" and record["pipeline"] == "tdx", record
+PYEOF
+ok "records: a target that builds with the pipeline of another target names that pipeline"
+
+run_guest tdx "${tmp}/output/tdx-offline" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
   FIRMWARE="${tmp}/no-such-firmware.fd" PATH="${fake_bin}:$PATH" > "${tmp}/tdx-offline.log"
-check_output "${tmp}/output/tdx-offline" tdx tdx "$guest_artifacts" "$tdx_measurements"
+check_output "${tmp}/output/tdx-offline" tdx "$guest_artifacts" "$tdx_measurements"
 for register in MRTD RTMR0 RTMR1 RTMR2; do
   [[ "$(measurement "${tmp}/output/tdx-offline/measurements.json" "$register" status)" == not-computed ]]
   [[ -n "$(measurement "${tmp}/output/tdx-offline/measurements.json" "$register" reason)" ]]
@@ -714,7 +1261,7 @@ for register in MRTD RTMR0 RTMR1 RTMR2; do
 done
 ok "tdx: without firmware and tdx-measure every register is not-computed with a reason"
 
-run_guest tdx tdx "${tmp}/output/tdx-not-tdvf" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
+run_guest tdx "${tmp}/output/tdx-not-tdvf" dir "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements" \
   FIRMWARE="${fixtures}/guest/vmlinuz" > "${tmp}/tdx-not-tdvf.log"
 [[ "$(measurement "${tmp}/output/tdx-not-tdvf/measurements.json" MRTD status)" == not-computed ]]
 [[ "$(measurement "${tmp}/output/tdx-not-tdvf/measurements.json" MRTD reason)" == *'not an OVMF/TDVF image'* ]]
@@ -723,9 +1270,9 @@ ok "tdx: a firmware without TDVF metadata yields no MRTD"
 mkdir -p "${tmp}/image-rootfs/app" "${tmp}/image-rootfs/etc"
 printf '#!/bin/sh\necho image payload\n' > "${tmp}/image-rootfs/app/serve"
 chmod +x "${tmp}/image-rootfs/app/serve"
-run_guest tdx tdx "${tmp}/output/tdx-image" image registry.example/app:1.0 "$guest_artifacts" "$tdx_measurements" \
+run_guest tdx "${tmp}/output/tdx-image" image registry.example/app:1.0 "$guest_artifacts" "$tdx_measurements" \
   FIRMWARE="$tdvf" PAYLOAD_ENTRYPOINT=/app/serve PAYLOAD_ARGS='--listen 8080' > "${tmp}/tdx-image.log"
-check_output "${tmp}/output/tdx-image" tdx tdx "$guest_artifacts" "$tdx_measurements"
+check_output "${tmp}/output/tdx-image" tdx "$guest_artifacts" "$tdx_measurements"
 initrd_list "${tmp}/output/tdx-image/initrd.cpio.gz" | grep -qx 'app/serve'
 gzip -dc "${tmp}/output/tdx-image/initrd.cpio.gz" | (mkdir -p "${tmp}/tdx-image-initrd" && cd "${tmp}/tdx-image-initrd" && cpio -i --quiet init)
 grep -qx '/app/serve --listen 8080' "${tmp}/tdx-image-initrd/init"
@@ -734,38 +1281,38 @@ ok "tdx: container image payload exported into the initramfs"
 printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000' > "${tmp}/arm64-binary"
 chmod +x "${tmp}/arm64-binary"
 expect_failure tdx-no-entrypoint 'payload entrypoint /payload/run is missing or not executable' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/no-entrypoint" "$guest_artifacts" "$tdx_measurements"
+  run_guest tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/no-entrypoint" "$guest_artifacts" "$tdx_measurements"
 expect_failure tdx-not-executable 'payload entrypoint /payload/run is missing or not executable' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/not-executable" "$guest_artifacts" "$tdx_measurements"
+  run_guest tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/not-executable" "$guest_artifacts" "$tdx_measurements"
 expect_failure tdx-missing-dir 'payload directory not found' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" dir "${tmp}/no-such-payload" "$guest_artifacts" "$tdx_measurements"
+  run_guest tdx "${tmp}/output/tdx-bad" dir "${tmp}/no-such-payload" "$guest_artifacts" "$tdx_measurements"
 expect_failure tdx-wrong-architecture 'is not built for x86_64' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" binary "${tmp}/arm64-binary" "$guest_artifacts" "$tdx_measurements"
+  run_guest tdx "${tmp}/output/tdx-bad" binary "${tmp}/arm64-binary" "$guest_artifacts" "$tdx_measurements"
 expect_failure tdx-missing-image 'payload image not found' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" image missing:latest "$guest_artifacts" "$tdx_measurements" \
+  run_guest tdx "${tmp}/output/tdx-bad" image missing:latest "$guest_artifacts" "$tdx_measurements" \
   PAYLOAD_ENTRYPOINT=/app/serve
 expect_failure tdx-image-without-entrypoint 'an image payload needs PAYLOAD_ENTRYPOINT' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" image registry.example/app:1.0 "$guest_artifacts" "$tdx_measurements"
+  run_guest tdx "${tmp}/output/tdx-bad" image registry.example/app:1.0 "$guest_artifacts" "$tdx_measurements"
 expect_failure tdx-unknown-kind 'PAYLOAD_KIND must be dir, image or binary' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" tarball "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements"
+  run_guest tdx "${tmp}/output/tdx-bad" tarball "${fixtures}/payload/hello" "$guest_artifacts" "$tdx_measurements"
 expect_failure tdx-missing-artifact 'declared artifact guest.efi was not produced' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" "${guest_artifacts},guest.efi" "$tdx_measurements" \
+  run_guest tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" "${guest_artifacts},guest.efi" "$tdx_measurements" \
   FIRMWARE="$tdvf"
 cp -R "${tmp}/output/tdx" "${tmp}/output/tdx-stale"
 expect_failure tdx-stale-output 'payload entrypoint /payload/run is missing or not executable' \
-  run_guest tdx tdx "${tmp}/output/tdx-stale" dir "${fixtures}/payload/no-entrypoint" "$guest_artifacts" "$tdx_measurements"
+  run_guest tdx "${tmp}/output/tdx-stale" dir "${fixtures}/payload/no-entrypoint" "$guest_artifacts" "$tdx_measurements"
 [[ ! -e "${tmp}/output/tdx-stale/manifest.json" && ! -e "${tmp}/output/tdx-stale/SHA256SUMS" ]]
 expect_failure tdx-missing-measurement 'declared measurements were not recorded: MRSEAM' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" "$guest_artifacts" "${tdx_measurements},MRSEAM" \
+  run_guest tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" "$guest_artifacts" "${tdx_measurements},MRSEAM" \
   FIRMWARE="$tdvf"
 [[ ! -e "${tmp}/output/tdx-bad/manifest.json" && ! -e "${tmp}/output/tdx-bad/SHA256SUMS" ]]
 ok "tdx: refused builds leave no manifest"
 
 # --- sev --------------------------------------------------------------------
 
-run_guest sev sev-snp "${tmp}/output/sev-snp" binary "${fixtures}/payload/hello/run" "$guest_artifacts" LAUNCH_DIGEST \
+run_guest sev-snp "${tmp}/output/sev-snp" binary "${fixtures}/payload/hello/run" "$guest_artifacts" LAUNCH_DIGEST \
   FIRMWARE="$tdvf" SEV_VCPUS=2 > "${tmp}/sev.log"
-check_output "${tmp}/output/sev-snp" sev-snp sev "$guest_artifacts" LAUNCH_DIGEST
+check_output "${tmp}/output/sev-snp" sev-snp "$guest_artifacts" LAUNCH_DIGEST
 initrd_list "${tmp}/output/sev-snp/initrd.cpio.gz" | grep -qx 'payload/run'
 [[ "$(measurement "${tmp}/output/sev-snp/measurements.json" LAUNCH_DIGEST status)" == computed ]]
 [[ "$(measurement "${tmp}/output/sev-snp/measurements.json" LAUNCH_DIGEST value)" =~ ^[0-9a-f]{96}$ ]]
@@ -775,17 +1322,14 @@ ok "sev: binary payload staged, launch digest from sev-snp-measure"
 # A binary payload is started with its arguments.
 printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\076\000' > "${tmp}/app-linux-amd64"
 chmod +x "${tmp}/app-linux-amd64"
-run_guest sev sev-snp "${tmp}/output/sev-args" binary "${tmp}/app-linux-amd64" "$guest_artifacts" LAUNCH_DIGEST \
+run_guest sev-snp "${tmp}/output/sev-args" binary "${tmp}/app-linux-amd64" "$guest_artifacts" LAUNCH_DIGEST \
   FIRMWARE="$tdvf" PAYLOAD_ARGS='serve --port 8080' > "${tmp}/sev-args.log"
-check_output "${tmp}/output/sev-args" sev-snp sev "$guest_artifacts" LAUNCH_DIGEST
+check_output "${tmp}/output/sev-args" sev-snp "$guest_artifacts" LAUNCH_DIGEST
 gzip -dc "${tmp}/output/sev-args/initrd.cpio.gz" |
   (mkdir -p "${tmp}/sev-args-initrd" && cd "${tmp}/sev-args-initrd" && cpio -i -d --quiet init payload/run)
 grep -qx '/payload/run serve --port 8080' "${tmp}/sev-args-initrd/init"
 cmp -s "${tmp}/sev-args-initrd/payload/run" "${tmp}/app-linux-amd64"
-if grep -q -e teesta -e insmod "${tmp}/sev-args-initrd/init"; then
-  printf 'a build without a guest tool calls it in /init\n' >&2
-  exit 1
-fi
+grep -q 'insmod /lib/modules/teesta/sev-guest.ko' "${tmp}/sev-args-initrd/init"
 python3 - "${tmp}/output/sev-args/manifest.json" "$(sha256sum "${tmp}/app-linux-amd64" | cut -d ' ' -f 1)" <<'PYEOF'
 import json
 import pathlib
@@ -797,45 +1341,35 @@ payload = [item for item in manifest["inputs"] if item["name"] == "payload"]
 assert payload == [
     {"name": "payload", "kind": "binary", "reference": "app-linux-amd64", "digest": "sha256:" + sys.argv[2]}
 ], payload
-assert not [item for item in manifest["inputs"] if item["name"].startswith(("guest-tool", "module-"))], manifest["inputs"]
+# The kernel modules of the guest interface are packaged for the payload;
+# the pipeline adds no program of its own.
+names = [item["name"] for item in manifest["inputs"]]
+assert [name for name in names if name.startswith("module-")] == ["module-tsm", "module-sev-guest"], names
 PYEOF
-ok "sev: binary payload runs with its arguments and its digest is recorded in the manifest"
+initrd_list "${tmp}/output/sev-args/initrd.cpio.gz" > "${tmp}/sev-args-initrd.list"
+grep -qx 'lib/modules/teesta/sev-guest.ko' "${tmp}/sev-args-initrd.list"
+ok "sev: binary payload runs with its arguments; the image holds the payload and the modules, nothing else"
 
-# The guest tool and the modules of the SEV-SNP guest interface go into every
-# image. The module tree stands in for /lib/modules/<version> of the builder.
-guest_tool="${tmp}/teesta-linux-amd64"
-printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\076\000guest tool' > "$guest_tool"
-chmod +x "$guest_tool"
-guest_modules="${tmp}/guest-modules/6.8.0-fixture"
-mkdir -p "${guest_modules}/kernel/drivers/virt/coco/sev-guest"
-printf 'fixture module tsm\n' > "${guest_modules}/kernel/drivers/virt/coco/tsm.ko"
-printf 'fixture module sev-guest\n' > "${tmp}/sev-guest.ko"
-if command -v zstd >/dev/null 2>&1; then
-  zstd -q -c "${tmp}/sev-guest.ko" > "${guest_modules}/kernel/drivers/virt/coco/sev-guest/sev-guest.ko.zst"
-else
-  cp "${tmp}/sev-guest.ko" "${guest_modules}/kernel/drivers/virt/coco/sev-guest/sev-guest.ko"
-fi
+# The modules of the SEV-SNP guest interface, the firmware and launch.json.
 sev_artifacts="${guest_artifacts},firmware.fd,launch.json"
-run_sev_tool() {
+run_sev_image() {
   local output="$1" kind="$2" source="$3"
   shift 3
-  run_guest sev sev-snp "$output" "$kind" "$source" "$sev_artifacts" LAUNCH_DIGEST FIRMWARE="$tdvf" \
-    GUEST_TOOL="$guest_tool" GUEST_TOOL_REF=teesta-linux-amd64 GUEST_MODULES_DIR="$guest_modules" "$@"
+  run_guest sev-snp "$output" "$kind" "$source" "$sev_artifacts" LAUNCH_DIGEST FIRMWARE="$tdvf" \
+    GUEST_MODULES_DIR="$guest_modules" "$@"
 }
 
-run_sev_tool "${tmp}/output/sev-tool" binary "${fixtures}/payload/hello/run" SEV_VCPUS=2 > "${tmp}/sev-tool.log"
-check_output "${tmp}/output/sev-tool" sev-snp sev "$sev_artifacts" LAUNCH_DIGEST
-initrd_list "${tmp}/output/sev-tool/initrd.cpio.gz" > "${tmp}/sev-tool-initrd.list"
-for file in teesta/teesta lib/modules/teesta/tsm.ko lib/modules/teesta/sev-guest.ko lib/modules/teesta/modules.list payload/run; do
-  grep -qx "$file" "${tmp}/sev-tool-initrd.list"
+run_sev_image "${tmp}/output/sev-modules" binary "${fixtures}/payload/hello/run" SEV_VCPUS=2 > "${tmp}/sev-modules.log"
+check_output "${tmp}/output/sev-modules" sev-snp "$sev_artifacts" LAUNCH_DIGEST
+initrd_list "${tmp}/output/sev-modules/initrd.cpio.gz" > "${tmp}/sev-modules-initrd.list"
+for file in lib/modules/teesta/tsm.ko lib/modules/teesta/sev-guest.ko lib/modules/teesta/modules.list payload/run; do
+  grep -qx "$file" "${tmp}/sev-modules-initrd.list"
 done
-gzip -dc "${tmp}/output/sev-tool/initrd.cpio.gz" | (mkdir -p "${tmp}/sev-tool-initrd" && cd "${tmp}/sev-tool-initrd" &&
-  cpio -i -d --quiet init teesta/teesta lib/modules/teesta/tsm.ko lib/modules/teesta/sev-guest.ko lib/modules/teesta/modules.list)
-cmp -s "${tmp}/sev-tool-initrd/teesta/teesta" "$guest_tool"
-[[ -x "${tmp}/sev-tool-initrd/teesta/teesta" ]]
-cmp -s "${tmp}/sev-tool-initrd/lib/modules/teesta/sev-guest.ko" "${tmp}/sev-guest.ko"
-[[ "$(<"${tmp}/sev-tool-initrd/lib/modules/teesta/modules.list")" == $'tsm.ko\nsev-guest.ko' ]]
-python3 - "${tmp}/sev-tool-initrd/init" <<'PYEOF'
+gzip -dc "${tmp}/output/sev-modules/initrd.cpio.gz" | (mkdir -p "${tmp}/sev-modules-initrd" && cd "${tmp}/sev-modules-initrd" &&
+  cpio -i -d --quiet init lib/modules/teesta/tsm.ko lib/modules/teesta/sev-guest.ko lib/modules/teesta/modules.list)
+cmp -s "${tmp}/sev-modules-initrd/lib/modules/teesta/sev-guest.ko" "${tmp}/sev-guest.ko"
+[[ "$(<"${tmp}/sev-modules-initrd/lib/modules/teesta/modules.list")" == $'tsm.ko\nsev-guest.ko' ]]
+python3 - "${tmp}/sev-modules-initrd/init" <<'PYEOF'
 import pathlib
 import sys
 
@@ -844,15 +1378,14 @@ order = [
     '/bin/busybox mount -t devtmpfs devtmpfs /dev',
     'error="$(/bin/busybox insmod /lib/modules/teesta/tsm.ko 2>&1)" || echo "tee-guest: tsm.ko not loaded: ${error##*: }"',
     'error="$(/bin/busybox insmod /lib/modules/teesta/sev-guest.ko 2>&1)" || echo "tee-guest: sev-guest.ko not loaded: ${error##*: }"',
-    '/teesta/teesta attest evidence --request auto || echo "tee-guest: evidence collection failed with $?"',
     '/payload/run',
     '/bin/busybox poweroff -f',
 ]
 positions = [lines.index(line) for line in order]
 assert positions == sorted(positions), f"/init runs its steps in the wrong order: {positions}"
 PYEOF
-cmp -s "${tmp}/output/sev-tool/firmware.fd" "$tdvf"
-python3 - "${tmp}/output/sev-tool" "$guest_tool" <<'PYEOF'
+cmp -s "${tmp}/output/sev-modules/firmware.fd" "$tdvf"
+python3 - "${tmp}/output/sev-modules" <<'PYEOF'
 import hashlib
 import json
 import pathlib
@@ -868,8 +1401,6 @@ for name in ("firmware", "kernel", "initrd", "cmdline"):
     assert (output / launch[name]).is_file(), name
 manifest = json.loads((output / "manifest.json").read_text())
 inputs = {item["name"]: item for item in manifest["inputs"]}
-tool = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()
-assert inputs["guest-tool"] == {"name": "guest-tool", "kind": "binary", "reference": "teesta-linux-amd64", "digest": "sha256:" + tool}
 assert inputs["module-tsm"]["reference"] == "6.8.0-fixture/kernel/drivers/virt/coco/tsm.ko", inputs["module-tsm"]
 assert inputs["module-sev-guest"]["reference"].startswith("6.8.0-fixture/kernel/drivers/virt/coco/sev-guest/sev-guest.ko")
 assert inputs["module-sev-guest"]["digest"] == "sha256:" + hashlib.sha256(b"fixture module sev-guest\n").hexdigest()
@@ -877,108 +1408,102 @@ assert manifest["payload"] == {"kind": "binary", "reference": "run"}, manifest["
 summed = {line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()}
 assert {"firmware.fd", "launch.json"} <= summed, summed
 PYEOF
-[[ "$(measurement "${tmp}/output/sev-tool/measurements.json" LAUNCH_DIGEST method)" == *'--vcpus 2 --vcpu-type EPYC-v4'* ]]
-ok "sev: guest tool and SEV-SNP modules in the initramfs and the manifest, evidence request answered before the payload"
+[[ "$(measurement "${tmp}/output/sev-modules/measurements.json" LAUNCH_DIGEST method)" == *'--vcpus 2 --vcpu-type EPYC-v4'* ]]
+ok "sev: SEV-SNP modules in the initramfs and the manifest, loaded before the payload starts"
 ok "sev: firmware and launch.json packaged with the values of the measurement"
 
-run_sev_tool "${tmp}/output/sev-tool-only" dir "" > "${tmp}/sev-tool-only.log"
-(cd "${tmp}/output/sev-tool-only" && sha256sum -c SHA256SUMS >/dev/null)
-grep -q 'no payload: the image only runs the guest tool' "${tmp}/sev-tool-only.log"
-initrd_list "${tmp}/output/sev-tool-only/initrd.cpio.gz" > "${tmp}/sev-tool-only-initrd.list"
-grep -qx 'teesta/teesta' "${tmp}/sev-tool-only-initrd.list"
-if grep -q '^payload' "${tmp}/sev-tool-only-initrd.list"; then
-  printf 'a build without a payload staged one\n' >&2
-  exit 1
-fi
-gzip -dc "${tmp}/output/sev-tool-only/initrd.cpio.gz" | (mkdir -p "${tmp}/sev-tool-only-initrd" && cd "${tmp}/sev-tool-only-initrd" && cpio -i --quiet init)
-[[ "$(tail -n 4 "${tmp}/sev-tool-only-initrd/init")" == $'/teesta/teesta attest evidence --request auto || echo "tee-guest: evidence collection failed with $?"\necho "tee-guest: no payload"\n/bin/busybox sync\n/bin/busybox poweroff -f' ]]
-python3 - "${tmp}/output/sev-tool-only/manifest.json" <<'PYEOF'
-import json
-import pathlib
-import sys
+run_sev_image "${tmp}/output/sev-modules-again" binary "${fixtures}/payload/hello/run" SEV_VCPUS=2 > "${tmp}/sev-modules-again.log"
+cmp -s "${tmp}/output/sev-modules/initrd.cpio.gz" "${tmp}/output/sev-modules-again/initrd.cpio.gz"
+cmp -s "${tmp}/output/sev-modules/launch.json" "${tmp}/output/sev-modules-again/launch.json"
+ok "sev: the initramfs and launch.json are reproducible"
 
-manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert manifest["payload"] == {"kind": "none", "reference": "none"}, manifest["payload"]
-names = [item["name"] for item in manifest["inputs"]]
-assert "payload" not in names and {"guest-tool", "module-tsm", "module-sev-guest", "busybox", "kernel", "firmware"} <= set(names), names
-PYEOF
-[[ "$(measurement "${tmp}/output/sev-tool-only/measurements.json" LAUNCH_DIGEST status)" == computed ]]
-ok "sev: without a payload the image only runs the guest tool and powers off"
-
-run_sev_tool "${tmp}/output/sev-tool-again" dir "" > "${tmp}/sev-tool-again.log"
-cmp -s "${tmp}/output/sev-tool-only/initrd.cpio.gz" "${tmp}/output/sev-tool-again/initrd.cpio.gz"
-cmp -s "${tmp}/output/sev-tool-only/launch.json" "${tmp}/output/sev-tool-again/launch.json"
-ok "sev: the initramfs with the guest tool is reproducible"
-
-run_sev_tool "${tmp}/output/sev-no-modules" dir "" GUEST_MODULES= > "${tmp}/sev-no-modules.log"
+run_sev_image "${tmp}/output/sev-no-modules" dir "${fixtures}/payload/hello" GUEST_MODULES= > "${tmp}/sev-no-modules.log"
 if initrd_list "${tmp}/output/sev-no-modules/initrd.cpio.gz" | grep -q '^lib/modules'; then
   printf 'an empty guest_modules setting still installed modules\n' >&2
   exit 1
 fi
-initrd_list "${tmp}/output/sev-no-modules/initrd.cpio.gz" | grep -qx 'teesta/teesta'
-ok "sev: an empty guest_modules setting installs the guest tool without modules"
+initrd_list "${tmp}/output/sev-no-modules/initrd.cpio.gz" | grep -qx 'payload/run'
+ok "sev: an empty guest_modules setting installs no modules"
 
-printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000' > "${tmp}/teesta-linux-arm64"
-chmod +x "${tmp}/teesta-linux-arm64"
-expect_failure sev-tool-arch 'is not built for x86_64' \
-  run_sev_tool "${tmp}/output/sev-bad" dir "" GUEST_TOOL="${tmp}/teesta-linux-arm64"
-expect_failure sev-tool-not-elf 'is not an ELF executable' \
-  run_sev_tool "${tmp}/output/sev-bad" dir "" GUEST_TOOL="${fixtures}/payload/hello/run"
-expect_failure sev-tool-missing 'guest tool not found' \
-  run_sev_tool "${tmp}/output/sev-bad" dir "" GUEST_TOOL="${tmp}/no-such-tool"
 expect_failure sev-module-missing 'kernel module ccp is not installed' \
-  run_sev_tool "${tmp}/output/sev-bad" dir "" GUEST_MODULES=tsm,ccp
+  run_sev_image "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" GUEST_MODULES=tsm,ccp
 expect_failure sev-module-name 'invalid kernel module name' \
-  run_sev_tool "${tmp}/output/sev-bad" dir "" GUEST_MODULES='tsm,../x'
+  run_sev_image "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" GUEST_MODULES='tsm,../x'
 expect_failure sev-modules-dir 'guest kernel modules not found' \
-  run_sev_tool "${tmp}/output/sev-bad" dir "" GUEST_MODULES_DIR="${tmp}/no-such-modules"
+  run_sev_image "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" GUEST_MODULES_DIR="${tmp}/no-such-modules"
 expect_failure sev-no-firmware-artifact 'no SEV firmware binary' \
-  run_sev_tool "${tmp}/output/sev-bad" dir "" FIRMWARE="${tmp}/no-such-firmware.fd"
+  run_sev_image "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" FIRMWARE="${tmp}/no-such-firmware.fd"
 expect_failure sev-launch-without-firmware 'launch.json artifact needs the firmware.fd artifact' \
-  run_guest sev sev-snp "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" "${guest_artifacts},launch.json" LAUNCH_DIGEST FIRMWARE="$tdvf"
+  run_guest sev-snp "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" "${guest_artifacts},launch.json" LAUNCH_DIGEST FIRMWARE="$tdvf"
 expect_failure sev-bad-vcpus 'sev_vcpus must be a positive number' \
-  run_sev_tool "${tmp}/output/sev-bad" dir "" SEV_VCPUS=two PATH="${fake_bin}:$PATH"
-expect_failure sev-no-payload-no-tool 'payload_source is not set' \
-  run_guest sev sev-snp "${tmp}/output/sev-bad" dir "" "$guest_artifacts" LAUNCH_DIGEST FIRMWARE="$tdvf"
+  run_sev_image "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" SEV_VCPUS=two PATH="${fake_bin}:$PATH"
+expect_failure sev-no-payload 'payload_source is not set' \
+  run_guest sev-snp "${tmp}/output/sev-bad" dir "" "$guest_artifacts" LAUNCH_DIGEST FIRMWARE="$tdvf"
 [[ ! -e "${tmp}/output/sev-bad/manifest.json" && ! -e "${tmp}/output/sev-bad/SHA256SUMS" ]]
-ok "sev: refused guest tools, modules and launch files leave no manifest"
+ok "sev: refused payloads, modules and launch files leave no manifest"
 
-# The tdx family carries the tool and the modules of the TDX guest interface,
-# and packages the firmware and the launch parameters of its measurements.
-printf 'fixture module tdx-guest\n' > "${guest_modules}/kernel/drivers/virt/coco/tdx-guest.ko"
+# The record names the image that the build ran in when the driver of the
+# build passes it, and the image that add-on builder scripts were run on.
+builder_digest="sha256:$(printf '1%.0s' {1..64})"
+base_digest="sha256:$(printf '2%.0s' {1..64})"
+manifest_inputs() {
+  python3 -c 'import json, sys; print(" ".join("{name}|{kind}|{reference}|{digest}".format(**item) for item in json.load(open(sys.argv[1]))["inputs"] if item["name"].startswith("builder-")))' "$1/manifest.json"
+}
+[[ -z "$(manifest_inputs "${tmp}/output/sev-modules")" ]]
+run_sev_image "${tmp}/output/sev-builder" dir "${fixtures}/payload/hello" \
+  BUILDER_IMAGE_REF=ghcr.io/example/teesta/builder-sev-snp:0.1.0 BUILDER_IMAGE_DIGEST="$builder_digest" > "${tmp}/sev-builder.log"
+[[ "$(manifest_inputs "${tmp}/output/sev-builder")" == "builder-image|image|ghcr.io/example/teesta/builder-sev-snp:0.1.0|${builder_digest}" ]]
+run_sev_image "${tmp}/output/sev-builder-base" dir "${fixtures}/payload/hello" \
+  BUILDER_IMAGE_REF=tee-builder-sev-snp:0123456789ab BUILDER_IMAGE_DIGEST="$builder_digest" \
+  BUILDER_BASE_REF=ghcr.io/example/teesta/builder-sev-snp:0.1.0 BUILDER_BASE_DIGEST="$base_digest" > "${tmp}/sev-builder-base.log"
+[[ "$(manifest_inputs "${tmp}/output/sev-builder-base")" == "builder-base|image|ghcr.io/example/teesta/builder-sev-snp:0.1.0|${base_digest} builder-image|image|tee-builder-sev-snp:0123456789ab|${builder_digest}" ]]
+# The builder image does not change the image that is built.
+cmp -s "${tmp}/output/sev-builder/initrd.cpio.gz" "${tmp}/output/sev-builder-base/initrd.cpio.gz"
+ok "sev: the record names the builder image and its base when the build passes them"
+expect_failure sev-builder-no-digest 'the builder image tee-builder-sev-snp:0123456789ab has no SHA-256 digest' \
+  run_sev_image "${tmp}/output/sev-bad-builder" dir "${fixtures}/payload/hello" BUILDER_IMAGE_REF=tee-builder-sev-snp:0123456789ab
+expect_failure sev-builder-bad-digest 'has no SHA-256 digest' \
+  run_sev_image "${tmp}/output/sev-bad-builder" dir "${fixtures}/payload/hello" BUILDER_IMAGE_REF=tee-builder-sev-snp:0123456789ab BUILDER_IMAGE_DIGEST=sha256:present
+expect_failure sev-builder-base-no-digest 'the base of the builder image, ghcr.io/example/base:1, has no SHA-256 digest' \
+  run_sev_image "${tmp}/output/sev-bad-builder" dir "${fixtures}/payload/hello" BUILDER_IMAGE_REF=tee-builder-sev-snp:0123456789ab \
+  BUILDER_IMAGE_DIGEST="$builder_digest" BUILDER_BASE_REF=ghcr.io/example/base:1
+expect_failure sev-builder-base-alone 'the base of a builder image is named, ghcr.io/example/base:1, but not the builder image' \
+  run_sev_image "${tmp}/output/sev-bad-builder" dir "${fixtures}/payload/hello" BUILDER_BASE_REF=ghcr.io/example/base:1 BUILDER_BASE_DIGEST="$base_digest"
+[[ ! -e "${tmp}/output/sev-bad-builder/manifest.json" ]]
+
+# The tdx target carries the modules of the TDX guest interface, and packages the firmware and the launch parameters of its measurements.
 tdx_artifacts="${guest_artifacts},firmware.fd,launch.json"
-run_tdx_tool() {
+run_tdx_image() {
   local output="$1" kind="$2" source="$3"
   shift 3
-  run_guest tdx tdx "$output" "$kind" "$source" "$tdx_artifacts" "$tdx_measurements" FIRMWARE="$tdvf" \
-    GUEST_TOOL="$guest_tool" GUEST_TOOL_REF=teesta-linux-amd64 GUEST_MODULES_DIR="$guest_modules" "$@"
+  run_guest tdx "$output" "$kind" "$source" "$tdx_artifacts" "$tdx_measurements" FIRMWARE="$tdvf" \
+    GUEST_MODULES_DIR="$guest_modules" "$@"
 }
-run_tdx_tool "${tmp}/output/tdx-tool" dir "" > "${tmp}/tdx-tool.log"
-(cd "${tmp}/output/tdx-tool" && sha256sum -c SHA256SUMS >/dev/null)
-initrd_list "${tmp}/output/tdx-tool/initrd.cpio.gz" > "${tmp}/tdx-tool-initrd.list"
-for file in teesta/teesta lib/modules/teesta/tsm.ko lib/modules/teesta/tdx-guest.ko lib/modules/teesta/modules.list; do
-  grep -qx "$file" "${tmp}/tdx-tool-initrd.list"
+run_tdx_image "${tmp}/output/tdx-modules" dir "${fixtures}/payload/hello" > "${tmp}/tdx-modules.log"
+(cd "${tmp}/output/tdx-modules" && sha256sum -c SHA256SUMS >/dev/null)
+initrd_list "${tmp}/output/tdx-modules/initrd.cpio.gz" > "${tmp}/tdx-modules-initrd.list"
+for file in payload/run lib/modules/teesta/tsm.ko lib/modules/teesta/tdx-guest.ko lib/modules/teesta/modules.list; do
+  grep -qx "$file" "${tmp}/tdx-modules-initrd.list"
 done
-if grep -q -e '^payload' -e 'sev-guest' "${tmp}/tdx-tool-initrd.list"; then
-  printf 'the tdx image without a payload carries a payload or the module of another TEE\n' >&2
+if grep -q 'sev-guest' "${tmp}/tdx-modules-initrd.list"; then
+  printf 'the tdx image carries the module of another TEE\n' >&2
   exit 1
 fi
-gzip -dc "${tmp}/output/tdx-tool/initrd.cpio.gz" |
-  (mkdir -p "${tmp}/tdx-tool-initrd" && cd "${tmp}/tdx-tool-initrd" && cpio -i -d --quiet init lib/modules/teesta/modules.list)
-[[ "$(tr '\n' ' ' < "${tmp}/tdx-tool-initrd/lib/modules/teesta/modules.list")" == 'tsm.ko tdx-guest.ko ' ]]
-grep -q '^/teesta/teesta attest evidence --request auto ' "${tmp}/tdx-tool-initrd/init"
-grep -qx 'echo "tee-guest: no payload"' "${tmp}/tdx-tool-initrd/init"
-cmp -s "${tmp}/output/tdx-tool/firmware.fd" "$tdvf"
-python3 - "${tmp}/output/tdx-tool" <<'PYEOF'
+gzip -dc "${tmp}/output/tdx-modules/initrd.cpio.gz" |
+  (mkdir -p "${tmp}/tdx-modules-initrd" && cd "${tmp}/tdx-modules-initrd" && cpio -i -d --quiet init lib/modules/teesta/modules.list)
+[[ "$(tr '\n' ' ' < "${tmp}/tdx-modules-initrd/lib/modules/teesta/modules.list")" == 'tsm.ko tdx-guest.ko ' ]]
+grep -qx '/payload/run' "${tmp}/tdx-modules-initrd/init"
+cmp -s "${tmp}/output/tdx-modules/firmware.fd" "$tdvf"
+python3 - "${tmp}/output/tdx-modules" <<'PYEOF'
 import json
 import pathlib
 import sys
 
 output = pathlib.Path(sys.argv[1])
 manifest = json.loads((output / "manifest.json").read_text())
-assert manifest["payload"] == {"kind": "none", "reference": "none"}, manifest["payload"]
+assert manifest["payload"] == {"kind": "dir", "reference": "hello"}, manifest["payload"]
 names = [item["name"] for item in manifest["inputs"]]
-assert names == ["busybox", "guest-tool", "module-tsm", "module-tdx-guest", "kernel", "firmware"], names
+assert names == ["payload", "busybox", "module-tsm", "module-tdx-guest", "kernel", "firmware"], names
 launch = json.loads((output / "launch.json").read_text())
 assert launch == {
     "version": 1, "tee": "tdx", "firmware": "firmware.fd", "kernel": "vmlinuz", "initrd": "initrd.cpio.gz",
@@ -987,10 +1512,10 @@ assert launch == {
 summed = {line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()}
 assert {"firmware.fd", "launch.json"} <= summed, summed
 PYEOF
-ok "tdx: the guest tool and the TDX modules are packaged; without a payload the image only runs the tool"
+ok "tdx: the TDX modules are packaged with the payload, and the pipeline adds no program of its own"
 
-run_tdx_tool "${tmp}/output/tdx-launch" dir "${fixtures}/payload/hello" TDX_VCPUS=4 TDX_MIN_MEMORY_MIB=4096 > "${tmp}/tdx-launch.log"
-check_output "${tmp}/output/tdx-launch" tdx tdx "$tdx_artifacts" "$tdx_measurements"
+run_tdx_image "${tmp}/output/tdx-launch" dir "${fixtures}/payload/hello" TDX_VCPUS=4 TDX_MIN_MEMORY_MIB=4096 > "${tmp}/tdx-launch.log"
+check_output "${tmp}/output/tdx-launch" tdx "$tdx_artifacts" "$tdx_measurements"
 python3 - "${tmp}/output/tdx-launch/launch.json" <<'PYEOF'
 import json
 import sys
@@ -999,42 +1524,169 @@ launch = json.load(open(sys.argv[1]))
 assert launch["vcpus"] == 4 and launch["minMemoryMiB"] == 4096, launch
 assert "cpuModel" not in launch and "kernelHashes" not in launch, launch
 PYEOF
-run_tdx_tool "${tmp}/output/tdx-tool-again" dir "" > "${tmp}/tdx-tool-again.log"
-cmp -s "${tmp}/output/tdx-tool/initrd.cpio.gz" "${tmp}/output/tdx-tool-again/initrd.cpio.gz"
-cmp -s "${tmp}/output/tdx-tool/launch.json" "${tmp}/output/tdx-tool-again/launch.json"
+run_tdx_image "${tmp}/output/tdx-modules-again" dir "${fixtures}/payload/hello" > "${tmp}/tdx-modules-again.log"
+cmp -s "${tmp}/output/tdx-modules/initrd.cpio.gz" "${tmp}/output/tdx-modules-again/initrd.cpio.gz"
+cmp -s "${tmp}/output/tdx-modules/launch.json" "${tmp}/output/tdx-modules-again/launch.json"
 ok "tdx: firmware and launch.json packaged with the parameters of the measurements"
 
 expect_failure tdx-bad-vcpus 'tdx_vcpus must be a positive number' \
-  run_tdx_tool "${tmp}/output/tdx-bad" dir "" TDX_VCPUS=none
+  run_tdx_image "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" TDX_VCPUS=none
 expect_failure tdx-bad-memory 'tdx_min_memory_mib must be a number of at least 256' \
-  run_tdx_tool "${tmp}/output/tdx-bad" dir "" TDX_MIN_MEMORY_MIB=64
+  run_tdx_image "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" TDX_MIN_MEMORY_MIB=64
 expect_failure tdx-missing-module 'kernel module ccp is not installed' \
-  run_tdx_tool "${tmp}/output/tdx-bad" dir "" GUEST_MODULES=tsm,ccp
+  run_tdx_image "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" GUEST_MODULES=tsm,ccp
 expect_failure tdx-no-firmware-artifact 'no TDVF firmware binary' \
-  run_tdx_tool "${tmp}/output/tdx-bad" dir "" FIRMWARE="${tmp}/no-such-firmware.fd"
+  run_tdx_image "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" FIRMWARE="${tmp}/no-such-firmware.fd"
 expect_failure tdx-launch-without-firmware 'launch.json artifact needs the firmware.fd artifact' \
-  run_guest tdx tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" "${guest_artifacts},launch.json" "$tdx_measurements" FIRMWARE="$tdvf"
+  run_guest tdx "${tmp}/output/tdx-bad" dir "${fixtures}/payload/hello" "${guest_artifacts},launch.json" "$tdx_measurements" FIRMWARE="$tdvf"
 [[ ! -e "${tmp}/output/tdx-bad/manifest.json" && ! -e "${tmp}/output/tdx-bad/SHA256SUMS" ]]
 ok "tdx: refused modules and launch files leave no manifest"
 
-run_guest sev sev-snp "${tmp}/output/sev-offline" dir "${fixtures}/payload/hello" "$guest_artifacts" LAUNCH_DIGEST \
+run_guest sev-snp "${tmp}/output/sev-offline" dir "${fixtures}/payload/hello" "$guest_artifacts" LAUNCH_DIGEST \
   FIRMWARE="$tdvf" PATH="${fake_bin}:$PATH" > "${tmp}/sev-offline.log"
-check_output "${tmp}/output/sev-offline" sev-snp sev "$guest_artifacts" LAUNCH_DIGEST
+check_output "${tmp}/output/sev-offline" sev-snp "$guest_artifacts" LAUNCH_DIGEST
 [[ "$(measurement "${tmp}/output/sev-offline/measurements.json" LAUNCH_DIGEST status)" == not-computed ]]
 [[ "$(measurement "${tmp}/output/sev-offline/measurements.json" LAUNCH_DIGEST reason)" == *'sev-snp-measure is not installed'* ]]
 [[ -z "$(measurement "${tmp}/output/sev-offline/measurements.json" LAUNCH_DIGEST value)" ]]
 ok "sev: without sev-snp-measure the launch digest is not-computed with a reason"
 
-run_guest sev sev-snp "${tmp}/output/sev-no-firmware" dir "${fixtures}/payload/hello" "$guest_artifacts" LAUNCH_DIGEST \
+run_guest sev-snp "${tmp}/output/sev-no-firmware" dir "${fixtures}/payload/hello" "$guest_artifacts" LAUNCH_DIGEST \
   FIRMWARE="${tmp}/no-such-firmware.fd" > "${tmp}/sev-no-firmware.log"
 [[ "$(measurement "${tmp}/output/sev-no-firmware/measurements.json" LAUNCH_DIGEST reason)" == *'no SEV firmware binary'* ]]
 ok "sev: without firmware the launch digest is not-computed with a reason"
 
 expect_failure sev-no-entrypoint 'payload entrypoint /payload/run is missing or not executable' \
-  run_guest sev sev-snp "${tmp}/output/sev-bad" dir "${fixtures}/payload/no-entrypoint" "$guest_artifacts" LAUNCH_DIGEST
+  run_guest sev-snp "${tmp}/output/sev-bad" dir "${fixtures}/payload/no-entrypoint" "$guest_artifacts" LAUNCH_DIGEST
 expect_failure sev-bad-format 'IMAGE_FORMAT must be direct or uki' \
-  run_guest sev sev-snp "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" "$guest_artifacts" LAUNCH_DIGEST \
+  run_guest sev-snp "${tmp}/output/sev-bad" dir "${fixtures}/payload/hello" "$guest_artifacts" LAUNCH_DIGEST \
   IMAGE_FORMAT=qcow2
+
+# --- run-qemu.sh of sev-snp and tdx ------------------------------------------
+
+# The qemu profile of sev-snp and tdx adds run-qemu.sh, which boots the kernel
+# and the initramfs under QEMU outside a TEE. The target file declares the
+# script as an artifact; a build without the profile leaves it out.
+same_files() {
+  local first="$1" second="$2" file
+  shift 2
+  for file in "$@"; do
+    cmp -s "${first}/${file}" "${second}/${file}" || { printf '%s differs with and without the qemu profile\n' "$file" >&2; exit 1; }
+  done
+}
+no_runner() {
+  [[ ! -e "${1}/run-qemu.sh" ]]
+  if grep -q 'run-qemu' "${1}/SHA256SUMS" "${1}/manifest.json"; then
+    printf 'a build without the qemu profile records the runner: %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+# check_kernel_runner DIR TARGET MEMORY VCPUS CMDLINE: the runner boots the
+# kernel and the initramfs of the output with plain QEMU, and nothing else.
+check_kernel_runner() {
+  local output="$1" target="$2" memory="$3" vcpus="$4" cmdline="$5" runner args label value
+  runner="${output}/run-qemu.sh"
+  label="runner-${target}"
+  args="${tmp}/${label}.args"
+  for value in "target='${target}'" "mode='kernel'" "memory='${memory}'" "vcpus='${vcpus}'" "kernel='vmlinuz'" \
+    "initrd='initrd.cpio.gz'" "disk=''" "firmware=''"; do
+    grep -qx -F -- "$value" "$runner"
+  done
+  check_runner "$output" "$target" '' vmlinuz
+
+  FAKE_QEMU_ARGS="$args" run_runner "${label}-boot" bash "$runner"
+  [[ "$runner_status" == 0 ]]
+  [[ "$(<"${tmp}/${label}-boot.out")" == "Booting ${target} under QEMU, outside a TEE: nothing is measured" ]]
+  grep -qx -F -- "${target}: booting vmlinuz and initrd.cpio.gz (${memory} MiB, ${vcpus} vCPU, ${runner_accelerator})" "${tmp}/${label}-boot.err"
+  # One argument on each line: the command line of the build is one of them.
+  printf '%s\n' -machine q35 -accel "$runner_accel" -cpu max -m "$memory" -smp "$vcpus" \
+    -kernel "${output}/vmlinuz" -initrd "${output}/initrd.cpio.gz" -append "$cmdline" \
+    -net none -nographic -monitor none -serial stdio -no-reboot > "${args}.expected"
+  cmp -s "$args" "${args}.expected" || { diff "${args}.expected" "$args" >&2; exit 1; }
+  if grep -q -e 'sev-snp-guest' -e 'tdx-guest' -e 'nitro' -e 'confidential-guest-support' -e 'memory-encryption' -e '-object' \
+    -e 'firmware.fd' -e '-bios' -e 'pflash' -e '-drive' "$args"; then
+    printf 'run-qemu.sh of %s asks QEMU for a confidential guest or boots the firmware\n' "$target" >&2
+    exit 1
+  fi
+  ok "${target} run-qemu.sh: boots the kernel and the initramfs with the command line of the build, with ${runner_accel} and no confidential guest"
+
+  FAKE_QEMU_ARGS="$args" run_runner "${label}-options" bash "$runner" \
+    --memory 4096 --timeout 30 --qemu "${qemu_bin}/qemu-system-x86_64" -- -d guest_errors
+  [[ "$runner_status" == 0 ]]
+  [[ "$(tr '\n' ' ' < "$args")" == *" -m 4096 -smp ${vcpus} "*" -serial stdio -no-reboot -d guest_errors " ]]
+  FAKE_QEMU_ARGS="$args" FAKE_QEMU_SLEEP=60 run_runner "${label}-timeout" bash "$runner" --timeout 1
+  [[ "$runner_status" == 1 ]]
+  grep -q -F -- 'the guest did not power off within 1 seconds' "${tmp}/${label}-timeout.err"
+  FAKE_QEMU_VERSION=2.8.1 run_runner "${label}-old-qemu" bash "$runner"
+  [[ "$runner_status" == 1 ]]
+  grep -q -F -- 'is QEMU 2.8: the boot needs 2.9 or later' "${tmp}/${label}-old-qemu.err"
+  # The QEMU of the base image of the builders is new enough.
+  FAKE_QEMU_ARGS="$args" FAKE_QEMU_VERSION=8.2.2 run_runner "${label}-qemu-8" bash "$runner"
+  [[ "$runner_status" == 0 ]]
+  ok "${target} run-qemu.sh: --memory, --qemu and the arguments after --; exit status 1 after the timeout and for a QEMU that is too old"
+
+  # bash, QEMU and the tools of every system are enough; the check against
+  # SHA256SUMS needs sha256sum and is left out, with a message, without it.
+  FAKE_QEMU_ARGS="$args" run_runner "${label}-bare" env PATH="${qemu_bin}:${runner_tools}" bash "$runner"
+  [[ "$runner_status" == 0 ]]
+  grep -q -F -- 'sha256sum is not installed: the files are not checked against SHA256SUMS' "${tmp}/${label}-bare.err"
+  cmp -s "$args" "${args}.expected"
+  ok "${target} run-qemu.sh: needs bash and QEMU only, and says when it cannot check the files"
+}
+
+sev_profile_artifacts="${sev_artifacts},run-qemu.sh"
+sev_cmdline="console=ttyS0 rdinit=/init note='two words' a&b"
+run_sev_qemu() {
+  local output="$1"
+  shift
+  run_guest sev-snp "$output" dir "${fixtures}/payload/hello" "$sev_profile_artifacts" LAUNCH_DIGEST \
+    FIRMWARE="$tdvf" GUEST_MODULES_DIR="$guest_modules" SEV_VCPUS=2 KERNEL_CMDLINE="$sev_cmdline" "$@"
+}
+run_sev_qemu "${tmp}/output/sev-qemu" PROFILES=qemu > "${tmp}/sev-qemu.log"
+check_output "${tmp}/output/sev-qemu" sev-snp "$sev_profile_artifacts" LAUNCH_DIGEST
+run_sev_qemu "${tmp}/output/sev-plain" > "${tmp}/sev-plain.log"
+check_output "${tmp}/output/sev-plain" sev-snp "$sev_artifacts" LAUNCH_DIGEST
+no_runner "${tmp}/output/sev-plain"
+same_files "${tmp}/output/sev-qemu" "${tmp}/output/sev-plain" vmlinuz initrd.cpio.gz cmdline.txt firmware.fd launch.json measurements.json
+[[ "$(measurement "${tmp}/output/sev-qemu/measurements.json" LAUNCH_DIGEST status)" == computed ]]
+ok "sev: run-qemu.sh with the qemu profile and not without it; the image, the launch files and the measurements are the same"
+# A build without the profile leaves no runner of an earlier build behind.
+run_sev_qemu "${tmp}/output/sev-qemu-then-plain" PROFILES=qemu > "${tmp}/sev-qemu-then-plain.log"
+[[ -x "${tmp}/output/sev-qemu-then-plain/run-qemu.sh" ]]
+run_sev_qemu "${tmp}/output/sev-qemu-then-plain" > "${tmp}/sev-qemu-then-plain.log"
+no_runner "${tmp}/output/sev-qemu-then-plain"
+ok "sev: a build without the qemu profile removes the runner of an earlier build"
+check_kernel_runner "${tmp}/output/sev-qemu" sev-snp 1024 2 "$sev_cmdline"
+expect_failure sev-unknown-profile 'the sev-snp target has the profile qemu, got: imx95' \
+  run_sev_qemu "${tmp}/output/sev-bad-profile" PROFILES=imx95
+expect_failure sev-runner-not-declared 'the qemu profile needs the run-qemu.sh artifact' \
+  run_sev_image "${tmp}/output/sev-bad-profile" dir "${fixtures}/payload/hello" PROFILES=qemu
+expect_failure sev-runner-file-not-declared 'the qemu profile needs the initrd.cpio.gz artifact' \
+  run_guest sev-snp "${tmp}/output/sev-bad-profile" dir "${fixtures}/payload/hello" vmlinuz,cmdline.txt,run-qemu.sh LAUNCH_DIGEST \
+  FIRMWARE="$tdvf" PROFILES=qemu
+[[ ! -e "${tmp}/output/sev-bad-profile/manifest.json" && ! -e "${tmp}/output/sev-bad-profile/SHA256SUMS" ]]
+ok "sev: a refused profile leaves no manifest"
+
+tdx_profile_artifacts="${tdx_artifacts},run-qemu.sh"
+run_tdx_qemu() {
+  local output="$1"
+  shift
+  run_guest tdx "$output" dir "${fixtures}/payload/hello" "$tdx_profile_artifacts" "$tdx_measurements" \
+    FIRMWARE="$tdvf" GUEST_MODULES_DIR="$guest_modules" TDX_VCPUS=4 TDX_MIN_MEMORY_MIB=4096 "$@"
+}
+run_tdx_qemu "${tmp}/output/tdx-qemu" PROFILES=qemu > "${tmp}/tdx-qemu.log"
+check_output "${tmp}/output/tdx-qemu" tdx "$tdx_profile_artifacts" "$tdx_measurements"
+run_tdx_qemu "${tmp}/output/tdx-plain" > "${tmp}/tdx-plain.log"
+check_output "${tmp}/output/tdx-plain" tdx "$tdx_artifacts" "$tdx_measurements"
+no_runner "${tmp}/output/tdx-plain"
+same_files "${tmp}/output/tdx-qemu" "${tmp}/output/tdx-plain" vmlinuz initrd.cpio.gz cmdline.txt firmware.fd launch.json measurements.json
+[[ "$(measurement "${tmp}/output/tdx-qemu/measurements.json" MRTD status)" == computed ]]
+ok "tdx: run-qemu.sh with the qemu profile and not without it; the image, the launch files and the measurements are the same"
+# The memory and the vCPUs of the runner are those of the launch parameters.
+check_kernel_runner "${tmp}/output/tdx-qemu" tdx 4096 4 'console=ttyS0 rdinit=/init'
+expect_failure tdx-unknown-profile 'the tdx target has the profile qemu, got: qemu,imx95' \
+  run_tdx_qemu "${tmp}/output/tdx-bad-profile" PROFILES=qemu,imx95
+[[ ! -e "${tmp}/output/tdx-bad-profile/manifest.json" ]]
 
 # --- cvm --------------------------------------------------------------------
 
@@ -1044,28 +1696,35 @@ import pathlib
 import re
 import sys
 
-family = pathlib.Path(sys.argv[1]) / "extensions/cvm"
-profiles = json.loads((family / "profiles.json").read_text())
-target = (family / "targets/cvm.pkrvars.hcl").read_text()
-services = re.search(r'^\s*services\s*=\s*"([^"]*)"', target, re.M).group(1).split(",")
-assert services == list(profiles), (services, list(profiles))
+directory = pathlib.Path(sys.argv[1]) / "extensions/cvm"
+profiles = json.loads((directory / "profiles.json").read_text())
+target = (directory / "target.pkrvars.hcl").read_text()
+declared_profiles = re.search(r'^profiles\s*=\s*"([^"]*)"', target, re.M).group(1).split(",")
+assert declared_profiles == list(profiles), (declared_profiles, list(profiles))
+assert not re.search(r"^profile_selection\s*=", target, re.M), "every profile is built unless a build selects some"
+# The qemu profile is no service: it adds the runner, and has no measurements
+# and nothing that describes a service.
+assert profiles["qemu"] == {"service": False, "artifact": "run-qemu.sh"}, profiles["qemu"]
+services = {name: profile for name, profile in profiles.items() if profile.get("service", True)}
+assert list(services) == ["aws-ec2", "aws-snp", "gcp-tdx", "gcp-snp", "azure-snp", "azure-tdx"], list(services)
 declared = re.findall(r'"([^"]+)"', re.search(r"^measurements\s*=\s*\[(.*?)\]", target, re.M | re.S).group(1))
-expected = [f"{name}.{register}" for name, profile in profiles.items() for register in profile["measurements"]]
+expected = [f"{name}.{register}" for name, profile in services.items() for register in profile["measurements"]]
 assert declared == expected, (declared, expected)
 artifacts = re.findall(r'"([^"]+)"', re.search(r"^artifacts\s*=\s*\[(.*?)\]", target, re.M).group(1))
 for name, profile in profiles.items():
+    assert profile["artifact"] in artifacts, f"{name}: {profile['artifact']} is not an artifact of the target"
+for name, profile in services.items():
     assert profile["imageLink"] in ("measured", "via-vtpm", "none"), name
     assert profile["evidence"] and profile["dependsOn"] and profile["register"] and profile["instance"]["requires"], name
-    assert profile["artifact"] in artifacts, f"{name}: {profile['artifact']} is not an artifact of the target"
 # A service whose evidence covers the firmware of its provider only claims no image link.
-assert {name for name, profile in profiles.items() if profile["imageLink"] == "none"} == {"aws-snp", "gcp-snp", "gcp-tdx"}
+assert {name for name, profile in services.items() if profile["imageLink"] == "none"} == {"aws-snp", "gcp-snp", "gcp-tdx"}
 PYEOF
-ok "cvm: the target declares the services, artifacts and measurements of its profiles"
+ok "cvm: the target declares the profiles, artifacts and measurements of its services, and the qemu profile as no service"
 
 # The disk tools and ukify are stand-ins here: the stand-in disk holds the
 # image at its start. The real layout is checked where the real tools are.
-cvm_services=aws-ec2,aws-snp,gcp-tdx,gcp-snp,azure-snp,azure-tdx
-cvm_artifacts=disk.raw,disk.vhd,disk.raw.tar.gz,guest.efi,vmlinuz,initrd.cpio.gz,cmdline.txt,firmware.fd,launch.json,services.json
+cvm_profiles=aws-ec2,aws-snp,gcp-tdx,gcp-snp,azure-snp,azure-tdx,qemu
+cvm_artifacts=disk.raw,disk.vhd,disk.raw.tar.gz,guest.efi,vmlinuz,initrd.cpio.gz,cmdline.txt,firmware.fd,launch.json,services.json,run-qemu.sh
 cvm_measurements=aws-ec2.PCR4,aws-ec2.PCR12,aws-snp.MEASUREMENT,gcp-tdx.MRTD,gcp-tdx.RTMR1,gcp-tdx.RTMR2,gcp-snp.MEASUREMENT,azure-snp.PCR11,azure-snp.PARAVISOR,azure-tdx.PCR11,azure-tdx.PARAVISOR
 for module in nvme-core nvme hv_vmbus hv_storvsc; do
   printf 'fixture module %s\n' "$module" > "${guest_modules}/kernel/drivers/${module}.ko"
@@ -1073,14 +1732,14 @@ done
 run_cvm() {
   local output="$1"
   shift
-  run_guest cvm cvm "$output" dir "${fixtures}/payload/hello" "$cvm_artifacts" "$cvm_measurements" \
-    PATH="${fixtures}/cvm/bin:${fixtures}/bin:$PATH" SERVICES="$cvm_services" FIRMWARE="$tdvf" SYSTEMD_MEASURE="${tmp}/no-systemd-measure" \
-    GUEST_TOOL="$guest_tool" GUEST_TOOL_REF=teesta-linux-amd64 GUEST_MODULES_DIR="$guest_modules" \
-    GUEST_MODULES=tsm,sev-guest,tdx-guest,nvme-core,nvme,hv_vmbus,hv_storvsc REQUEST_WAIT=10s "$@"
+  run_guest cvm "$output" dir "${fixtures}/payload/hello" "$cvm_artifacts" "$cvm_measurements" \
+    PATH="${fixtures}/cvm/bin:${fixtures}/bin:$PATH" PROFILES="$cvm_profiles" FIRMWARE="$tdvf" SYSTEMD_MEASURE="${tmp}/no-systemd-measure" \
+    GUEST_MODULES_DIR="$guest_modules" \
+    GUEST_MODULES=tsm,sev-guest,tdx-guest,nvme-core,nvme,hv_vmbus,hv_storvsc "$@"
 }
 
 run_cvm "${tmp}/output/cvm" > "${tmp}/cvm.log"
-check_output "${tmp}/output/cvm" cvm cvm "$cvm_artifacts" "$cvm_measurements"
+check_output "${tmp}/output/cvm" cvm "$cvm_artifacts" "$cvm_measurements"
 python3 - "${tmp}/output/cvm" "$images_dir" "$tdvf" <<'PYEOF'
 import gzip
 import hashlib
@@ -1131,7 +1790,9 @@ with gzip.open(output / "disk.raw.tar.gz") as stream:
 profiles = json.loads((root / "extensions/cvm/profiles.json").read_text())
 services = json.loads((output / "services.json").read_text())
 assert services["version"] == 1 and services["disk"] == "disk.raw" and services["uki"] == "guest.efi"
-assert list(services["services"]) == sorted(profiles), list(services["services"])
+# Every service has an entry, and the qemu profile, which is no service, has none.
+assert list(services["services"]) == sorted(name for name in profiles if name != "qemu"), list(services["services"])
+assert len(services["services"]) == 6 and "qemu" not in json.dumps(services), services
 measurements = json.loads((output / "measurements.json").read_text())["measurements"]
 names = []
 for name, service in services["services"].items():
@@ -1158,12 +1819,15 @@ assert json.loads((output / "launch.json").read_text()) == {
 }
 assert (output / "firmware.fd").read_bytes() == firmware.read_bytes()
 summed = {line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()}
-assert {"disk.raw", "disk.vhd", "disk.raw.tar.gz", "services.json", "launch.json", "firmware.fd"} <= summed, summed
+assert {"disk.raw", "disk.vhd", "disk.raw.tar.gz", "services.json", "launch.json", "firmware.fd", "run-qemu.sh"} <= summed, summed
 PYEOF
-gzip -dc "${tmp}/output/cvm/initrd.cpio.gz" | (mkdir -p "${tmp}/cvm-initrd" && cd "${tmp}/cvm-initrd" && cpio -i -d --quiet init teesta/teesta lib/modules/teesta/modules.list)
-cmp -s "${tmp}/cvm-initrd/teesta/teesta" "$guest_tool"
+gzip -dc "${tmp}/output/cvm/initrd.cpio.gz" | (mkdir -p "${tmp}/cvm-initrd" && cd "${tmp}/cvm-initrd" && cpio -i -d --quiet init lib/modules/teesta/modules.list)
 [[ "$(tr '\n' ' ' < "${tmp}/cvm-initrd/lib/modules/teesta/modules.list")" == 'tsm.ko sev-guest.ko tdx-guest.ko nvme-core.ko nvme.ko hv_vmbus.ko hv_storvsc.ko ' ]]
-grep -qxF '/teesta/teesta attest evidence --request auto --wait 10s || echo "tee-guest: evidence collection failed with $?"' "${tmp}/cvm-initrd/init"
+grep -qx '/payload/run' "${tmp}/cvm-initrd/init"
+if grep -q -e 'teesta/teesta' -e 'attest' "${tmp}/cvm-initrd/init"; then
+  printf '/init of the disk image runs something that is not the payload\n' >&2
+  exit 1
+fi
 ok "cvm: one disk, a fixed VHD and an oldgnu tar of it, services.json and the measurements of every service"
 
 run_cvm "${tmp}/output/cvm-again" > "${tmp}/cvm-again.log"
@@ -1174,9 +1838,11 @@ ok "cvm: the same inputs give the same disk and the same formats, byte for byte"
 
 # One service: only its disk format, its profile and its measurements, by
 # the tool that defines them.
-run_cvm "${tmp}/output/cvm-aws" SERVICES=aws-ec2 PATH="${fixtures}/cvm/tools:${fixtures}/cvm/bin:${fixtures}/bin:$PATH" > "${tmp}/cvm-aws.log"
-check_output "${tmp}/output/cvm-aws" cvm cvm disk.raw,guest.efi,vmlinuz,initrd.cpio.gz,cmdline.txt,firmware.fd,launch.json,services.json aws-ec2.PCR4,aws-ec2.PCR12
+run_cvm "${tmp}/output/cvm-aws" PROFILES=aws-ec2 PATH="${fixtures}/cvm/tools:${fixtures}/cvm/bin:${fixtures}/bin:$PATH" > "${tmp}/cvm-aws.log"
+check_output "${tmp}/output/cvm-aws" cvm disk.raw,guest.efi,vmlinuz,initrd.cpio.gz,cmdline.txt,firmware.fd,launch.json,services.json aws-ec2.PCR4,aws-ec2.PCR12
 [[ ! -e "${tmp}/output/cvm-aws/disk.vhd" && ! -e "${tmp}/output/cvm-aws/disk.raw.tar.gz" ]]
+# A build that names services has no runner: the qemu profile is not among them.
+no_runner "${tmp}/output/cvm-aws"
 cmp -s "${tmp}/output/cvm/disk.raw" "${tmp}/output/cvm-aws/disk.raw"
 python3 - "${tmp}/output/cvm-aws" <<'PYEOF'
 import hashlib
@@ -1199,7 +1865,7 @@ assert not {"disk.vhd", "disk.raw.tar.gz"} & summed, summed
 PYEOF
 ok "cvm: a build for one service has its format, profile and measurements only"
 
-run_cvm "${tmp}/output/cvm-tool-fails" SERVICES=aws-ec2 FIXTURE_PCR_COMPUTE_FAILS=1 \
+run_cvm "${tmp}/output/cvm-tool-fails" PROFILES=aws-ec2 FIXTURE_PCR_COMPUTE_FAILS=1 \
   PATH="${fixtures}/cvm/tools:${fixtures}/cvm/bin:${fixtures}/bin:$PATH" > "${tmp}/cvm-tool-fails.log"
 [[ "$(measurement "${tmp}/output/cvm-tool-fails/measurements.json" aws-ec2.PCR4 status)" == not-computed ]]
 [[ "$(measurement "${tmp}/output/cvm-tool-fails/measurements.json" aws-ec2.PCR4 reason)" == *'nitro-tpm-pcr-compute failed: fixture failure'* ]]
@@ -1211,664 +1877,139 @@ if command -v sgdisk >/dev/null 2>&1 && command -v mkfs.vfat >/dev/null 2>&1 &&
   command -v mmd >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
   mkdir -p "${tmp}/cvm-ukify"
   cp "${fixtures}/cvm/bin/ukify" "${tmp}/cvm-ukify/ukify"
-  run_cvm "${tmp}/output/cvm-real-disk" SERVICES=aws-ec2 PATH="${tmp}/cvm-ukify:${fixtures}/bin:$PATH" > "${tmp}/cvm-real-disk.log"
+  run_cvm "${tmp}/output/cvm-real-disk" PROFILES=aws-ec2 PATH="${tmp}/cvm-ukify:${fixtures}/bin:$PATH" > "${tmp}/cvm-real-disk.log"
   python3 "${images_dir}/tests/check-disk.py" "${tmp}/output/cvm-real-disk/disk.raw" "${tmp}/output/cvm-real-disk/guest.efi" > /dev/null
-  run_cvm "${tmp}/output/cvm-real-disk-again" SERVICES=aws-ec2 PATH="${tmp}/cvm-ukify:${fixtures}/bin:$PATH" > "${tmp}/cvm-real-disk-again.log"
+  run_cvm "${tmp}/output/cvm-real-disk-again" PROFILES=aws-ec2 PATH="${tmp}/cvm-ukify:${fixtures}/bin:$PATH" > "${tmp}/cvm-real-disk-again.log"
   cmp -s "${tmp}/output/cvm-real-disk/disk.raw" "${tmp}/output/cvm-real-disk-again/disk.raw"
   ok "cvm: sgdisk, mkfs.vfat and mtools write a reproducible GPT disk with EFI/BOOT/BOOTX64.EFI"
 else
   printf '# cvm: the disk layout was not checked here: sgdisk, mkfs.vfat and mtools are not all installed\n'
 fi
 
-expect_failure cvm-unknown-service "unknown service 'nope'" run_cvm "${tmp}/output/cvm-bad" SERVICES=aws-ec2,nope
-expect_failure cvm-no-service 'required environment variable SERVICES is not set' run_cvm "${tmp}/output/cvm-bad" SERVICES=
+expect_failure cvm-unknown-profile "unknown profile 'nope'" run_cvm "${tmp}/output/cvm-bad" PROFILES=aws-ec2,nope
+expect_failure cvm-no-service 'no profile is selected; set profiles to at least one service' run_cvm "${tmp}/output/cvm-bad" PROFILES=
 expect_failure cvm-bad-disk-size 'disk_size_mib must be a multiple of 1024' run_cvm "${tmp}/output/cvm-bad" DISK_SIZE_MIB=100
-expect_failure cvm-bad-request-wait 'request_wait must be a number of seconds' run_cvm "${tmp}/output/cvm-bad" REQUEST_WAIT=soon
 [[ ! -e "${tmp}/output/cvm-bad/manifest.json" && ! -e "${tmp}/output/cvm-bad/SHA256SUMS" ]]
 ok "cvm: refused builds leave no manifest"
 
-# --- cloud scripts ------------------------------------------------------------
+# The qemu profile is no service: it adds run-qemu.sh, which boots the disk
+# through the firmware of the output under QEMU outside a TEE.
+cvm_service_artifacts="${cvm_artifacts%,run-qemu.sh}"
+run_cvm "${tmp}/output/cvm-services" PROFILES="${cvm_profiles%,qemu}" > "${tmp}/cvm-services.log"
+check_output "${tmp}/output/cvm-services" cvm "$cvm_service_artifacts" "$cvm_measurements"
+no_runner "${tmp}/output/cvm-services"
+# shellcheck disable=SC2086 # the names of the artifacts are words
+same_files "${tmp}/output/cvm" "${tmp}/output/cvm-services" ${cvm_service_artifacts//,/ } measurements.json
+ok "cvm: run-qemu.sh with every profile and not with the services alone; the disk, its formats, services.json and the measurements are the same"
 
-# The guard rails of scripts/cloud, with stand-ins for everything that would
-# reach a provider.
-cloud_output="${tmp}/cloud-output"
-mkdir -p "$cloud_output"
-cp "${tmp}/output/cvm/services.json" "$cloud_output/"
-printf 'fixture disk\n' > "${cloud_output}/disk.raw"
-(cd "$cloud_output" && sha256sum disk.raw services.json > SHA256SUMS)
-cloud() {
-  (
-    set -euo pipefail
-    # shellcheck source=scripts/cloud/common.sh
-    source "${images_dir}/scripts/cloud/common.sh"
-    "$@"
-  )
-}
-
-expect_failure cloud-no-account 'no aws account: name the profile, project or subscription explicitly' cloud cloud_confirm aws "" us-east-2
-expect_failure cloud-no-region 'no aws region: name it explicitly' cloud cloud_confirm aws lab ""
-expect_failure cloud-not-confirmed 'set TEESTA_CLOUD_CONFIRM=aws:lab:us-east-2 to go ahead' cloud cloud_confirm aws lab us-east-2
-expect_failure cloud-other-confirmation 'set TEESTA_CLOUD_CONFIRM=aws:lab:us-east-2 to go ahead' \
-  env TEESTA_CLOUD_CONFIRM=aws:lab:eu-west-1 bash -c "source '${images_dir}/scripts/cloud/common.sh'; cloud_confirm aws lab us-east-2"
-TEESTA_CLOUD_CONFIRM=aws:lab:us-east-2 cloud cloud_confirm aws lab us-east-2
-ok "cloud: a run needs an account, a region and a confirmation that names both"
-
-cloud_show_service() {
-  cloud_load_service "$@"
-  printf '%s|%s|%s|%s|%s|%s|%s\n' "$SERVICE_NAME" "$SERVICE_EVIDENCE" "$SERVICE_IMAGE_LINK" "$SERVICE_ARTIFACT" "$SERVICE_FORMAT" \
-    "$(cloud_service_field "$SERVICE_REGISTER" bootMode)" "$(cloud_service_field "$SERVICE_INSTANCE" requires)"
-}
-[[ "$(cloud cloud_show_service "$cloud_output" aws-ec2 aws)" == 'aws-ec2|nitrotpm|measured|disk.raw|raw|uefi|NitroTPM' ]]
-expect_failure cloud-artifact-not-built 'the disk artifact disk.raw.tar.gz of service gcp-tdx is not listed in SHA256SUMS' cloud cloud_show_service "$cloud_output" gcp-tdx gcp
-expect_failure cloud-other-provider 'service aws-ec2 is a service of aws, not of gcp' cloud cloud_show_service "$cloud_output" aws-ec2 gcp
-expect_failure cloud-unknown-service "the output has no service 'nope'" cloud cloud_show_service "$cloud_output" nope aws
-expect_failure cloud-no-profiles 'is not an output directory with service profiles' cloud cloud_show_service "${tmp}/output/tdx" aws-ec2 aws
-printf 'another disk\n' > "${cloud_output}/disk.raw"
-expect_failure cloud-modified-output 'does not match its SHA256SUMS; nothing is uploaded from it' cloud cloud_show_service "$cloud_output" aws-ec2 aws
-ok "cloud: only a service of an output that matches its checksums is used"
-
-cloud_teardown_run() {
-  cloud_delete_instance() { printf 'delete instance %s\n' "$1"; }
-  cloud_delete_image() { printf 'delete image %s\n' "$1"; [[ -z "${IMAGE_IN_USE:-}" ]]; }
-  cloud_delete_snapshot() { printf 'delete snapshot %s\n' "$1"; }
-  if [[ -n "${RESUME:-}" ]]; then
-    cloud_run_resume "$RESUME"
-  else
-    cloud_run_start aws
-    cloud_created snapshot snap-1
-    cloud_created image ami-1
-    cloud_created instance i-1
-    printf '%s\n' "$CLOUD_STATE" > "${tmp}/cloud-state-path"
-  fi
-  cloud_teardown
-}
-# The last resource goes first. One that cannot be removed stays on record,
-# and the teardown says so and fails.
-if TEESTA_CLOUD_STATE_DIR="${tmp}/cloud-state" IMAGE_IN_USE=1 cloud cloud_teardown_run > "${tmp}/cloud-teardown.out" 2> "${tmp}/cloud-teardown.err"; then
-  printf 'a teardown that left a resource behind succeeded\n' >&2
-  exit 1
-fi
-[[ "$(tr '\n' ' ' < "${tmp}/cloud-teardown.out")" == 'delete instance i-1 delete image ami-1 delete snapshot snap-1 ' ]]
-cloud_state="$(<"${tmp}/cloud-state-path")"
-[[ "$(<"$cloud_state")" == $'image\tami-1' ]]
-grep -q 'NOT removed: image ami-1' "${tmp}/cloud-teardown.err"
-grep -q "resources remain; they are listed in ${cloud_state}" "${tmp}/cloud-teardown.err"
-[[ "$(basename "$cloud_state")" =~ ^teesta-[0-9]{8}t[0-9]{6}-[0-9a-f]{8}\.aws\.resources$ ]]
-RESUME="$cloud_state" cloud cloud_teardown_run > "${tmp}/cloud-teardown-again.out" 2> "${tmp}/cloud-teardown-again.err"
-[[ "$(<"${tmp}/cloud-teardown-again.out")" == 'delete image ami-1' && ! -e "$cloud_state" ]]
-grep -q 'everything that run teesta-.* created was removed' "${tmp}/cloud-teardown-again.err"
-expect_failure cloud-bad-record 'invalid resource record' cloud bash -c "source '${images_dir}/scripts/cloud/common.sh'; CLOUD_STATE='${tmp}/x'; cloud_created 'rm -rf' x"
-ok "cloud: the teardown removes what a run created in reverse order and keeps a record of what remains"
-
-cloud_fetch_console() {
-  local calls
-  calls="$(($(cat "${tmp}/cloud-fetch-calls" 2>/dev/null || echo 0) + 1))"
-  printf '%s\n' "$calls" > "${tmp}/cloud-fetch-calls"
-  printf 'boot messages\n-----BEGIN TEESTA EVIDENCE-----\nAAAA\n'
-  ((calls < 3)) || printf -- '-----END TEESTA EVIDENCE-----\n'
-}
-TEESTA_CLOUD_POLL_SECONDS=0 cloud cloud_wait_for_evidence cloud_fetch_console "${tmp}/cloud-console.log" 5 2> /dev/null
-[[ "$(<"${tmp}/cloud-fetch-calls")" == 3 ]]
-grep -q -- '-----END TEESTA EVIDENCE-----' "${tmp}/cloud-console.log"
-cloud_fetch_nothing() { printf 'boot messages\n'; }
-if TEESTA_CLOUD_POLL_SECONDS=1 cloud cloud_wait_for_evidence cloud_fetch_nothing "${tmp}/cloud-silent.log" 1 2> "${tmp}/cloud-silent.err"; then
-  printf 'a console without evidence was accepted\n' >&2
-  exit 1
-fi
-grep -q 'no evidence on the console after 1 seconds' "${tmp}/cloud-silent.err"
-[[ "$(<"${tmp}/cloud-silent.log")" == 'boot messages' ]]
-mkdir -p "${tmp}/cloud-bin" "${tmp}/cloud-empty-bin"
-printf '#!/bin/sh\necho "aws from PATH: $*"\n' > "${tmp}/cloud-bin/aws"
-chmod +x "${tmp}/cloud-bin/aws"
-[[ "$(PATH="${tmp}/cloud-bin:$PATH" cloud cloud_cli aws example/aws-cli:1 ec2 describe-images)" == 'aws from PATH: ec2 describe-images' ]]
-for tool in bash env; do ln -s "$(command -v "$tool")" "${tmp}/cloud-empty-bin/${tool}"; done
-expect_failure cloud-no-client 'aws is not installed, and neither is Docker to run it from example/aws-cli:1' \
-  env PATH="${tmp}/cloud-empty-bin" bash -c "source '${images_dir}/scripts/cloud/common.sh'; cloud_cli aws example/aws-cli:1 ec2 describe-images"
-ok "cloud: the console is polled until it holds evidence, and a provider client comes from PATH"
-
-# --- cloud scripts: AWS ---------------------------------------------------------
-
-# scripts/cloud/aws.sh against a stand-in for the AWS client: which calls it
-# makes, with which parameters, and that it removes what it created.
-aws_output="${tmp}/aws-output"
-mkdir -p "$aws_output" "${tmp}/aws"
-cp "${tmp}/output/cvm/services.json" "$aws_output/"
-# Three 512 KiB blocks: data, zeros, data that ends inside the block.
-{ head -c 524288 /dev/urandom; head -c 524288 /dev/zero; head -c 1000 /dev/urandom; } > "${aws_output}/disk.raw"
-(cd "$aws_output" && sha256sum disk.raw services.json > SHA256SUMS)
-# A request disk as `teesta attest request` writes it, and a stand-in for the
-# teesta binary that goes to the parent instance of an enclave.
-python3 - "${tmp}/aws/request.img" <<'PYEOF'
+cvm_qemu_artifacts=disk.raw,guest.efi,vmlinuz,initrd.cpio.gz,cmdline.txt,firmware.fd,launch.json,services.json,run-qemu.sh
+run_cvm "${tmp}/output/cvm-qemu" PROFILES=qemu > "${tmp}/cvm-qemu.log"
+check_output "${tmp}/output/cvm-qemu" cvm "$cvm_qemu_artifacts" ''
+[[ ! -e "${tmp}/output/cvm-qemu/disk.vhd" && ! -e "${tmp}/output/cvm-qemu/disk.raw.tar.gz" ]]
+same_files "${tmp}/output/cvm" "${tmp}/output/cvm-qemu" disk.raw guest.efi vmlinuz initrd.cpio.gz cmdline.txt firmware.fd launch.json run-qemu.sh
+python3 - "${tmp}/output/cvm-qemu" <<'PYEOF'
 import json
-import struct
+import pathlib
 import sys
 
-body = json.dumps({"nonce": "ab" * 32, "tee": "nitrotpm"}).encode()
-open(sys.argv[1], "wb").write((b"TEESTA-REQUEST-1\n" + struct.pack(">I", len(body)) + body).ljust(65536, b"\0"))
+output = pathlib.Path(sys.argv[1])
+assert json.loads((output / "services.json").read_text()) == {
+    "version": 1, "disk": "disk.raw", "uki": "guest.efi", "services": {},
+}
+assert json.loads((output / "measurements.json").read_text()) == {"target": "cvm", "measurements": {}}
+summed = {line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()}
+assert not {"disk.vhd", "disk.raw.tar.gz"} & summed, summed
 PYEOF
-teesta_bin="${tmp}/aws/teesta"
-printf '#!/bin/sh\necho stand-in\n' > "$teesta_bin"
-chmod +x "$teesta_bin"
-printf 'boot messages\n-----BEGIN TEESTA EVIDENCE-----\nAAAA\n-----END TEESTA EVIDENCE-----\n' > "${tmp}/aws/console-with-evidence"
+ok "cvm: the qemu profile alone gives the disk, the firmware and run-qemu.sh, with no service, no measurement and no other disk format"
 
-# run_aws NAME COMMAND...: a run of aws.sh in its own state directory.
-run_aws() {
-  local name="$1"
-  shift
-  mkdir -p "${tmp}/aws/${name}"
-  : > "${tmp}/aws/${name}/calls"
-  PATH="${fixtures}/bin:$PATH" AWS_PROFILE=lab AWS_REGION=us-east-2 \
-    TEESTA_CLOUD_CONFIRM="${AWS_CONFIRM-aws:lab:us-east-2}" TEESTA_CLOUD_STATE_DIR="${tmp}/aws/${name}/state" \
-    TEESTA_CLOUD_POLL_SECONDS=0 TEESTA_CLOUD_TIMEOUT="${AWS_TIMEOUT:-0}" \
-    FAKE_AWS_LOG="${tmp}/aws/${name}/calls" FAKE_AWS_DIR="${tmp}/aws/${name}" \
-    FAKE_AWS_CONSOLE="${AWS_CONSOLE-${tmp}/aws/console-with-evidence}" \
-    bash "${images_dir}/scripts/cloud/aws.sh" "$@"
-}
-aws_calls() {
-  cut -d ' ' -f 1,2 "${tmp}/aws/$1/calls" | tr '\n' ';'
-}
-
-AWS_CONFIRM='' expect_failure aws-not-confirmed 'set TEESTA_CLOUD_CONFIRM=aws:lab:us-east-2 to go ahead' \
-  run_aws not-confirmed run "$aws_output" aws-ec2 "${tmp}/aws/request.img" "${tmp}/aws/not-confirmed.log"
-[[ ! -s "${tmp}/aws/not-confirmed/calls" ]]
-expect_failure aws-other-provider-service 'service azure-snp is a service of azure, not of aws' \
-  run_aws other-provider run "$aws_output" azure-snp "${tmp}/aws/request.img" "${tmp}/aws/other.log"
-expect_failure aws-not-a-request-disk 'is not a request disk of teesta attest request' \
-  run_aws not-a-request run "$aws_output" aws-ec2 "${aws_output}/disk.raw" "${tmp}/aws/not-a-request.log"
-[[ ! -s "${tmp}/aws/not-a-request/calls" ]]
-if run_aws usage run "$aws_output" aws-ec2 > /dev/null 2>&1; then exit 1; fi
-ok "aws: nothing is created without the confirmation, for a service of another provider or with a file that is no request disk"
-
-run_aws ec2 run "$aws_output" aws-ec2 "${tmp}/aws/request.img" "${tmp}/aws/ec2-console.log" 2> "${tmp}/aws/ec2.err"
-[[ "$(aws_calls ec2)" == 'ebs start-snapshot;ebs put-snapshot-block;ebs put-snapshot-block;ebs complete-snapshot;ec2 wait;ec2 register-image;ec2 wait;ebs start-snapshot;ebs put-snapshot-block;ebs complete-snapshot;ec2 wait;ec2 create-security-group;ec2 run-instances;ec2 get-console-output;ec2 terminate-instances;ec2 wait;ec2 delete-security-group;ec2 delete-snapshot;ec2 deregister-image;ec2 delete-snapshot;' ]]
-# The snapshot holds the disk: its blocks with data, at their indexes.
-[[ "$(ls "${tmp}/aws/ec2/snap-0001")" == $'0\n2' ]]
-cmp -s <(cat "${tmp}/aws/ec2/snap-0001/0"; head -c 524288 /dev/zero; head -c 1000 "${tmp}/aws/ec2/snap-0001/2") "${aws_output}/disk.raw"
-cmp -s <(head -c 65536 "${tmp}/aws/ec2/snap-0003/0") "${tmp}/aws/request.img"
-grep -q '^ebs start-snapshot --volume-size 1 .*Key=teesta-run,Value=teesta-' "${tmp}/aws/ec2/calls"
-register="$(grep '^ec2 register-image' "${tmp}/aws/ec2/calls")"
-for expected in '--architecture x86_64' '--boot-mode uefi' '--tpm-support v2.0' '--ena-support' 'Ebs={SnapshotId=snap-0001,' 'ResourceType=image,Tags=[{Key=teesta-run,Value=teesta-'; do
-  [[ "$register" == *"$expected"* ]] || { printf 'register-image lacks %s: %s\n' "$expected" "$register" >&2; exit 1; }
+cvm_runner="${tmp}/output/cvm/run-qemu.sh"
+for value in "target='cvm'" "mode='disk'" "memory='1024'" "vcpus='1'" "disk='disk.raw'" "firmware='firmware.fd'" \
+  "kernel=''" "initrd=''" "cmdline=''"; do
+  grep -qx -F -- "$value" "$cvm_runner"
 done
-launch="$(grep '^ec2 run-instances' "${tmp}/aws/ec2/calls")"
-for expected in '--image-id ami-0002' '--instance-type m6a.large' '--security-group-ids sg-0004' '--instance-initiated-shutdown-behavior terminate' \
-  'DeviceName=/dev/sdf,Ebs={SnapshotId=snap-0003,' '--metadata-options HttpEndpoint=disabled' 'ResourceType=instance,Tags=[{Key=teesta-run,' 'ResourceType=volume,Tags=[{Key=teesta-run,'; do
-  [[ "$launch" == *"$expected"* ]] || { printf 'run-instances lacks %s: %s\n' "$expected" "$launch" >&2; exit 1; }
-done
-for unexpected in AmdSevSnp --key-name --iam-instance-profile --user-data --enclave-options; do
-  [[ "$launch" != *"$unexpected"* ]] || { printf 'run-instances has %s: %s\n' "$unexpected" "$launch" >&2; exit 1; }
-done
-if grep -q 'authorize-security-group-ingress' "${tmp}/aws/ec2/calls"; then exit 1; fi
-cmp -s "${tmp}/aws/ec2-console.log" "${tmp}/aws/console-with-evidence"
-[[ -z "$(ls "${tmp}/aws/ec2/state")" ]]
-grep -q 'everything that run teesta-.* created was removed' "${tmp}/aws/ec2.err"
-ok "aws: an aws-ec2 run imports the disk block by block, registers a UEFI image with a TPM, launches without access from outside and removes everything"
+check_runner "${tmp}/output/cvm" cvm '' disk.raw
 
-run_aws snp run "$aws_output" aws-snp "${tmp}/aws/request.img" "${tmp}/aws/snp-console.log" 2> /dev/null
-[[ "$(grep '^ec2 run-instances' "${tmp}/aws/snp/calls")" == *'--cpu-options AmdSevSnp=enabled'* ]]
-[[ "$(grep '^ec2 register-image' "${tmp}/aws/snp/calls")" != *'--tpm-support'* ]]
-INSTANCE_TYPE=c6a.large SUBNET_ID=subnet-1 run_aws subnet run "$aws_output" aws-snp "${tmp}/aws/request.img" "${tmp}/aws/subnet-console.log" 2> /dev/null
-[[ "$(grep '^ec2 create-security-group' "${tmp}/aws/subnet/calls")" == *'--vpc-id vpc-0001'* ]]
-[[ "$(grep '^ec2 run-instances' "${tmp}/aws/subnet/calls")" == *'--instance-type c6a.large'*'--subnet-id subnet-1'* ]]
-ok "aws: an aws-snp run asks for SEV-SNP and no TPM; the instance type and the subnet can be given"
-
-# A failure and a console without evidence still end with the teardown.
-if FAKE_AWS_FAIL='ec2 run-instances' run_aws launch-fails run "$aws_output" aws-ec2 "${tmp}/aws/request.img" "${tmp}/aws/fail.log" 2> /dev/null; then exit 1; fi
-[[ "$(aws_calls launch-fails)" == *'ec2 run-instances;ec2 delete-security-group;ec2 delete-snapshot;ec2 deregister-image;ec2 delete-snapshot;' ]]
-if AWS_CONSOLE="${tmp}/aws/no-such-console" run_aws no-evidence run "$aws_output" aws-ec2 "${tmp}/aws/request.img" "${tmp}/aws/no-evidence.log" 2> "${tmp}/aws/no-evidence.err"; then exit 1; fi
-grep -q 'no evidence on the console after 0 seconds' "${tmp}/aws/no-evidence.err"
-[[ "$(<"${tmp}/aws/no-evidence.log")" == None && "$(aws_calls no-evidence)" == *'ec2 terminate-instances;'*'ec2 delete-snapshot;' ]]
-# What cannot be removed stays on record, and the teardown command removes it later.
-if FAKE_AWS_FAIL='ec2 deregister-image' run_aws stuck run "$aws_output" aws-ec2 "${tmp}/aws/request.img" "${tmp}/aws/stuck.log" 2> "${tmp}/aws/stuck.err"; then exit 1; fi
-stuck_state="$(ls "${tmp}/aws/stuck/state"/*.resources)"
-[[ "$(<"$stuck_state")" == $'image\tami-0002' ]]
-grep -q 'NOT removed: image ami-0002' "${tmp}/aws/stuck.err"
-run_aws stuck teardown "$stuck_state" 2> /dev/null
-[[ "$(aws_calls stuck)" == 'ec2 deregister-image;' && ! -e "$stuck_state" ]]
-ok "aws: a failed launch, a console without evidence and a resource that cannot be removed leave nothing unrecorded"
-
-# In steps: register, launch with the state of the registration, teardown.
-run_aws steps register "$aws_output" aws-ec2 > "${tmp}/aws/steps.out" 2> /dev/null
-steps_image="$(sed -n 's/^image=//p' "${tmp}/aws/steps.out")"
-steps_state="$(sed -n 's/^state=//p' "${tmp}/aws/steps.out")"
-[[ "$steps_image" == ami-0002 && -f "$steps_state" && "$(aws_calls steps)" != *terminate* ]]
-expect_failure aws-launch-without-state 'launch continues a run' \
-  run_aws steps launch "$aws_output" aws-ec2 "$steps_image" "${tmp}/aws/request.img" "${tmp}/aws/steps-console.log"
-TEESTA_CLOUD_STATE="$steps_state" run_aws steps launch "$aws_output" aws-ec2 "$steps_image" "${tmp}/aws/request.img" "${tmp}/aws/steps-console.log" > /dev/null 2>&1
-[[ "$(cut -f 1 "$steps_state" | tr '\n' ' ')" == 'snapshot image snapshot security_group instance ' ]]
-cmp -s "${tmp}/aws/steps-console.log" "${tmp}/aws/console-with-evidence"
-TEESTA_CLOUD_KEEP=1 run_aws kept run "$aws_output" aws-ec2 "${tmp}/aws/request.img" "${tmp}/aws/kept.log" 2> "${tmp}/aws/kept.err"
-grep -q 'TEESTA_CLOUD_KEEP=1: the resources of run' "${tmp}/aws/kept.err"
-[[ "$(aws_calls kept)" != *terminate* && -n "$(ls "${tmp}/aws/kept/state"/*.resources)" ]]
-run_aws steps teardown "$steps_state" 2> /dev/null
-[[ ! -e "$steps_state" ]]
-ok "aws: register, launch and teardown work as separate steps over one state file, and a run can keep its resources"
-
-# The nitro target: the enclave image, the teesta binary and the request go
-# to the parent instance on a volume; the parent prints the evidence.
-aws_nitro="${tmp}/aws-nitro"
-mkdir -p "$aws_nitro"
-printf 'fixture enclave image\n' > "${aws_nitro}/enclave.eif"
-(cd "$aws_nitro" && sha256sum enclave.eif > SHA256SUMS)
-aws_nonce="$(printf 'cd%.0s' {1..32})"
-printf 'teesta-parent: starting\n-----BEGIN TEESTA EVIDENCE-----\nAAAA\n-----END TEESTA EVIDENCE-----\nteesta-parent: done\n' > "${tmp}/aws/parent-console"
-AWS_CONSOLE="${tmp}/aws/parent-console" run_aws enclave enclave "$aws_nitro" "$teesta_bin" "$aws_nonce" "${tmp}/aws/enclave-console.log" 2> /dev/null
-[[ "$(aws_calls enclave)" == 'ebs start-snapshot;'*'ebs complete-snapshot;ec2 wait;ec2 create-security-group;ssm get-parameter;ec2 run-instances;ec2 get-console-output;ec2 terminate-instances;ec2 wait;ec2 delete-security-group;ec2 delete-snapshot;' ]]
-parent="$(grep '^ec2 run-instances' "${tmp}/aws/enclave/calls")"
-for expected in '--image-id ami-parent' '--instance-type m5.xlarge' '--enclave-options Enabled=true' 'DeviceName=/dev/sdf,Ebs={SnapshotId=snap-0001,' '--user-data file://'; do
-  [[ "$parent" == *"$expected"* ]] || { printf 'the parent launch lacks %s: %s\n' "$expected" "$parent" >&2; exit 1; }
-done
-[[ "$parent" != *'--key-name'* && "$parent" != *'--iam-instance-profile'* ]]
-# The volume is a tar archive of the request, the binary and the image.
-aws_bundle() {
-  local block
-  mkdir -p "${tmp}/aws/$1/bundle"
-  for block in $(ls "${tmp}/aws/$1/snap-0001" | sort -n); do cat "${tmp}/aws/$1/snap-0001/${block}"; done > "${tmp}/aws/$1/bundle.tar"
-  tar -x -f "${tmp}/aws/$1/bundle.tar" -C "${tmp}/aws/$1/bundle"
-}
-aws_bundle enclave
-cmp -s "${tmp}/aws/enclave/bundle/enclave.eif" "${aws_nitro}/enclave.eif"
-cmp -s "${tmp}/aws/enclave/bundle/teesta" "$teesta_bin"
-[[ "$(<"${tmp}/aws/enclave/bundle/run.env")" == "NONCE=${aws_nonce}"$'\nKEY_HASH=\nDEBUG=\nPORT=9100' ]]
-bash -n "${tmp}/aws/enclave/user-data"
-grep -q -F -- '--tee nitro' "${tmp}/aws/enclave/user-data"
-grep -q -F -- 'nitro-cli run-enclave --eif-path /run/teesta/enclave.eif' "${tmp}/aws/enclave/user-data"
-cmp -s "${tmp}/aws/enclave-console.log" "${tmp}/aws/parent-console"
-ENCLAVE_DEBUG=1 KEY_HASH="$(printf 'ef%.0s' {1..32})" AWS_CONSOLE="${tmp}/aws/parent-console" \
-  run_aws enclave-debug enclave "$aws_nitro" "$teesta_bin" "$aws_nonce" "${tmp}/aws/enclave-debug.log" 2> /dev/null
-aws_bundle enclave-debug
-grep -qx 'DEBUG=--debug-mode' "${tmp}/aws/enclave-debug/bundle/run.env"
-grep -qx "KEY_HASH=$(printf 'ef%.0s' {1..32})" "${tmp}/aws/enclave-debug/bundle/run.env"
-# A parent that finishes without evidence ends the wait as a failure at once.
-printf 'teesta-parent: the enclave returned no evidence\nteesta-parent: done\n' > "${tmp}/aws/parent-console-none"
-if AWS_TIMEOUT=600 TEESTA_CLOUD_POLL_SECONDS=0 AWS_CONSOLE="${tmp}/aws/parent-console-none" \
-  run_aws enclave-none enclave "$aws_nitro" "$teesta_bin" "$aws_nonce" "${tmp}/aws/enclave-none.log" 2> "${tmp}/aws/enclave-none.err"; then exit 1; fi
-grep -q 'the instance finished without evidence' "${tmp}/aws/enclave-none.err"
-[[ "$(aws_calls enclave-none)" == *'ec2 terminate-instances;'* ]]
-expect_failure aws-enclave-bad-nonce 'the nonce must be 16 to 64 bytes in lower-case hexadecimal' \
-  run_aws enclave-bad enclave "$aws_nitro" "$teesta_bin" XYZ "${tmp}/aws/enclave-bad.log"
-printf 'changed\n' >> "${aws_nitro}/enclave.eif"
-expect_failure aws-enclave-modified 'does not match its SHA256SUMS; nothing is uploaded from it' \
-  run_aws enclave-modified enclave "$aws_nitro" "$teesta_bin" "$aws_nonce" "${tmp}/aws/enclave-modified.log"
-[[ ! -s "${tmp}/aws/enclave-modified/calls" ]]
-ok "aws: an enclave run sends the image, the tool and the request to an enclave-enabled parent on a volume and reads the evidence from its console"
-
-# --- cloud scripts: Google Cloud ------------------------------------------------
-
-# scripts/cloud/gcp.sh against a stand-in for the gcloud client.
-gcp_output="${tmp}/gcp-output"
-mkdir -p "$gcp_output" "${tmp}/gcp"
-cp "${tmp}/output/cvm/services.json" "$gcp_output/"
-head -c 4096 /dev/urandom > "${gcp_output}/disk.raw"
-tar --format=oldgnu -C "$gcp_output" -czf "${gcp_output}/disk.raw.tar.gz" disk.raw
-(cd "$gcp_output" && sha256sum disk.raw disk.raw.tar.gz services.json > SHA256SUMS)
-python3 - "${tmp}/gcp/request.img" <<'PYEOF'
-import json
-import struct
-import sys
-
-body = json.dumps({"nonce": "ab" * 32, "tee": "tdx"}).encode()
-open(sys.argv[1], "wb").write((b"TEESTA-REQUEST-1\n" + struct.pack(">I", len(body)) + body).ljust(65536, b"\0"))
-PYEOF
-printf 'boot messages\n-----BEGIN TEESTA EVIDENCE-----\nAAAA\n-----END TEESTA EVIDENCE-----\n' > "${tmp}/gcp/console-with-evidence"
-
-# run_gcp NAME COMMAND...: a run of gcp.sh in its own state directory.
-run_gcp() {
-  local name="$1"
-  shift
-  mkdir -p "${tmp}/gcp/${name}"
-  : > "${tmp}/gcp/${name}/calls"
-  PATH="${fixtures}/bin:$PATH" GCP_PROJECT=lab-project GCP_ZONE="${GCP_ZONE_FIXTURE-us-central1-a}" \
-    TEESTA_CLOUD_CONFIRM="${GCP_CONFIRM-gcp:lab-project:us-central1-a}" TEESTA_CLOUD_STATE_DIR="${tmp}/gcp/${name}/state" \
-    TEESTA_CLOUD_POLL_SECONDS=0 TEESTA_CLOUD_TIMEOUT=0 \
-    FAKE_GCLOUD_LOG="${tmp}/gcp/${name}/calls" FAKE_GCLOUD_DIR="${tmp}/gcp/${name}" \
-    FAKE_GCLOUD_CONSOLE="${GCP_CONSOLE-${tmp}/gcp/console-with-evidence}" \
-    bash "${images_dir}/scripts/cloud/gcp.sh" "$@"
-}
-gcp_calls() {
-  awk '{ if ($1 == "compute" || $2 == "buckets") print $1, $2, $3; else print $1, $2 }' "${tmp}/gcp/$1/calls" | tr '\n' ';'
-}
-
-GCP_CONFIRM='' expect_failure gcp-not-confirmed 'set TEESTA_CLOUD_CONFIRM=gcp:lab-project:us-central1-a to go ahead' \
-  run_gcp not-confirmed run "$gcp_output" gcp-tdx "${tmp}/gcp/request.img" "${tmp}/gcp/not-confirmed.log"
-[[ ! -s "${tmp}/gcp/not-confirmed/calls" ]]
-expect_failure gcp-other-provider-service 'service aws-ec2 is a service of aws, not of gcp' \
-  run_gcp other-provider run "$gcp_output" aws-ec2 "${tmp}/gcp/request.img" "${tmp}/gcp/other.log"
-GCP_ZONE_FIXTURE=us-central1 GCP_CONFIRM=gcp:lab-project:us-central1 expect_failure gcp-region-for-zone 'GCP_ZONE must be a zone such as us-central1-a' \
-  run_gcp region run "$gcp_output" gcp-tdx "${tmp}/gcp/request.img" "${tmp}/gcp/region.log"
-expect_failure gcp-not-a-request-disk 'is not a request disk of teesta attest request' \
-  run_gcp not-a-request run "$gcp_output" gcp-tdx "${gcp_output}/disk.raw" "${tmp}/gcp/not-a-request.log"
-[[ ! -s "${tmp}/gcp/not-a-request/calls" ]]
-if run_gcp usage run "$gcp_output" gcp-tdx > /dev/null 2>&1; then exit 1; fi
-ok "gcp: nothing is created without the confirmation, for a service of another provider or with a file that is no request disk"
-
-run_gcp tdx run "$gcp_output" gcp-tdx "${tmp}/gcp/request.img" "${tmp}/gcp/tdx-console.log" 2> "${tmp}/gcp/tdx.err"
-[[ "$(gcp_calls tdx)" == 'storage buckets create;storage cp;compute images create;storage cp;compute images create;compute instances create;compute instances get-serial-port-output;compute instances delete;compute images delete;compute images delete;storage rm;' ]]
-grep -q '^storage buckets create gs://teesta-[0-9a-z-]* --location us-central1 --uniform-bucket-level-access$' "${tmp}/gcp/tdx/calls"
-image="$(grep '^compute images create teesta-[0-9a-z-]*-gcp-tdx ' "${tmp}/gcp/tdx/calls")"
-for expected in '--source-uri gs://teesta-' '-gcp-tdx.tar.gz' '--guest-os-features UEFI_COMPATIBLE,GVNIC,TDX_CAPABLE' '--labels teesta-run=teesta-'; do
-  [[ "$image" == *"$expected"* ]] || { printf 'images create lacks %s: %s\n' "$expected" "$image" >&2; exit 1; }
-done
-[[ "$(grep '^compute images create teesta-[0-9a-z-]*-request ' "${tmp}/gcp/tdx/calls")" != *'--guest-os-features'* ]]
-instance="$(grep '^compute instances create' "${tmp}/gcp/tdx/calls")"
-for expected in '--zone us-central1-a' '--machine-type c3-standard-4' '--confidential-compute-type=TDX' '--maintenance-policy=TERMINATE' \
-  'boot=yes,auto-delete=yes,image=projects/lab-project/global/images/teesta-' '-gcp-tdx,interface=NVME' '-request,interface=NVME' \
-  '--network-interface no-address,nic-type=GVNIC' '--no-service-account' '--no-scopes' '--no-shielded-secure-boot' '--labels teesta-run=teesta-'; do
-  [[ "$instance" == *"$expected"* ]] || { printf 'instances create lacks %s: %s\n' "$expected" "$instance" >&2; exit 1; }
-done
-for unexpected in '--metadata' '--service-account ' '--scopes ' '--tags' 'min-cpu-platform'; do
-  [[ "$instance" != *"$unexpected"* ]] || { printf 'instances create has %s: %s\n' "$unexpected" "$instance" >&2; exit 1; }
-done
-if grep -q 'firewall' "${tmp}/gcp/tdx/calls"; then exit 1; fi
-cmp -s "${tmp}/gcp/tdx-console.log" "${tmp}/gcp/console-with-evidence"
-[[ -z "$(ls "${tmp}/gcp/tdx/state")" && -z "$(ls "${tmp}/gcp/tdx/buckets")" ]]
-grep -q 'everything that run teesta-.* created was removed' "${tmp}/gcp/tdx.err"
-ok "gcp: a gcp-tdx run uploads the disk archive, creates a TDX-capable image, launches without access from outside and removes everything"
-
-# The request disk travels as an archive of a 1 GiB disk.raw that starts with the request.
-TEESTA_CLOUD_KEEP=1 run_gcp snp run "$gcp_output" gcp-snp "${tmp}/gcp/request.img" "${tmp}/gcp/snp-console.log" 2> "${tmp}/gcp/snp.err"
-grep -q 'TEESTA_CLOUD_KEEP=1: the resources of run' "${tmp}/gcp/snp.err"
-snp_state="$(ls "${tmp}/gcp/snp/state"/*.resources)"
-[[ "$(cut -f 1 "$snp_state" | tr '\n' ' ')" == 'bucket image image instance ' ]]
-request_archive="$(ls "${tmp}/gcp/snp/buckets"/*/*-request.tar.gz)"
-[[ "$(tar -tzvf "$request_archive" | awk '{ print $3, $6 }')" == '1073741824 disk.raw' ]]
-cmp -s <(tar -xzOf "$request_archive" disk.raw | head -c 65536) "${tmp}/gcp/request.img"
-cmp -s "$(ls "${tmp}/gcp/snp/buckets"/*/*-gcp-snp.tar.gz)" "${gcp_output}/disk.raw.tar.gz"
-instance="$(grep '^compute instances create' "${tmp}/gcp/snp/calls")"
-[[ "$instance" == *'--machine-type n2d-standard-2'*'--confidential-compute-type=SEV_SNP --min-cpu-platform AMD Milan'* ]]
-[[ "$(grep '^compute images create teesta-[0-9a-z-]*-gcp-snp ' "${tmp}/gcp/snp/calls")" == *'UEFI_COMPATIBLE,GVNIC,SEV_SNP_CAPABLE'* ]]
-run_gcp snp teardown "$snp_state" 2> /dev/null
-[[ "$(gcp_calls snp)" == 'compute instances delete;compute images delete;compute images delete;storage rm;' && ! -e "$snp_state" ]]
-ok "gcp: a gcp-snp run asks for SEV-SNP on AMD Milan; the request disk is an archive of a whole GiB; a kept run is removed by the teardown"
-
-if FAKE_GCLOUD_FAIL='compute instances create' run_gcp launch-fails run "$gcp_output" gcp-tdx "${tmp}/gcp/request.img" "${tmp}/gcp/fail.log" 2> /dev/null; then exit 1; fi
-[[ "$(gcp_calls launch-fails)" == *'compute instances create;compute images delete;compute images delete;storage rm;' ]]
-if GCP_CONSOLE="${tmp}/gcp/no-such-console" run_gcp no-evidence run "$gcp_output" gcp-tdx "${tmp}/gcp/request.img" "${tmp}/gcp/no-evidence.log" 2> "${tmp}/gcp/no-evidence.err"; then exit 1; fi
-grep -q 'no evidence on the console after 0 seconds' "${tmp}/gcp/no-evidence.err"
-[[ "$(gcp_calls no-evidence)" == *'compute instances delete;'*'storage rm;' ]]
-if FAKE_GCLOUD_FAIL='storage rm' run_gcp stuck run "$gcp_output" gcp-tdx "${tmp}/gcp/request.img" "${tmp}/gcp/stuck.log" 2> "${tmp}/gcp/stuck.err"; then exit 1; fi
-stuck_state="$(ls "${tmp}/gcp/stuck/state"/*.resources)"
-[[ "$(cut -f 1 "$stuck_state")" == bucket ]]
-grep -q 'NOT removed: bucket teesta-' "${tmp}/gcp/stuck.err"
-run_gcp steps register "$gcp_output" gcp-tdx > "${tmp}/gcp/steps.out" 2> /dev/null
-steps_image="$(sed -n 's/^image=//p' "${tmp}/gcp/steps.out")"
-steps_state="$(sed -n 's/^state=//p' "${tmp}/gcp/steps.out")"
-[[ "$steps_image" == teesta-*-gcp-tdx && -f "$steps_state" ]]
-expect_failure gcp-launch-without-state 'launch continues a run' \
-  run_gcp steps launch "$gcp_output" gcp-tdx "$steps_image" "${tmp}/gcp/request.img" "${tmp}/gcp/steps-console.log"
-TEESTA_CLOUD_STATE="$steps_state" run_gcp steps launch "$gcp_output" gcp-tdx "$steps_image" "${tmp}/gcp/request.img" "${tmp}/gcp/steps-console.log" > /dev/null 2>&1
-# The launch of a later step uses the bucket of the registration.
-[[ "$(cut -f 1 "$steps_state" | tr '\n' ' ')" == 'bucket image image instance ' && "$(gcp_calls steps)" != *'storage buckets create'* ]]
-run_gcp steps teardown "$steps_state" 2> /dev/null
-[[ ! -e "$steps_state" ]]
-ok "gcp: a failed launch, a console without evidence and a bucket that cannot be removed leave nothing unrecorded; the steps share one state file"
-
-# --- cloud scripts: Azure ---------------------------------------------------------
-
-# scripts/cloud/azure.sh against a stand-in for the az client.
-azure_output="${tmp}/azure-output"
-mkdir -p "$azure_output" "${tmp}/azure"
-cp "${tmp}/output/cvm/services.json" "$azure_output/"
-python3 - "${azure_output}/disk.vhd" "${tmp}/azure/request.img" <<'PYEOF'
-import json
-import os
-import struct
-import sys
-
-# A stand-in for disk.vhd: one MiB of data and a footer with the cookie.
-open(sys.argv[1], "wb").write(os.urandom(1 << 20) + b"conectix".ljust(512, b"\0"))
-body = json.dumps({"nonce": "ab" * 32, "tee": "azure-vtpm"}).encode()
-open(sys.argv[2], "wb").write((b"TEESTA-REQUEST-1\n" + struct.pack(">I", len(body)) + body).ljust(65536, b"\0"))
-PYEOF
-(cd "$azure_output" && sha256sum disk.vhd services.json > SHA256SUMS)
-printf 'boot messages\n-----BEGIN TEESTA EVIDENCE-----\nAAAA\n-----END TEESTA EVIDENCE-----\n' > "${tmp}/azure/console-with-evidence"
-
-# run_azure NAME COMMAND...: a run of azure.sh in its own state directory.
-run_azure() {
-  local name="$1"
-  shift
-  mkdir -p "${tmp}/azure/${name}"
-  : > "${tmp}/azure/${name}/calls"
-  PATH="${fixtures}/bin:$PATH" AZURE_SUBSCRIPTION=lab-subscription AZURE_LOCATION="${AZURE_LOCATION_FIXTURE-westeurope}" \
-    TEESTA_CLOUD_CONFIRM="${AZURE_CONFIRM-azure:lab-subscription:westeurope}" TEESTA_CLOUD_STATE_DIR="${tmp}/azure/${name}/state" \
-    TEESTA_CLOUD_POLL_SECONDS=0 TEESTA_CLOUD_TIMEOUT=0 \
-    FAKE_AZ_LOG="${tmp}/azure/${name}/calls" FAKE_AZ_DIR="${tmp}/azure/${name}" \
-    FAKE_AZ_CONSOLE="${AZURE_CONSOLE-${tmp}/azure/console-with-evidence}" \
-    bash "${images_dir}/scripts/cloud/azure.sh" "$@"
-}
-azure_calls() {
-  sed 's/ --.*//' "${tmp}/azure/$1/calls" | tr '\n' ';'
-}
-
-AZURE_CONFIRM='' expect_failure azure-not-confirmed 'set TEESTA_CLOUD_CONFIRM=azure:lab-subscription:westeurope to go ahead' \
-  run_azure not-confirmed run "$azure_output" azure-snp "${tmp}/azure/request.img" "${tmp}/azure/not-confirmed.log"
-[[ ! -s "${tmp}/azure/not-confirmed/calls" ]]
-expect_failure azure-other-provider-service 'service gcp-tdx is a service of gcp, not of azure' \
-  run_azure other-provider run "$azure_output" gcp-tdx "${tmp}/azure/request.img" "${tmp}/azure/other.log"
-AZURE_LOCATION_FIXTURE='West Europe' AZURE_CONFIRM='azure:lab-subscription:West Europe' expect_failure azure-display-name-for-location 'AZURE_LOCATION must be a region name such as westeurope' \
-  run_azure location run "$azure_output" azure-snp "${tmp}/azure/request.img" "${tmp}/azure/location.log"
-expect_failure azure-not-a-request-disk 'is not a request disk of teesta attest request' \
-  run_azure not-a-request run "$azure_output" azure-snp "${azure_output}/disk.vhd" "${tmp}/azure/not-a-request.log"
-# The image exists by then; its resource group is removed again.
-[[ "$(azure_calls not-a-request)" == *'sig image-version create;group delete;' && -z "$(ls "${tmp}/azure/not-a-request/groups")" ]]
-if run_azure usage run "$azure_output" azure-snp > /dev/null 2>&1; then exit 1; fi
-[[ ! -s "${tmp}/azure/usage/calls" ]]
-ok "azure: nothing is created without the confirmation or for a service of another provider, and a refused request leaves nothing behind"
-
-run_azure snp run "$azure_output" azure-snp "${tmp}/azure/request.img" "${tmp}/azure/snp-console.log" 2> "${tmp}/azure/snp.err"
-[[ "$(azure_calls snp)" == 'group create;storage account create;storage container create;storage account show;storage blob upload;sig create;sig image-definition create;sig image-version create;storage account show;storage blob upload;disk create;vm create;vm boot-diagnostics enable;vm restart;vm boot-diagnostics get-boot-log;group delete;' ]]
-grep -q '^group create --name teesta-[0-9a-z-]* --location westeurope --tags teesta-run=teesta-' "${tmp}/azure/snp/calls"
-account="$(grep '^storage account create' "${tmp}/azure/snp/calls")"
-for expected in '--sku Standard_LRS' '--allow-blob-public-access false' '--min-tls-version TLS1_2'; do
-  [[ "$account" == *"$expected"* ]] || { printf 'storage account create lacks %s: %s\n' "$expected" "$account" >&2; exit 1; }
-done
-definition="$(grep '^sig image-definition create' "${tmp}/azure/snp/calls")"
-for expected in '--gallery-image-definition azure-snp' '--os-type Linux' '--os-state Specialized' '--hyper-v-generation V2' '--architecture x64' \
-  '--features SecurityType=ConfidentialVmSupported'; do
-  [[ "$definition" == *"$expected"* ]] || { printf 'image-definition create lacks %s: %s\n' "$expected" "$definition" >&2; exit 1; }
-done
-[[ "$(grep '^sig image-version create' "${tmp}/azure/snp/calls")" == *'--os-vhd-uri https://'*'.blob.fixture.invalid/disks/azure-snp.vhd'* ]]
-vm="$(grep '^vm create' "${tmp}/azure/snp/calls")"
-for expected in '--specialized' '--size Standard_DC2as_v5' '--security-type ConfidentialVM' '--enable-secure-boot false' '--enable-vtpm true' \
-  '--os-disk-security-encryption-type VMGuestStateOnly' '--public-ip-address  --nsg-rule NONE' '/providers/Microsoft.Compute/disks/teesta-' \
-  '/images/azure-snp/versions/1.0.0' '--tags teesta-run=teesta-'; do
-  [[ "$vm" == *"$expected"* ]] || { printf 'vm create lacks %s: %s\n' "$expected" "$vm" >&2; exit 1; }
-done
-for unexpected in '--admin-username' '--admin-password' '--ssh-key' '--generate-ssh-keys' '--assign-identity' '--custom-data' '--user-data'; do
-  [[ "$vm" != *"$unexpected"* ]] || { printf 'vm create has %s: %s\n' "$unexpected" "$vm" >&2; exit 1; }
-done
-if grep -q -e '^network' -e 'open-port' -e 'role assignment' "${tmp}/azure/snp/calls"; then exit 1; fi
-cmp -s "${tmp}/azure/snp-console.log" "${tmp}/azure/console-with-evidence"
-[[ -z "$(ls "${tmp}/azure/snp/state")" && -z "$(ls "${tmp}/azure/snp/groups")" ]]
-grep -q 'everything that run teesta-.* created was removed' "${tmp}/azure/snp.err"
-ok "azure: an azure-snp run uploads the VHD, registers a specialized confidential image, launches without access from outside and removes its resource group"
-
-# The request travels as a fixed-size VHD of a whole MiB that starts with the request.
-TEESTA_CLOUD_KEEP=1 run_azure tdx run "$azure_output" azure-tdx "${tmp}/azure/request.img" "${tmp}/azure/tdx-console.log" 2> "${tmp}/azure/tdx.err"
-grep -q 'TEESTA_CLOUD_KEEP=1: the resources of run' "${tmp}/azure/tdx.err"
-tdx_state="$(ls "${tmp}/azure/tdx/state"/*.resources)"
-[[ "$(cut -f 1 "$tdx_state" | tr '\n' ' ')" == 'resource_group ' ]]
-request_vhd="$(ls "${tmp}/azure/tdx/blobs"/*-request.vhd)"
-[[ "$(stat -c %s "$request_vhd")" == $(((1 << 20) + 512)) ]]
-cmp -s <(head -c 65536 "$request_vhd") "${tmp}/azure/request.img"
-python3 - "$request_vhd" <<'PYEOF'
-import struct
-import sys
-
-footer = open(sys.argv[1], "rb").read()[-512:]
-cookie, _, version, offset, stamp, _, _, _, original, current, _, _, _, disk_type, checksum = struct.unpack_from(">8sIIQI4sI4sQQHBBII", footer)
-assert (cookie, version, offset, stamp, disk_type, original, current) == (b"conectix", 0x00010000, 0xFFFFFFFFFFFFFFFF, 0, 2, 1 << 20, 1 << 20), footer[:64]
-assert checksum == ~(sum(footer) - sum(footer[64:68])) & 0xFFFFFFFF, "footer checksum"
-PYEOF
-cmp -s "${tmp}/azure/tdx/blobs/azure-tdx.vhd" "${azure_output}/disk.vhd"
-[[ "$(grep '^vm create' "${tmp}/azure/tdx/calls")" == *'--size Standard_DC2es_v5'* ]]
-[[ "$(grep '^sig image-definition create' "${tmp}/azure/tdx/calls")" == *'--gallery-image-definition azure-tdx'* ]]
-run_azure tdx teardown "$tdx_state" 2> /dev/null
-[[ "$(azure_calls tdx)" == 'group delete;' && ! -e "$tdx_state" && -z "$(ls "${tmp}/azure/tdx/groups")" ]]
-INSTANCE_TYPE=Standard_EC4es_v5 run_azure size run "$azure_output" azure-tdx "${tmp}/azure/request.img" "${tmp}/azure/size-console.log" 2> /dev/null
-[[ "$(grep '^vm create' "${tmp}/azure/size/calls")" == *'--size Standard_EC4es_v5'* ]]
-ok "azure: an azure-tdx run takes a TDX size; the request disk is a fixed-size VHD; a kept run is removed by the teardown"
-
-if FAKE_AZ_FAIL='vm create' run_azure launch-fails run "$azure_output" azure-snp "${tmp}/azure/request.img" "${tmp}/azure/fail.log" 2> /dev/null; then exit 1; fi
-[[ "$(azure_calls launch-fails)" == *'vm create;group delete;' && -z "$(ls "${tmp}/azure/launch-fails/state")" ]]
-if FAKE_AZ_FAIL='storage account create' run_azure account-fails run "$azure_output" azure-snp "${tmp}/azure/request.img" "${tmp}/azure/account-fail.log" 2> /dev/null; then exit 1; fi
-# The resource group existed before the storage account failed: it is removed.
-[[ "$(azure_calls account-fails)" == 'group create;storage account create;group delete;' ]]
-if AZURE_CONSOLE="${tmp}/azure/no-such-console" run_azure no-evidence run "$azure_output" azure-snp "${tmp}/azure/request.img" "${tmp}/azure/no-evidence.log" 2> "${tmp}/azure/no-evidence.err"; then exit 1; fi
-grep -q 'no evidence on the console after 0 seconds' "${tmp}/azure/no-evidence.err"
-[[ "$(azure_calls no-evidence)" == *'vm boot-diagnostics get-boot-log;group delete;' ]]
-if FAKE_AZ_FAIL='group delete' run_azure stuck run "$azure_output" azure-snp "${tmp}/azure/request.img" "${tmp}/azure/stuck.log" 2> "${tmp}/azure/stuck.err"; then exit 1; fi
-stuck_state="$(ls "${tmp}/azure/stuck/state"/*.resources)"
-[[ "$(cut -f 1 "$stuck_state")" == resource_group ]]
-grep -q 'NOT removed: resource group teesta-' "${tmp}/azure/stuck.err"
-run_azure steps register "$azure_output" azure-snp > "${tmp}/azure/steps.out" 2> /dev/null
-steps_image="$(sed -n 's/^image=//p' "${tmp}/azure/steps.out")"
-steps_state="$(sed -n 's/^state=//p' "${tmp}/azure/steps.out")"
-[[ "$steps_image" == /subscriptions/lab-subscription/resourceGroups/teesta-*/images/azure-snp/versions/1.0.0 && -f "$steps_state" ]]
-expect_failure azure-launch-without-state 'launch continues a run' \
-  run_azure steps launch "$azure_output" azure-snp "$steps_image" "${tmp}/azure/request.img" "${tmp}/azure/steps-console.log"
-TEESTA_CLOUD_STATE="$steps_state" run_azure steps launch "$azure_output" azure-snp "$steps_image" "${tmp}/azure/request.img" "${tmp}/azure/steps-console.log" > /dev/null 2>&1
-# The launch of a later step uses the resource group and the storage account of the registration.
-[[ "$(cut -f 1 "$steps_state" | tr '\n' ' ')" == 'resource_group ' && "$(azure_calls steps)" != *'group create'* && "$(azure_calls steps)" == 'storage account show;storage blob upload;disk create;vm create;'* ]]
-run_azure steps teardown "$steps_state" 2> /dev/null
-[[ ! -e "$steps_state" ]]
-ok "azure: a failed launch, a serial log without evidence and a resource group that cannot be removed leave nothing unrecorded; the steps share one state file"
-
-# --- hardware validation runs: the flow, with stand-ins --------------------------
-
-# tests/hardware/cloud-service.sh and aws-nitro-enclave.sh run for real only
-# on a cloud account. Here their flow runs against the stand-in AWS client,
-# which also plays the guest, and a stand-in teesta that checks the fixture
-# evidence: the levels, the negative cases, the teardown and the result file.
-hardware_output="${tmp}/hardware-cvm"
-mkdir -p "$hardware_output" "${tmp}/hardware"
-cp "${aws_output}/disk.raw" "${aws_output}/services.json" "$hardware_output/"
-(cd "$hardware_output" && sha256sum disk.raw services.json > SHA256SUMS)
-: > "${hardware_output}/SHA256SUMS.sigstore.json"
-: > "${hardware_output}/provenance.sigstore.json"
-run_hardware() {
-  local name="$1" script="$2"
+# run_cvm_runner LABEL PATH ARGUMENT...: the runner with the tools of PATH.
+cvm_args="${tmp}/runner-cvm.args"
+swtpm_args="${tmp}/runner-cvm.swtpm-args"
+swtpm_pid="${tmp}/runner-cvm.swtpm-pid"
+run_cvm_runner() {
+  local label="$1" path="$2"
   shift 2
-  mkdir -p "${tmp}/hardware/${name}"
-  : > "${tmp}/hardware/${name}/calls"
-  PATH="${fixtures}/bin:$PATH" TEESTA="${fixtures}/bin/teesta-stand-in" RESULT_DIR="${tmp}/hardware/${name}/results" \
-    AWS_PROFILE=lab AWS_REGION=us-east-2 TEESTA_CLOUD_CONFIRM="${AWS_CONFIRM-aws:lab:us-east-2}" \
-    TEESTA_CLOUD_STATE_DIR="${tmp}/hardware/${name}/state" TEESTA_CLOUD_POLL_SECONDS=0 TEESTA_CLOUD_TIMEOUT=0 \
-    FAKE_AWS_LOG="${tmp}/hardware/${name}/calls" FAKE_AWS_DIR="${tmp}/hardware/${name}" FAKE_AWS_GUEST=1 \
-    bash "${images_dir}/tests/hardware/${script}" "$@"
+  rm -f -- "$cvm_args" "$swtpm_args" "$swtpm_pid"
+  FAKE_QEMU_ARGS="$cvm_args" FAKE_SWTPM_ARGS="$swtpm_args" FAKE_SWTPM_PID="$swtpm_pid" TMPDIR="${tmp}/runner-tmp" \
+    run_runner "$label" env PATH="$path" bash "$cvm_runner" "$@"
 }
-hardware_result_is() {
-  jq -e "$2" "${tmp}/hardware/$1/results/result.json" > /dev/null ||
-    { printf 'result of %s is not as expected:\n' "$1" >&2; cat "${tmp}/hardware/$1/results/result.json" >&2; exit 1; }
+# no_tpm_left: the software TPM is stopped and its state is removed.
+no_tpm_left() {
+  [[ -z "$(ls -A "${tmp}/runner-tmp")" ]]
+  if [[ -e "$swtpm_pid" ]] && kill -0 "$(<"$swtpm_pid")" 2>/dev/null; then
+    printf 'the software TPM runs on after the runner ended\n' >&2
+    exit 1
+  fi
 }
+cvm_boot_args=(
+  -machine q35 -accel "$runner_accel" -cpu max -m 1024 -smp 1
+  -drive "if=pflash,unit=0,format=raw,readonly=on,file=${tmp}/output/cvm/firmware.fd"
+  -drive "if=none,id=disk0,format=raw,readonly=on,file=${tmp}/output/cvm/disk.raw"
+  -device "virtio-blk-pci,drive=disk0,bootindex=0"
+)
+cvm_console_args=(-net none -nographic -monitor none -serial stdio -no-reboot)
 
-if command -v jq >/dev/null; then
-  run_hardware ec2 cloud-service.sh aws-ec2 "$hardware_output" --certificate-identity fixture > "${tmp}/hardware/ec2.log" 2>&1 ||
-    { cat "${tmp}/hardware/ec2.log" >&2; exit 1; }
-  hardware_result_is ec2 '.levels == {collection: "pass", platform: "pass", image: "pass"} and .service == "aws-ec2" and .evidence == "nitrotpm" and
-    .imageLink == "measured" and .environment == "aws" and .rooted == "hardware" and .keyType == "FIXTURE" and
-    ([.negativeCases[] | select(.outcome != "rejected")] | length) == 0 and
-    ([.negativeCases[].name] | index("replayed-evidence") != null and index("modified-report") != null and index("evidence-presented-for-aws-snp") != null)'
-  # The request named the evidence type of the service, and everything was removed.
-  grep -q '"tee": "nitrotpm"' <(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' "${tmp}/hardware/ec2/results/evidence.json")
-  [[ "$(cut -d ' ' -f 1,2 "${tmp}/hardware/ec2/calls" | tr '\n' ';')" == *'ec2 terminate-instances;ec2 wait;ec2 delete-security-group;ec2 delete-snapshot;ec2 deregister-image;ec2 delete-snapshot;' ]]
-  [[ -z "$(ls "${tmp}/hardware/ec2/state")" ]]
-
-  # A service without an image link stops at the platform level, and an image
-  # verdict for it is refused.
-  run_hardware snp cloud-service.sh aws-snp "$hardware_output" > "${tmp}/hardware/snp.log" 2>&1 || { cat "${tmp}/hardware/snp.log" >&2; exit 1; }
-  hardware_result_is snp '.levels == {collection: "pass", platform: "pass", image: "not-applicable"} and
-    ([.negativeCases[] | select(.outcome != "rejected")] | length) == 0 and
-    ([.negativeCases[].name] | index("image-verdict-for-a-service-without-an-image-link") != null)'
-  [[ ! -e "${tmp}/hardware/snp/results/verdict.json" ]]
-
-  # Without the confirmation nothing is created and the run records a failed collection.
-  if AWS_CONFIRM='' run_hardware unconfirmed cloud-service.sh aws-ec2 "$hardware_output" > "${tmp}/hardware/unconfirmed.log" 2>&1; then exit 1; fi
-  hardware_result_is unconfirmed '.levels == {collection: "fail", platform: "not-run", image: "not-run"} and .negativeCases == []'
-  [[ ! -s "${tmp}/hardware/unconfirmed/calls" ]]
-  grep -q 'set TEESTA_CLOUD_CONFIRM=aws:lab:us-east-2 to go ahead' "${tmp}/hardware/unconfirmed.log"
-  expect_failure hardware-unknown-service 'the output has no such service' run_hardware bad cloud-service.sh aws-nope "$hardware_output"
-
-  # The same flow for a Google Cloud service, whose script has other variables.
-  cp "${gcp_output}/disk.raw.tar.gz" "$hardware_output/"
-  (cd "$hardware_output" && sha256sum disk.raw disk.raw.tar.gz services.json > SHA256SUMS)
-  run_hardware_gcp() {
-    local name="$1"
-    GCP_PROJECT=lab-project GCP_ZONE=us-central1-a AWS_CONFIRM="${GCP_CONFIRM-gcp:lab-project:us-central1-a}" \
-      FAKE_GCLOUD_LOG="${tmp}/hardware/${name}/calls" FAKE_GCLOUD_DIR="${tmp}/hardware/${name}" FAKE_GCLOUD_GUEST=1 \
-      run_hardware "$@"
-  }
-  run_hardware_gcp gcp-tdx cloud-service.sh gcp-tdx "$hardware_output" > "${tmp}/hardware/gcp-tdx.log" 2>&1 || { cat "${tmp}/hardware/gcp-tdx.log" >&2; exit 1; }
-  hardware_result_is gcp-tdx '.levels == {collection: "pass", platform: "pass", image: "not-applicable"} and .service == "gcp-tdx" and
-    .evidence == "tdx" and .imageLink == "none" and .environment == "gcp" and
-    ([.negativeCases[] | select(.outcome != "rejected")] | length) == 0 and
-    ([.negativeCases[].name] | index("image-verdict-for-a-service-without-an-image-link") != null)'
-  grep -q '"tee": "tdx"' <(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' "${tmp}/hardware/gcp-tdx/results/evidence.json")
-  [[ "$(awk '{ if ($1 == "compute" || $2 == "buckets") print $1, $2, $3; else print $1, $2 }' "${tmp}/hardware/gcp-tdx/calls" | tr '\n' ';')" == *'compute instances delete;compute images delete;compute images delete;storage rm;' ]]
-  [[ -z "$(ls "${tmp}/hardware/gcp-tdx/state")" ]]
-  run_hardware_gcp gcp-snp cloud-service.sh gcp-snp "$hardware_output" > "${tmp}/hardware/gcp-snp.log" 2>&1 || { cat "${tmp}/hardware/gcp-snp.log" >&2; exit 1; }
-  hardware_result_is gcp-snp '.levels == {collection: "pass", platform: "pass", image: "not-applicable"} and .evidence == "sev-snp" and .environment == "gcp"'
-  if GCP_CONFIRM='' run_hardware_gcp gcp-unconfirmed cloud-service.sh gcp-tdx "$hardware_output" > "${tmp}/hardware/gcp-unconfirmed.log" 2>&1; then exit 1; fi
-  hardware_result_is gcp-unconfirmed '.levels == {collection: "fail", platform: "not-run", image: "not-run"}'
-  [[ ! -s "${tmp}/hardware/gcp-unconfirmed/calls" ]]
-
-  # The same flow for the Azure services. Both issue virtual TPM evidence, so
-  # only the hardware inside it tells them apart.
-  cp "${azure_output}/disk.vhd" "$hardware_output/"
-  (cd "$hardware_output" && sha256sum disk.raw disk.raw.tar.gz disk.vhd services.json > SHA256SUMS)
-  run_hardware_azure() {
-    local name="$1"
-    AZURE_SUBSCRIPTION=lab-subscription AZURE_LOCATION=westeurope AWS_CONFIRM="${AZURE_CONFIRM-azure:lab-subscription:westeurope}" \
-      FAKE_AZ_LOG="${tmp}/hardware/${name}/calls" FAKE_AZ_DIR="${tmp}/hardware/${name}" FAKE_AZ_GUEST=1 \
-      run_hardware "$@"
-  }
-  for service in azure-snp azure-tdx; do
-    run_hardware_azure "$service" cloud-service.sh "$service" "$hardware_output" --certificate-identity fixture > "${tmp}/hardware/${service}.log" 2>&1 ||
-      { cat "${tmp}/hardware/${service}.log" >&2; exit 1; }
-    hardware_result_is "$service" '.levels == {collection: "pass", platform: "pass", image: "pass"} and .evidence == "azure-vtpm" and
-      .imageLink == "via-vtpm" and .environment == "azure" and ([.negativeCases[] | select(.outcome != "rejected")] | length) == 0'
-    [[ "$(sed 's/ --.*//' "${tmp}/hardware/${service}/calls" | tail -n 1)" == 'group delete' && -z "$(ls "${tmp}/hardware/${service}/state")" ]]
-  done
-  # The image level of an Azure service rests on a paravisor that nothing was compared with; the result says so.
-  hardware_result_is azure-snp '.notCompared == ["azure-snp.PARAVISOR"]'
-  hardware_result_is azure-tdx '.notCompared == ["azure-tdx.PARAVISOR"]'
-  hardware_result_is ec2 '.notCompared == []'
-  # The evidence of an SEV-SNP instance does not pass for the TDX service, and the reverse.
-  hardware_result_is azure-snp '[.negativeCases[].name] | index("evidence-presented-for-azure-tdx") != null and index("evidence-presented-for-aws-ec2") != null'
-  hardware_result_is azure-tdx '[.negativeCases[].name] | index("evidence-presented-for-azure-snp") != null'
-  grep -q '"hardware": "tdx"' <(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' "${tmp}/hardware/azure-tdx/results/evidence.json")
-  if AZURE_CONFIRM='' run_hardware_azure azure-unconfirmed cloud-service.sh azure-snp "$hardware_output" > "${tmp}/hardware/azure-unconfirmed.log" 2>&1; then exit 1; fi
-  hardware_result_is azure-unconfirmed '.levels == {collection: "fail", platform: "not-run", image: "not-run"}'
-  [[ ! -s "${tmp}/hardware/azure-unconfirmed/calls" ]]
-  rm "${hardware_output}/provenance.sigstore.json"
-  expect_failure hardware-unsigned 'is not signed; the image level needs a signed build' run_hardware bad cloud-service.sh aws-ec2 "$hardware_output"
-  ok "hardware: a cloud-service run reaches the levels of its service, checks the rejections, removes its resources and writes a result"
-
-  hardware_nitro="${tmp}/hardware-nitro"
-  mkdir -p "$hardware_nitro" "${tmp}/hardware-nitro-other"
-  printf 'fixture enclave image\n' > "${hardware_nitro}/enclave.eif"
-  (cd "$hardware_nitro" && sha256sum enclave.eif > SHA256SUMS)
-  : > "${hardware_nitro}/SHA256SUMS.sigstore.json"
-  : > "${hardware_nitro}/provenance.sigstore.json"
-  : > "${tmp}/hardware-nitro-other/other-build"
-  printf '\177ELF stand-in\n' > "${tmp}/hardware/teesta-linux"
-  chmod +x "${tmp}/hardware/teesta-linux"
-  TEESTA_LINUX="${tmp}/hardware/teesta-linux" OTHER_BUILD="${tmp}/hardware-nitro-other" \
-    run_hardware enclave aws-nitro-enclave.sh "$hardware_nitro" > "${tmp}/hardware/enclave.log" 2>&1 || { cat "${tmp}/hardware/enclave.log" >&2; exit 1; }
-  hardware_result_is enclave '.levels == {collection: "pass", platform: "pass", image: "pass"} and .environment == "AWS Nitro Enclaves" and
-    ([.negativeCases[] | .name + ":" + .outcome] == ["replayed-evidence:rejected", "modified-document:rejected", "unbound-key-hash:rejected",
-      "evidence-of-another-build:rejected", "debug-mode-enclave:rejected"])'
-  # Two parent instances, one after the other: the run and the debug-mode run.
-  [[ "$(grep -c '^ec2 run-instances' "${tmp}/hardware/enclave/calls")" == 2 && "$(grep -c '^ec2 terminate-instances' "${tmp}/hardware/enclave/calls")" == 2 ]]
-  [[ -z "$(ls "${tmp}/hardware/enclave/state")" ]]
-  TEESTA_LINUX="${tmp}/hardware/teesta-linux" SKIP_DEBUG=1 run_hardware enclave-no-debug aws-nitro-enclave.sh "$hardware_nitro" > /dev/null 2>&1
-  [[ "$(grep -c '^ec2 run-instances' "${tmp}/hardware/enclave-no-debug/calls")" == 1 ]]
-  expect_failure hardware-enclave-not-linux 'is not a Linux binary; set TEESTA_LINUX' \
-    env TEESTA_LINUX="${fixtures}/bin/teesta-stand-in" bash -c "PATH='${fixtures}/bin':\$PATH TEESTA='${fixtures}/bin/teesta-stand-in' bash '${images_dir}/tests/hardware/aws-nitro-enclave.sh' '${hardware_nitro}'"
-  ok "hardware: an enclave run reaches three levels, rejects replayed, modified, unbound and debug-mode evidence, and removes both parents"
-else
-  printf '# hardware: the flow of the validation runs was not checked here: jq is not installed\n'
+run_cvm_runner runner-cvm-tpm "${swtpm_bin}:${runner_path}"
+[[ "$runner_status" == 0 ]]
+[[ "$(<"${tmp}/runner-cvm-tpm.out")" == 'Booting cvm under QEMU, outside a TEE: nothing is measured' ]]
+tpm_state="$(sed -n 's/^dir=//p' "$swtpm_args")"
+[[ "$tpm_state" == "${tmp}/runner-tmp/run-qemu-tpm."* ]]
+printf '%s\n' socket --tpm2 --terminate --tpmstate "dir=${tpm_state}" --ctrl "type=unixio,path=${tpm_state}/swtpm.sock" | cmp -s - "$swtpm_args"
+printf '%s\n' "${cvm_boot_args[@]}" -chardev "socket,id=chrtpm,path=${tpm_state}/swtpm.sock" \
+  -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0 "${cvm_console_args[@]}" > "${cvm_args}.expected"
+cmp -s "$cvm_args" "${cvm_args}.expected" || { diff "${cvm_args}.expected" "$cvm_args" >&2; exit 1; }
+if grep -q -e 'sev-snp-guest' -e 'tdx-guest' -e 'nitro' -e 'confidential-guest-support' -e 'memory-encryption' -e '-object' \
+  -e '-kernel' -e '-initrd' -e '-append' "$cvm_args"; then
+  printf 'run-qemu.sh of cvm asks QEMU for a confidential guest or boots a kernel of its own\n' >&2
+  exit 1
 fi
+grep -qx -F -- 'cvm: a software TPM 2.0 (swtpm) is attached: its PCRs are those of this boot under QEMU' "${tmp}/runner-cvm-tpm.err"
+grep -qx -F -- "cvm: booting disk.raw through firmware.fd (1024 MiB, 1 vCPU, ${runner_accelerator})" "${tmp}/runner-cvm-tpm.err"
+no_tpm_left
+# Every file of the output is as the build wrote it.
+(cd "${tmp}/output/cvm" && sha256sum -c SHA256SUMS >/dev/null)
+ok "cvm run-qemu.sh: boots the disk through the firmware, both read-only, with ${runner_accel}, no confidential guest and a software TPM 2.0 whose state is removed afterwards"
+
+run_cvm_runner runner-cvm-no-tpm "$runner_path"
+[[ "$runner_status" == 0 ]]
+grep -qx -F -- 'cvm: swtpm is not installed: booting without a TPM' "${tmp}/runner-cvm-no-tpm.err"
+printf '%s\n' "${cvm_boot_args[@]}" "${cvm_console_args[@]}" > "${cvm_args}.expected"
+cmp -s "$cvm_args" "${cvm_args}.expected" || { diff "${cvm_args}.expected" "$cvm_args" >&2; exit 1; }
+no_tpm_left
+ok "cvm run-qemu.sh: without swtpm it says that it boots without a TPM, and attaches none"
+
+FAKE_QEMU_VERSION=2.10.0 run_cvm_runner runner-cvm-old-tpm "${swtpm_bin}:${runner_path}"
+[[ "$runner_status" == 0 && ! -e "$swtpm_args" ]]
+grep -q -F -- 'is QEMU 2.10, older than 2.11: booting without a TPM' "${tmp}/runner-cvm-old-tpm.err"
+cmp -s "$cvm_args" "${cvm_args}.expected"
+FAKE_QEMU_VERSION=2.8.1 run_cvm_runner runner-cvm-old-qemu "${swtpm_bin}:${runner_path}"
+[[ "$runner_status" == 1 && ! -e "$swtpm_args" && ! -e "$cvm_args" ]]
+grep -q -F -- 'is QEMU 2.8: the boot needs 2.9 or later' "${tmp}/runner-cvm-old-qemu.err"
+ok "cvm run-qemu.sh: a QEMU before 2.11 boots without the software TPM; exit status 1 for a QEMU before 2.9"
+
+run_cvm_runner runner-cvm-options "${swtpm_bin}:${runner_path}" --memory 2048 --timeout 30 --qemu "${qemu_bin}/qemu-system-x86_64" -- -d guest_errors
+[[ "$runner_status" == 0 ]]
+[[ "$(tr '\n' ' ' < "$cvm_args")" == *" -m 2048 -smp 1 "*" -device tpm-tis,tpmdev=tpm0 "*" -serial stdio -no-reboot -d guest_errors " ]]
+no_tpm_left
+FAKE_QEMU_SLEEP=60 run_cvm_runner runner-cvm-timeout "${swtpm_bin}:${runner_path}" --timeout 1
+[[ "$runner_status" == 1 && -s "$swtpm_args" ]]
+grep -q -F -- 'the guest did not power off within 1 seconds' "${tmp}/runner-cvm-timeout.err"
+no_tpm_left
+mkdir -p "${tmp}/swtpm-broken"
+printf '#!/bin/sh\nexit 1\n' > "${tmp}/swtpm-broken/swtpm"
+chmod +x "${tmp}/swtpm-broken/swtpm"
+run_cvm_runner runner-cvm-broken-tpm "${tmp}/swtpm-broken:${runner_path}"
+[[ "$runner_status" == 1 && ! -e "$cvm_args" ]]
+grep -qx -F -- 'cvm: swtpm did not start' "${tmp}/runner-cvm-broken-tpm.err"
+no_tpm_left
+ok "cvm run-qemu.sh: --memory, --qemu and the arguments after --; exit status 1 after the timeout and for a software TPM that does not start, and no state is left"
 
 # --- cca --------------------------------------------------------------------
 
@@ -1880,72 +2021,77 @@ done
 printf 'rmm=fixture://rmm@00a1\nedk2=fixture://edk2@00e1\ntfa=fixture://tfa@0071\n' > "${cca_cache}/out/firmware.stamp"
 printf 'linux=fixture://linux@0011 config=2\n' > "${cca_cache}/out/kernel.stamp"
 printf 'dtc=fixture://dtc@00d1\nkvmtool=fixture://kvmtool@0061\n' > "${cca_cache}/out/kvmtool.stamp"
-cca_artifacts=flash.bin,Image,host-initrd.cpio.gz,realm-initrd.cpio.gz,realm-cmdline.txt,run-emu.sh
+cca_artifacts=flash.bin,Image,host-initrd.cpio.gz,realm-initrd.cpio.gz,realm-cmdline.txt,run-qemu.sh
+# The target file selects the qemu profile, its only one, for every build.
 cca_pins=(
+  PROFILES=qemu
   RMM_REPO=fixture://rmm RMM_COMMIT=00a1 EDK2_REPO=fixture://edk2 EDK2_COMMIT=00e1
   TFA_REPO=fixture://tfa TFA_COMMIT=0071 LINUX_REPO=fixture://linux LINUX_COMMIT=0011
   DTC_REPO=fixture://dtc DTC_COMMIT=00d1 KVMTOOL_REPO=fixture://kvmtool KVMTOOL_COMMIT=0061
 )
 
-run_guest cca cca-emu "${tmp}/output/cca-tool" dir "${fixtures}/payload/hello" "$cca_artifacts" RIM \
-  CACHE_DIR="$cca_cache" "${cca_pins[@]}" GUEST_TOOL="${tmp}/teesta-linux-arm64" GUEST_TOOL_REF=teesta-linux-arm64 \
-  > "${tmp}/cca-tool.log"
-check_output "${tmp}/output/cca-tool" cca-emu cca "$cca_artifacts" RIM
-initrd_list "${tmp}/output/cca-tool/realm-initrd.cpio.gz" | grep -qx 'teesta/teesta'
-gzip -dc "${tmp}/output/cca-tool/realm-initrd.cpio.gz" | (mkdir -p "${tmp}/cca-tool-initrd" && cd "${tmp}/cca-tool-initrd" && cpio -i --quiet init)
-grep -q '^/teesta/teesta attest evidence --request auto ' "${tmp}/cca-tool-initrd/init"
-grep -q '"guest-tool"' "${tmp}/output/cca-tool/manifest.json"
-expect_failure cca-tool-arch 'is not built for aarch64' \
-  run_guest cca cca-emu "${tmp}/output/cca-bad-tool" dir "${fixtures}/payload/hello" "$cca_artifacts" RIM \
-  CACHE_DIR="$cca_cache" "${cca_pins[@]}" GUEST_TOOL="$guest_tool"
-ok "cca: the guest tool for aarch64 is packaged into the realm initramfs"
-
-run_guest cca cca-emu "${tmp}/output/cca-emu" dir "${fixtures}/payload/hello" "$cca_artifacts" RIM \
+run_guest cca "${tmp}/output/cca" dir "${fixtures}/payload/hello" "$cca_artifacts" RIM \
   CACHE_DIR="$cca_cache" "${cca_pins[@]}" > "${tmp}/cca.log"
-check_output "${tmp}/output/cca-emu" cca-emu cca "$cca_artifacts" RIM
+check_output "${tmp}/output/cca" cca "$cca_artifacts" RIM
 grep -q 'reusing cached firmware' "${tmp}/cca.log"
-initrd_list "${tmp}/output/cca-emu/realm-initrd.cpio.gz" > "${tmp}/cca-realm.list"
+initrd_list "${tmp}/output/cca/realm-initrd.cpio.gz" > "${tmp}/cca-realm.list"
 grep -qx 'payload/run' "${tmp}/cca-realm.list"
 grep -qx 'init' "${tmp}/cca-realm.list"
-initrd_list "${tmp}/output/cca-emu/host-initrd.cpio.gz" > "${tmp}/cca-host.list"
+initrd_list "${tmp}/output/cca/host-initrd.cpio.gz" > "${tmp}/cca-host.list"
 for file in init bin/lkvm realm/Image realm/initrd.cpio.gz realm/cmdline; do
   grep -qx "$file" "${tmp}/cca-host.list"
 done
-gzip -dc "${tmp}/output/cca-emu/host-initrd.cpio.gz" |
+gzip -dc "${tmp}/output/cca/host-initrd.cpio.gz" |
   (mkdir -p "${tmp}/cca-host" && cd "${tmp}/cca-host" && cpio -i -d --quiet realm/initrd.cpio.gz realm/cmdline)
-cmp -s "${tmp}/cca-host/realm/initrd.cpio.gz" "${tmp}/output/cca-emu/realm-initrd.cpio.gz"
+cmp -s "${tmp}/cca-host/realm/initrd.cpio.gz" "${tmp}/output/cca/realm-initrd.cpio.gz"
 [[ "$(<"${tmp}/cca-host/realm/cmdline")" == 'console=hvc0 quiet loglevel=4' ]]
-gzip -dc "${tmp}/output/cca-emu/realm-initrd.cpio.gz" | (mkdir -p "${tmp}/cca-realm" && cd "${tmp}/cca-realm" && cpio -i --quiet init)
+gzip -dc "${tmp}/output/cca/realm-initrd.cpio.gz" | (mkdir -p "${tmp}/cca-realm" && cd "${tmp}/cca-realm" && cpio -i --quiet init)
 grep -q 'ip addr add 10.10.0.2/24 dev eth0' "${tmp}/cca-realm/init"
-[[ -x "${tmp}/output/cca-emu/run-emu.sh" ]]
+[[ -x "${tmp}/output/cca/run-qemu.sh" ]]
 ok "cca: realm initramfs nested in the host initramfs with lkvm and the realm kernel"
 
-# A request disk goes from the launcher to the CCA host and on to the realm.
-gzip -dc "${tmp}/output/cca-emu/host-initrd.cpio.gz" | (cd "${tmp}/cca-host" && cpio -i --quiet init)
-grep -q -F 'head -c 16 "$disk"' "${tmp}/cca-host/init"
-grep -q -F '${request:+--disk "${request},ro"}' "${tmp}/cca-host/init"
-mkdir -p "${tmp}/cca-run"
-cat > "${tmp}/cca-run/qemu" <<'QEMUEOF'
-#!/bin/sh
-printf '%s\n' "$@"
-QEMUEOF
-chmod +x "${tmp}/cca-run/qemu"
-printf 'TEESTA-REQUEST-1\n' > "${tmp}/cca-run/request.img"
-QEMU="${tmp}/cca-run/qemu" CONSOLE_LOG=- REQUEST_DISK="${tmp}/cca-run/request.img" \
-  bash "${tmp}/output/cca-emu/run-emu.sh" > "${tmp}/cca-run/with-request.args" 2>/dev/null
-grep -qx "file=${tmp}/cca-run/request.img,format=raw,if=none,id=teesta-request,readonly=on" "${tmp}/cca-run/with-request.args"
-grep -qx 'virtio-blk-pci,drive=teesta-request' "${tmp}/cca-run/with-request.args"
-QEMU="${tmp}/cca-run/qemu" CONSOLE_LOG=- bash "${tmp}/output/cca-emu/run-emu.sh" > "${tmp}/cca-run/without-request.args" 2>/dev/null
-! grep -q 'teesta-request' "${tmp}/cca-run/without-request.args"
-expect_failure cca-missing-request-disk 'missing request disk' \
-  env QEMU="${tmp}/cca-run/qemu" CONSOLE_LOG=- REQUEST_DISK="${tmp}/cca-run/missing.img" bash "${tmp}/output/cca-emu/run-emu.sh"
-ok "cca: run-emu.sh attaches a request disk, and the host passes it to the realm read-only"
+expect_failure cca-no-profile 'no profile is selected; the cca target builds its profile qemu' \
+  run_guest cca "${tmp}/output/cca-bad" dir "${fixtures}/payload/hello" "$cca_artifacts" RIM \
+  CACHE_DIR="$cca_cache" "${cca_pins[@]}" PROFILES=
+expect_failure cca-unknown-profile 'the cca target has the profile qemu, got: imx95' \
+  run_guest cca "${tmp}/output/cca-bad" dir "${fixtures}/payload/hello" "$cca_artifacts" RIM \
+  CACHE_DIR="$cca_cache" "${cca_pins[@]}" PROFILES=imx95
 
-[[ "$(measurement "${tmp}/output/cca-emu/measurements.json" RIM status)" == not-computed ]]
-[[ -n "$(measurement "${tmp}/output/cca-emu/measurements.json" RIM reason)" ]]
-[[ "$(measurement "${tmp}/output/cca-emu/measurements.json" realm_initrd_sha256 value)" == \
-  "$(sha256sum "${tmp}/output/cca-emu/realm-initrd.cpio.gz" | cut -d ' ' -f 1)" ]]
-python3 - "${tmp}/output/cca-emu/manifest.json" <<'PYEOF'
+# run-qemu.sh boots the stack as it was built and attaches nothing to it.
+cca_first="Booting cca under QEMU's emulation of Arm CCA: not rooted in hardware"
+grep -qx 'target=cca' "${tmp}/output/cca/run-qemu.sh"
+check_runner "${tmp}/output/cca" cca 'Arm CCA' flash.bin
+FAKE_QEMU_ARGS="${tmp}/cca-qemu.args" CONSOLE_LOG=- run_runner cca-runner bash "${tmp}/output/cca/run-qemu.sh"
+[[ "$runner_status" == 0 ]]
+[[ "$(<"${tmp}/cca-runner.out")" == "$cca_first" ]]
+cca_args="$(tr '\n' ' ' < "${tmp}/cca-qemu.args")"
+[[ "$cca_args" == "-M virt,virtualization=on,secure=on,gic-version=3,acpi=off -cpu max,x-rme=on,sme=off,pauth-impdef=on -accel tcg,thread=multi -m 3G -smp 4 -bios ${tmp}/output/cca/flash.bin -kernel ${tmp}/output/cca/Image -initrd ${tmp}/output/cca/host-initrd.cpio.gz -append console=ttyAMA0 kvm-arm.mode=rmm rdinit=/init cca.realm_mem=512 cca.realm_cpus=1 "*" -net none -nographic -monitor none -no-reboot -serial stdio " ]]
+if grep -q -e 'virtio-blk' -e 'request' -e 'sev-snp-guest' -e 'tdx-guest' -e 'nitro' "${tmp}/cca-qemu.args"; then
+  printf 'run-qemu.sh attaches a disk to the CCA host or launches a guest of another TEE\n' >&2
+  exit 1
+fi
+ok "cca: run-qemu.sh boots the firmware, the host and the realm with QEMU's RME emulation"
+
+FAKE_QEMU_ARGS="${tmp}/cca-qemu.args" run_runner cca-runner-options bash "${tmp}/output/cca/run-qemu.sh" \
+  --memory 4096 --timeout 30 --qemu "${qemu_bin}/qemu-system-aarch64" -- -d guest_errors
+[[ "$runner_status" == 0 ]]
+cca_args="$(tr '\n' ' ' < "${tmp}/cca-qemu.args")"
+[[ "$cca_args" == *" -m 4096 -smp 4 "*" -serial file:${tmp}/output/cca/console.log -d guest_errors " ]]
+rm -f -- "${tmp}/output/cca/console.log"
+FAKE_QEMU_ARGS="${tmp}/cca-qemu.args" FAKE_QEMU_SLEEP=60 CONSOLE_LOG=- \
+  run_runner cca-runner-timeout bash "${tmp}/output/cca/run-qemu.sh" --timeout 1
+[[ "$runner_status" == 1 ]]
+grep -q -F -- 'the guest did not power off within 1 seconds' "${tmp}/cca-runner-timeout.err"
+FAKE_QEMU_VERSION=8.2.2 CONSOLE_LOG=- run_runner cca-runner-old-qemu bash "${tmp}/output/cca/run-qemu.sh"
+[[ "$runner_status" == 1 ]]
+grep -q -F -- 'is QEMU 8.2: the boot needs 9.0 or later' "${tmp}/cca-runner-old-qemu.err"
+ok "cca run-qemu.sh: --memory, --qemu and the arguments after --; exit status 1 after the timeout and for a QEMU that is too old"
+
+[[ "$(measurement "${tmp}/output/cca/measurements.json" RIM status)" == not-computed ]]
+[[ -n "$(measurement "${tmp}/output/cca/measurements.json" RIM reason)" ]]
+[[ "$(measurement "${tmp}/output/cca/measurements.json" realm_initrd_sha256 value)" == \
+  "$(sha256sum "${tmp}/output/cca/realm-initrd.cpio.gz" | cut -d ' ' -f 1)" ]]
+python3 - "${tmp}/output/cca/manifest.json" <<'PYEOF'
 import json
 import pathlib
 import sys
@@ -1961,63 +2107,317 @@ printf '#!/usr/bin/env bash\n[[ "$1" != -C || "$3" != fetch ]] || exit 1\nexec %
 printf '#!/usr/bin/env bash\nexit 0\n' > "${fake_bin}/cmake"
 chmod +x "${fake_bin}/git" "${fake_bin}/cmake"
 expect_failure cca-stale-cache 'could not fetch rmm commit 00a2' \
-  run_guest cca cca-emu "${tmp}/output/cca-bad" dir "${fixtures}/payload/hello" "$cca_artifacts" RIM \
+  run_guest cca "${tmp}/output/cca-bad" dir "${fixtures}/payload/hello" "$cca_artifacts" RIM \
   CACHE_DIR="$cca_cache" "${cca_pins[@]}" RMM_COMMIT=00a2 PATH="${fake_bin}:${fixtures}/bin:$PATH"
 rm -f -- "${fake_bin}/git" "${fake_bin}/cmake"
 printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\076\000' > "${tmp}/x86-binary"
 chmod +x "${tmp}/x86-binary"
 expect_failure cca-wrong-architecture 'is not built for aarch64' \
-  run_guest cca cca-emu "${tmp}/output/cca-bad" binary "${tmp}/x86-binary" "$cca_artifacts" RIM \
+  run_guest cca "${tmp}/output/cca-bad" binary "${tmp}/x86-binary" "$cca_artifacts" RIM \
   CACHE_DIR="$cca_cache" "${cca_pins[@]}"
 expect_failure cca-no-entrypoint 'payload entrypoint /payload/run is missing or not executable' \
-  run_guest cca cca-emu "${tmp}/output/cca-bad" dir "${fixtures}/payload/no-entrypoint" "$cca_artifacts" RIM \
+  run_guest cca "${tmp}/output/cca-bad" dir "${fixtures}/payload/no-entrypoint" "$cca_artifacts" RIM \
   CACHE_DIR="$cca_cache" "${cca_pins[@]}"
 [[ ! -e "${tmp}/output/cca-bad/manifest.json" ]]
 ok "cca: refused builds leave no manifest"
 
-# --- packer fetch -----------------------------------------------------------
+# --- optee ------------------------------------------------------------------
 
-packer_fixture="${tmp}/packer-release"
-packer_tools="${tmp}/packer-tools"
-mkdir -p "$packer_fixture" "$packer_tools"
-packer_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-packer_arch="$(uname -m)"
-case "$packer_arch" in
-  x86_64|amd64) packer_arch=amd64 ;;
-  aarch64|arm64) packer_arch=arm64 ;;
-esac
-packer_archive="${packer_fixture}/packer_1.16.3_${packer_os}_${packer_arch}.zip"
-python3 - "$packer_archive" <<'PYEOF'
+# The pipeline runs against stand-ins: the trees of OP-TEE OS and TF-A in
+# tests/fixtures/optee as Git repositories, a cross compiler that writes the
+# header of an arm64 ELF file, and the other components as cached builds.
+# The keys are made here: the fixtures hold none.
+if ! command -v openssl >/dev/null 2>&1; then
+  printf '# optee: the pipeline was not checked here: openssl is not installed\n'
+else
+optee="${tmp}/optee"
+optee_cache="${optee}/cache"
+optee_project="${optee}/project"
+optee_client="${optee_cache}/out/optee-client/usr"
+mkdir -p "${optee_client}/sbin" "${optee_client}/include" "${optee_client}/lib" "${optee}/sysroot" "${optee}/keys" "${optee}/repos"
+cp -R "${fixtures}/optee/project" "$optee_project"
+mkdir -p "${optee_project}/keys"
+openssl genrsa -out "${optee}/keys/development.pem" 2048 2>/dev/null
+openssl genrsa -out "${optee_project}/keys/ta.pem" 2048 2>/dev/null
+printf 'not a key\n' > "${optee_project}/keys/notes.txt"
+
+# optee_repository NAME: the stand-in tree NAME as a repository; prints its commit.
+optee_repository() {
+  local repository="${optee}/repos/$1"
+  cp -R "${fixtures}/optee/$1" "$repository"
+  if [[ "$1" == optee_os ]]; then
+    install -D -m 0644 "${optee}/keys/development.pem" "${repository}/keys/default_ta.pem"
+  fi
+  git -C "$repository" init -q
+  git -C "$repository" config user.email smoke@example.invalid
+  git -C "$repository" config user.name "Images smoke test"
+  git -C "$repository" config commit.gpgsign false
+  git -C "$repository" add -A -f .
+  git -C "$repository" commit -qm "fixture $1"
+  git -C "$repository" rev-parse HEAD
+}
+optee_os_commit="$(optee_repository optee_os)"
+optee_tfa_commit="$(optee_repository tfa)"
+
+printf 'fixture:tee-supplicant\n' > "${optee_client}/sbin/tee-supplicant"
+chmod +x "${optee_client}/sbin/tee-supplicant"
+printf 'fixture:tee_client_api.h\n' > "${optee_client}/include/tee_client_api.h"
+printf 'fixture:libteec\n' > "${optee_client}/lib/libteec.so.2"
+printf 'fixture:ld\n' > "${optee}/sysroot/ld-linux-aarch64.so.1"
+printf 'fixture:libc\n' > "${optee}/sysroot/libc.so.6"
+for file in QEMU_EFI.fd Image; do
+  printf 'fixture:%s\n' "$file" > "${optee_cache}/out/${file}"
+done
+printf 'optee-client=fixture://optee-client@00c1 config=1\n' > "${optee_cache}/out/optee-client.stamp"
+printf 'edk2=fixture://edk2@00e1 config=1\n' > "${optee_cache}/out/edk2.stamp"
+printf 'linux=fixture://linux@0011 config=1\n' > "${optee_cache}/out/kernel.stamp"
+optee_artifacts=flash.bin,Image,initrd.cpio.gz,cmdline.txt,run-qemu.sh
+optee_measurements=flash_sha256,kernel_sha256,initrd_sha256
+optee_ta_hello=5b9e0e41-2636-11e1-ad9e-0002a5d5c51b
+optee_ta_second=6c0f1f52-3747-12f2-be0f-1113b6e6d62c
+# The target file selects the qemu profile, its only one, for every build.
+optee_pins=(
+  PROFILES=qemu CACHE_DIR="$optee_cache" FAKE_SYSROOT="${optee}/sysroot"
+  OPTEE_OS_REPO="${optee}/repos/optee_os" OPTEE_OS_COMMIT="$optee_os_commit"
+  OPTEE_CLIENT_REPO=fixture://optee-client OPTEE_CLIENT_COMMIT=00c1
+  TFA_REPO="${optee}/repos/tfa" TFA_COMMIT="$optee_tfa_commit"
+  EDK2_REPO=fixture://edk2 EDK2_COMMIT=00e1 LINUX_REPO=fixture://linux LINUX_COMMIT=0011
+  PATH="${fixtures}/optee/bin:${fixtures}/bin:$PATH"
+)
+
+# write_optee_config VARIANT: teesta-optee.toml of the fixture project.
+write_optee_config() {
+  local tas='tas = ["hello/ta", "second/ta"]' host='host = ["hello/host"]' start='start = "optee_fixture_hello"'
+  local top="" env=$'[env]\nCFG_TEE_TA_LOG_LEVEL = 2' signing=$'[signing]\nkey = "optee-development"'
+  case "$1" in
+    development) ;;
+    caller) signing=$'[signing]\nprivate_key = "keys/ta.pem"' ;;
+    no-tas) tas="" ;;
+    empty-tas) tas='tas = []' ;;
+    outside) tas='tas = ["../elsewhere/ta"]' ;;
+    absolute) host='host = ["/etc"]' ;;
+    no-makefile) tas='tas = ["hello/ta/include"]' ;;
+    no-signing) signing="" ;;
+    both-keys) signing=$'[signing]\nkey = "optee-development"\nprivate_key = "keys/ta.pem"' ;;
+    key-in-ta) signing=$'[signing]\nprivate_key = "hello/ta/ta.pem"' ;;
+    key-in-host) signing=$'[signing]\nprivate_key = "hello/host/keys/ta.pem"' ;;
+    key-outside) signing=$'[signing]\nprivate_key = "../ta.pem"' ;;
+    not-a-key) signing=$'[signing]\nprivate_key = "keys/notes.txt"' ;;
+    unknown-key) top='variant = "release"' ;;
+    unknown-signing-key) signing=$'[signing]\nkey = "optee-development"\nkey_id = 1' ;;
+    unknown-key-value) signing=$'[signing]\nkey = "none"' ;;
+    no-start) start="" ;;
+    unknown-start) start='start = "no_such_program"' ;;
+    reserved-variable) env=$'[env]\nTA_SIGN_KEY = "keys/other.pem"' ;;
+    *) printf 'unknown optee config variant: %s\n' "$1" >&2; exit 1 ;;
+  esac
+  printf '%s\n' "$tas" "$host" "$start" "$top" "" "$env" "" "$signing" > "${optee_project}/teesta-optee.toml"
+}
+
+# run_optee VARIANT OUTPUT [NAME=VALUE...]: a build of the fixture project.
+run_optee() {
+  local variant="$1" output="$2"
+  shift 2
+  write_optee_config "$variant"
+  run_guest optee "$output" dir "$optee_project" "$optee_artifacts" "$optee_measurements" "${optee_pins[@]}" "$@"
+}
+
+# optee_key_digest KEY: the SHA-256 of the public half as DER, as the manifest records it.
+optee_key_digest() {
+  openssl rsa -in "$1" -pubout -outform DER 2>/dev/null | sha256sum | cut -d ' ' -f 1
+}
+
+# optee_no_private_key OUTPUT: the key of the caller is in no file of the
+# output, the initramfs or the cache.
+optee_no_private_key() {
+  local output="$1" line
+  line="$(sed -n 3p "${optee_project}/keys/ta.pem")"
+  [[ ${#line} -ge 60 ]]
+  rm -rf -- "${optee}/initrd"
+  mkdir -p "${optee}/initrd"
+  gzip -dc "${output}/initrd.cpio.gz" | (cd "${optee}/initrd" && cpio -i -d --quiet)
+  if grep -r -q -F -e "$line" -e 'PRIVATE KEY' "$output" "${optee}/initrd"; then
+    printf 'the output or the initramfs of %s holds a private key\n' "$output" >&2
+    exit 1
+  fi
+  if grep -r -q -F -e "$line" "$optee_cache"; then
+    printf 'the cache holds the private key of the caller\n' >&2
+    exit 1
+  fi
+  if find "$output" "${optee}/initrd" "$optee_cache" -name 'ta.pem' | grep -q .; then
+    printf 'the key file of the caller was copied\n' >&2
+    exit 1
+  fi
+}
+
+run_optee development "${tmp}/output/optee" > "${tmp}/optee.log" 2>&1
+check_output "${tmp}/output/optee" optee "$optee_artifacts" "$optee_measurements"
+grep -q -F "WARNING: the trusted applications are signed with OP-TEE's development key, which is public" "${tmp}/optee.log"
+grep -q 'building OP-TEE OS' "${tmp}/optee.log"
+grep -q 'building TF-A' "${tmp}/optee.log"
+for component in optee-client edk2 kernel; do
+  grep -q "reusing cached ${component}" "${tmp}/optee.log"
+done
+grep -q -F 'fixture OP-TEE OS vexpress-qemu_armv8a ta_arm64 gicv3=y' "${tmp}/output/optee/flash.bin"
+grep -q -F 'fixture BL1 qemu opteed QEMU_GICV3' "${tmp}/output/optee/flash.bin"
+grep -q -F 'fixture:QEMU_EFI.fd' "${tmp}/output/optee/flash.bin"
+ok "optee: OP-TEE OS and TF-A built from their pinned trees, the cached components reused"
+
+for uuid in "$optee_ta_hello" "$optee_ta_second"; do
+  [[ -f "${tmp}/output/optee/${uuid}.ta" ]]
+  grep -q "  ${uuid}.ta\$" "${tmp}/output/optee/SHA256SUMS"
+  [[ "$(measurement "${tmp}/output/optee/measurements.json" "ta_${uuid}_sha256" value)" == \
+    "$(sha256sum "${tmp}/output/optee/${uuid}.ta" | cut -d ' ' -f 1)" ]]
+  grep -q -F "signed by $(openssl pkey -in "${optee}/keys/development.pem" -pubout | sha256sum | cut -d ' ' -f 1)" "${tmp}/output/optee/${uuid}.ta"
+  # The build variables of the project reach the make of the application.
+  grep -q -F 'log level 2,' "${tmp}/output/optee/${uuid}.ta"
+done
+[[ "$(find "${tmp}/output/optee" -name '*.ta' | wc -l)" == 2 ]]
+for name in flash_sha256:flash.bin kernel_sha256:Image initrd_sha256:initrd.cpio.gz cmdline_sha256:cmdline.txt; do
+  [[ "$(measurement "${tmp}/output/optee/measurements.json" "${name%%:*}" value)" == \
+    "$(sha256sum "${tmp}/output/optee/${name#*:}" | cut -d ' ' -f 1)" ]]
+done
+ok "optee: one signed .ta for each trusted application in SHA256SUMS, and the digests of the firmware, the kernel, the initramfs and each .ta as measurements"
+
+python3 - "${tmp}/output/optee/manifest.json" "$optee_os_commit" "$optee_tfa_commit" "$(optee_key_digest "${optee}/keys/development.pem")" \
+  "$optee_ta_hello" "$optee_ta_second" <<'PYEOF'
+import json
 import pathlib
 import sys
-import zipfile
 
-archive = pathlib.Path(sys.argv[1])
-with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
-    output.writestr(
-        "packer",
-        "#!/usr/bin/env bash\n"
-        "[[ \"${1:-}\" == version ]] || exit 2\n"
-        "printf 'Packer v1.16.3\\n'\n",
-    )
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+os_commit, tfa_commit, key_digest, hello, second = sys.argv[2:]
+inputs = {item["name"]: item for item in manifest["inputs"]}
+assert {"payload", "busybox", "optee-os", "optee-client", "tf-a", "edk2", "linux", "ta-signing-public-key"} <= set(inputs), inputs
+assert inputs["optee-os"]["digest"] == f"git:{os_commit}" and inputs["tf-a"]["digest"] == f"git:{tfa_commit}", inputs
+assert inputs["optee-client"]["digest"] == "git:00c1" and inputs["linux"]["digest"] == "git:0011", inputs
+assert inputs["ta-signing-public-key"]["digest"] == f"sha256:{key_digest}", inputs["ta-signing-public-key"]
+assert "development key" in inputs["ta-signing-public-key"]["reference"], inputs["ta-signing-public-key"]
+section = manifest["optee"]
+assert section["signing_key"] == "optee-development" and "public" in section["signing_key_note"], section
+assert section["config"] == "teesta-optee.toml" and section["start"] == "optee_fixture_hello", section
+assert section["trusted_applications"] == [
+    {"uuid": hello, "path": "hello/ta", "file": f"{hello}.ta"},
+    {"uuid": second, "path": "second/ta", "file": f"{second}.ta"},
+], section
+assert section["host"] == ["hello/host"], section
 PYEOF
-packer_archive_sha="$(sha256sum "$packer_archive" | cut -d ' ' -f 1)"
-packer_binary="${packer_tools}/packer-1.16.3/packer"
-PACKER_RELEASES_URL="file://${packer_fixture}" PACKER_SHA256="$packer_archive_sha" \
-  bash "${images_dir}/scripts/tools/fetch-packer.sh" 1.16.3 "$packer_binary" >/dev/null
-[[ "$("$packer_binary" version)" == 'Packer v1.16.3' ]]
-already_installed="$(PACKER_RELEASES_URL=file:///unavailable \
-  bash "${images_dir}/scripts/tools/fetch-packer.sh" 1.16.3 "$packer_binary")"
-[[ "$already_installed" == *'already available'* ]]
-ok "packer fetch: pinned archive installed and reused"
+ok "optee: the manifest records the component pins, the public key of the trusted applications, the development key as the signer and the UUIDs"
 
-bad_packer_binary="${packer_tools}/packer-bad-checksum/packer"
-expect_failure packer-checksum 'Packer archive checksum mismatch' \
-  env PACKER_RELEASES_URL="file://${packer_fixture}" PACKER_SHA256="$(printf '0%.0s' {1..64})" \
-  bash "${images_dir}/scripts/tools/fetch-packer.sh" 1.16.3 "$bad_packer_binary"
-[[ ! -e "$bad_packer_binary" ]]
-expect_failure packer-unpinned 'no pinned SHA-256' \
-  env PACKER_SHA256= bash "${images_dir}/scripts/tools/fetch-packer.sh" 1.16.4 \
-  "${packer_tools}/packer-unpinned/packer"
+initrd_list "${tmp}/output/optee/initrd.cpio.gz" > "${tmp}/optee-initrd.list"
+for file in init usr/sbin/tee-supplicant usr/bin/optee_fixture_hello "lib/optee_armtz/${optee_ta_hello}.ta" \
+  "lib/optee_armtz/${optee_ta_second}.ta" lib/libteec.so.2 lib/libc.so.6 lib/ld-linux-aarch64.so.1 bin/busybox; do
+  grep -qx "$file" "${tmp}/optee-initrd.list"
+done
+optee_no_private_key "${tmp}/output/optee"
+cmp -s "${optee}/initrd/lib/optee_armtz/${optee_ta_hello}.ta" "${tmp}/output/optee/${optee_ta_hello}.ta"
+[[ "$(grep -n -m 1 -F 'tee-supplicant -d' "${optee}/initrd/init" | cut -d : -f 1)" -lt \
+  "$(grep -n -x -F 'optee_fixture_hello' "${optee}/initrd/init" | cut -d : -f 1)" ]]
+[[ "$(tail -n 1 "${optee}/initrd/init")" == '/bin/busybox poweroff -f' ]]
+[[ "$(<"${tmp}/output/optee/cmdline.txt")" == 'console=ttyAMA0 loglevel=4 rdinit=/init' ]]
+ok "optee: the initramfs holds tee-supplicant, the program with its libraries and the trusted applications; /init starts tee-supplicant, runs the start command and powers off"
+
+run_optee caller "${tmp}/output/optee-caller" > "${tmp}/optee-caller.log" 2>&1
+check_output "${tmp}/output/optee-caller" optee "$optee_artifacts" "$optee_measurements"
+grep -q 'building OP-TEE OS' "${tmp}/optee-caller.log"
+grep -q 'building TF-A' "${tmp}/optee-caller.log"
+if grep -q 'WARNING' "${tmp}/optee-caller.log"; then
+  printf 'a build with a key of the caller warns about the development key\n' >&2
+  exit 1
+fi
+# OP-TEE OS is given the public half and nothing else; the applications are
+# signed with the key where it lies.
+grep -q -F 'BEGIN PUBLIC KEY' "${optee_cache}/src/optee_os-build/core/ta_pub_key.pem"
+cmp -s "${optee_cache}/src/optee_os-build/core/ta_pub_key.pem" <(openssl rsa -in "${optee_project}/keys/ta.pem" -pubout 2>/dev/null)
+grep -q -F "signed by $(openssl pkey -in "${optee_project}/keys/ta.pem" -pubout | sha256sum | cut -d ' ' -f 1)" \
+  "${tmp}/output/optee-caller/${optee_ta_hello}.ta"
+optee_no_private_key "${tmp}/output/optee-caller"
+if cmp -s "${tmp}/output/optee/flash.bin" "${tmp}/output/optee-caller/flash.bin"; then
+  printf 'the firmware does not change with the key of the trusted applications\n' >&2
+  exit 1
+fi
+python3 - "${tmp}/output/optee-caller/manifest.json" "$(optee_key_digest "${optee_project}/keys/ta.pem")" <<'PYEOF'
+import json
+import pathlib
+import sys
+
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+key = next(item for item in manifest["inputs"] if item["name"] == "ta-signing-public-key")
+assert key["digest"] == f"sha256:{sys.argv[2]}" and key["reference"] == "public half of keys/ta.pem", key
+assert manifest["optee"]["signing_key"] == "caller" and "signing_key_note" not in manifest["optee"], manifest["optee"]
+PYEOF
+ok "optee: a key of the caller signs the applications, OP-TEE OS is rebuilt with its public half, and the private key is in no output, initramfs or cache"
+
+run_optee caller "${tmp}/output/optee-caller" > "${tmp}/optee-caller-again.log" 2>&1
+grep -q 'reusing cached optee-os' "${tmp}/optee-caller-again.log"
+grep -q 'reusing cached firmware' "${tmp}/optee-caller-again.log"
+check_output "${tmp}/output/optee-caller" optee "$optee_artifacts" "$optee_measurements"
+ok "optee: a second build with the same key reuses OP-TEE OS and the firmware"
+
+expect_failure optee-no-tas 'teesta-optee.toml names no trusted application' run_optee no-tas "${tmp}/output/optee-bad"
+expect_failure optee-empty-tas 'teesta-optee.toml names no trusted application' run_optee empty-tas "${tmp}/output/optee-bad"
+expect_failure optee-path-outside-the-payload 'must be a path in the payload, got: ../elsewhere/ta' run_optee outside "${tmp}/output/optee-bad"
+expect_failure optee-absolute-path 'must be a path in the payload, got: /etc' run_optee absolute "${tmp}/output/optee-bad"
+expect_failure optee-directory-without-makefile 'hello/ta/include has no Makefile' run_optee no-makefile "${tmp}/output/optee-bad"
+expect_failure optee-no-signing-choice 'signing in teesta-optee.toml is missing' run_optee no-signing "${tmp}/output/optee-bad"
+expect_failure optee-both-signing-choices 'names both key and private_key' run_optee both-keys "${tmp}/output/optee-bad"
+expect_failure optee-key-in-a-trusted-application 'private_key hello/ta/ta.pem lies in the trusted application (hello/ta), which is copied into the build tree' \
+  run_optee key-in-ta "${tmp}/output/optee-bad"
+expect_failure optee-key-in-a-program 'private_key hello/host/keys/ta.pem lies in the normal-world program (hello/host), which is copied into the build tree' \
+  run_optee key-in-host "${tmp}/output/optee-bad"
+expect_failure optee-key-outside-the-payload 'must be a path in the payload, got: ../ta.pem' run_optee key-outside "${tmp}/output/optee-bad"
+expect_failure optee-key-file-is-no-key 'keys/notes.txt is not a PEM RSA private key' run_optee not-a-key "${tmp}/output/optee-bad"
+expect_failure optee-unknown-key 'teesta-optee.toml has unknown keys: variant' run_optee unknown-key "${tmp}/output/optee-bad"
+expect_failure optee-unknown-signing-key 'has unknown keys: key_id' run_optee unknown-signing-key "${tmp}/output/optee-bad"
+expect_failure optee-unknown-key-value 'key must be optee-development, got: none' run_optee unknown-key-value "${tmp}/output/optee-bad"
+expect_failure optee-no-start 'teesta-optee.toml names no start command' run_optee no-start "${tmp}/output/optee-bad"
+expect_failure optee-unknown-start 'runs no_such_program, which is not a program of the image' run_optee unknown-start "${tmp}/output/optee-bad"
+expect_failure optee-reserved-variable 'TA_SIGN_KEY is set by the build' run_optee reserved-variable "${tmp}/output/optee-bad"
+expect_failure optee-no-config 'the payload has no other.toml' run_optee development "${tmp}/output/optee-bad" OPTEE_CONFIG=other.toml
+expect_failure optee-no-profile 'no profile is selected; the optee target builds its profile qemu' \
+  run_optee development "${tmp}/output/optee-bad" PROFILES=
+expect_failure optee-unknown-profile 'the optee target has the profile qemu, got: imx95' \
+  run_optee development "${tmp}/output/optee-bad" PROFILES=imx95
+[[ ! -e "${tmp}/output/optee-bad/manifest.json" ]]
+ok "optee: refused builds leave no manifest"
+
+# run-qemu.sh boots the stack as it was built, with the secure world on.
+optee_first="Booting optee under QEMU's emulation of Arm TrustZone: not rooted in hardware"
+grep -qx "target='optee'" "${tmp}/output/optee/run-qemu.sh"
+grep -qx "cmdline='console=ttyAMA0 loglevel=4 rdinit=/init'" "${tmp}/output/optee/run-qemu.sh"
+check_runner "${tmp}/output/optee" optee 'Arm TrustZone' flash.bin
+[[ ! -e "${tmp}/output/optee/secure.log" ]]
+FAKE_QEMU_ARGS="${tmp}/optee-qemu.args" SECURE_LOG="${tmp}/optee-secure/secure.log" \
+  run_runner optee-runner bash "${tmp}/output/optee/run-qemu.sh"
+[[ "$runner_status" == 0 ]]
+[[ "$(<"${tmp}/optee-runner.out")" == "$optee_first" ]]
+[[ -f "${tmp}/optee-secure/secure.log" ]]
+optee_args="$(tr '\n' ' ' < "${tmp}/optee-qemu.args")"
+[[ "$optee_args" == "-M virt,secure=on,gic-version=3,acpi=off -cpu cortex-a57 -accel tcg,thread=multi -m 1024 -smp 2 -bios ${tmp}/output/optee/flash.bin -kernel ${tmp}/output/optee/Image -initrd ${tmp}/output/optee/initrd.cpio.gz -append console=ttyAMA0 loglevel=4 rdinit=/init -net none -nographic -monitor none -no-reboot -serial stdio -serial file:${tmp}/optee-secure/secure.log " ]]
+if grep -q -e 'sev-snp-guest' -e 'tdx-guest' -e 'nitro' -e 'x-rme' "${tmp}/optee-qemu.args"; then
+  printf 'run-qemu.sh of optee launches a guest of another TEE\n' >&2
+  exit 1
+fi
+ok "optee: run-qemu.sh boots the firmware and the normal world with secure=on, the normal-world console on standard output and the secure world in a log"
+
+FAKE_QEMU_ARGS="${tmp}/optee-qemu.args" CPU_COUNT=4 run_runner optee-runner-options bash "${tmp}/output/optee/run-qemu.sh" \
+  --memory 2048 --timeout 30 --qemu "${qemu_bin}/qemu-system-aarch64" -- -d guest_errors
+[[ "$runner_status" == 0 ]]
+optee_args="$(tr '\n' ' ' < "${tmp}/optee-qemu.args")"
+[[ "$optee_args" == *" -m 2048 -smp 4 "*" -serial file:${tmp}/output/optee/secure.log -d guest_errors " ]]
+rm -f -- "${tmp}/output/optee/secure.log"
+FAKE_QEMU_ARGS="${tmp}/optee-qemu.args" FAKE_QEMU_SLEEP=60 SECURE_LOG="${tmp}/optee-secure/secure.log" \
+  run_runner optee-runner-timeout bash "${tmp}/output/optee/run-qemu.sh" --timeout 1
+[[ "$runner_status" == 1 ]]
+grep -q -F -- 'the guest did not power off within 1 seconds' "${tmp}/optee-runner-timeout.err"
+FAKE_QEMU_VERSION=5.2.0 run_runner optee-runner-old-qemu bash "${tmp}/output/optee/run-qemu.sh"
+[[ "$runner_status" == 1 ]]
+grep -q -F -- 'is QEMU 5.2: the boot needs 6.0 or later' "${tmp}/optee-runner-old-qemu.err"
+SECURE_LOG="${tmp}/optee-secure/secure.log/below" run_runner optee-runner-no-log bash "${tmp}/output/optee/run-qemu.sh"
+[[ "$runner_status" == 1 ]]
+grep -q -F -- 'cannot write the log of the secure world' "${tmp}/optee-runner-no-log.err"
+(cd "${tmp}/output/optee" && sha256sum -c SHA256SUMS >/dev/null)
+ok "optee run-qemu.sh: --memory, --qemu, CPU_COUNT and the arguments after --; exit status 1 after the timeout, for a QEMU that is too old and for a log that cannot be written"
+fi
 
 printf 'images smoke test passed: %d checks\n' "$checks"

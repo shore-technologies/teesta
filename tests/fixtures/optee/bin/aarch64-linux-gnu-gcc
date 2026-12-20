@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stand-in for the arm64 cross compiler in the smoke test: it names the
+# libraries of FAKE_SYSROOT, and what it links is the header of an arm64 ELF
+# file.
+case "${1:-}" in
+  -print-file-name=*)
+    name="${1#-print-file-name=}"
+    if [ -f "${FAKE_SYSROOT:-/nonexistent}/${name}" ]; then
+      printf '%s\n' "${FAKE_SYSROOT}/${name}"
+    else
+      printf '%s\n' "$name"
+    fi
+    exit 0
+    ;;
+esac
+output=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) output="$2"; shift ;;
+  esac
+  shift
+done
+[ -n "$output" ] || exit 1
+printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000' > "$output"
+chmod +x "$output"

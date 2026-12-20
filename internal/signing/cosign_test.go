@@ -2,14 +2,52 @@ package signing
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
 func TestBuildSignArgs(t *testing.T) {
-	got := BuildSignArgs("out/SHA256SUMS", "out/"+BundleFilename, "job-token", Instance{})
+	got := BuildSignArgs("out/SHA256SUMS", "out/"+BundleFilename, "job-token", "", Instance{})
 	want := []string{"sign-blob", "--yes", "--bundle", "out/" + BundleFilename, "--identity-token", "job-token", "out/SHA256SUMS"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("sign args = %#v, want %#v", got, want)
+	}
+}
+
+func TestBuildSignImageArgs(t *testing.T) {
+	instance := Instance{Name: InstancePrivate, TrustedRoot: "trust/root.json", SigningConfig: "trust/signing.json"}
+	got := BuildSignImageArgs("ghcr.io/shore-technologies/teesta/builder-tdx@sha256:"+strings.Repeat("a", 64), "builder.sigstore.json", "job-token", instance)
+	want := []string{
+		"sign", "--yes", "--bundle", "builder.sigstore.json", "--signing-config", "trust/signing.json", "--trusted-root", "trust/root.json", "--identity-token", "job-token",
+		"ghcr.io/shore-technologies/teesta/builder-tdx@sha256:" + strings.Repeat("a", 64),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("image sign args = %#v, want %#v", got, want)
+	}
+}
+
+func TestBuildSignArgsPassesAlgorithmOnlyToSignBlob(t *testing.T) {
+	got := BuildSignArgs("out/SHA256SUMS", "out/"+BundleFilename, "", "ecdsa-sha2-384-nistp384", Instance{})
+	want := []string{"sign-blob", "--yes", "--bundle", "out/" + BundleFilename, "--signing-algorithm", "ecdsa-sha2-384-nistp384", "out/SHA256SUMS"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sign args = %#v, want %#v", got, want)
+	}
+	attestArgs := BuildAttestArgs("out/SHA256SUMS", "out/provenance.json", "out/provenance.sigstore.json", "", Instance{})
+	if strings.Contains(strings.Join(attestArgs, " "), "--signing-algorithm") {
+		t.Fatalf("attest args contain sign-blob-only option: %#v", attestArgs)
+	}
+}
+
+func TestValidateSigningAlgorithm(t *testing.T) {
+	for _, value := range []string{"ecdsa-sha2-384-nistp384", "ML-DSA-44", "custom_algorithm-2"} {
+		if err := ValidateSigningAlgorithm(value); err != nil {
+			t.Errorf("ValidateSigningAlgorithm(%q): %v", value, err)
+		}
+	}
+	for _, value := range []string{"", " bad", "name/value", "name=value"} {
+		if err := ValidateSigningAlgorithm(value); err == nil {
+			t.Errorf("ValidateSigningAlgorithm(%q) succeeded", value)
+		}
 	}
 }
 
@@ -29,6 +67,23 @@ func TestBuildVerifyArgs(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("verify args = %#v, want %#v", got, want)
+	}
+}
+
+func TestBuildVerifyImageArgs(t *testing.T) {
+	instance := Instance{Name: InstancePrivate, TrustedRoot: "trust/root.json"}
+	identity := CertificateIdentity{Identity: "builder@example.test", OIDCIssuerRegexp: `https://token\.actions\.githubusercontent\.com`}
+	got, err := BuildVerifyImageArgs("ghcr.io/shore-technologies/teesta/builder-tdx:canary", identity, instance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"verify", "--trusted-root", "trust/root.json", "--certificate-identity", "builder@example.test",
+		"--certificate-oidc-issuer-regexp", `https://token\.actions\.githubusercontent\.com`,
+		"ghcr.io/shore-technologies/teesta/builder-tdx:canary",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("image verify args = %#v, want %#v", got, want)
 	}
 }
 
@@ -75,14 +130,14 @@ func TestBuildVerifyArgsRequiresOneIdentityAndIssuer(t *testing.T) {
 
 func TestProductionAndStagingAddNoCosignArguments(t *testing.T) {
 	identity := CertificateIdentity{Identity: "builder@example.test", OIDCIssuer: "https://issuer.example.test"}
-	wantSign := BuildSignArgs("SHA256SUMS", BundleFilename, "", Instance{})
+	wantSign := BuildSignArgs("SHA256SUMS", BundleFilename, "", "", Instance{})
 	wantVerify, err := BuildVerifyArgs("SHA256SUMS", BundleFilename, identity, Instance{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{InstanceProduction, InstanceStaging} {
 		instance := Instance{Name: name}
-		if got := BuildSignArgs("SHA256SUMS", BundleFilename, "", instance); !reflect.DeepEqual(got, wantSign) {
+		if got := BuildSignArgs("SHA256SUMS", BundleFilename, "", "", instance); !reflect.DeepEqual(got, wantSign) {
 			t.Errorf("%s sign args = %#v, want %#v", name, got, wantSign)
 		}
 		got, err := BuildVerifyArgs("SHA256SUMS", BundleFilename, identity, instance)
@@ -94,7 +149,7 @@ func TestProductionAndStagingAddNoCosignArguments(t *testing.T) {
 
 func TestPrivateInstancePassesItsFilesToCosign(t *testing.T) {
 	instance := Instance{Name: InstancePrivate, TrustedRoot: "trust/trusted_root.json", SigningConfig: "trust/signing_config.json"}
-	gotSign := BuildSignArgs("out/SHA256SUMS", "out/"+BundleFilename, "job-token", instance)
+	gotSign := BuildSignArgs("out/SHA256SUMS", "out/"+BundleFilename, "job-token", "", instance)
 	wantSign := []string{
 		"sign-blob", "--yes", "--bundle", "out/" + BundleFilename,
 		"--signing-config", "trust/signing_config.json", "--trusted-root", "trust/trusted_root.json",

@@ -5,7 +5,7 @@
 
 DISK must be a GPT disk with one EFI system partition that starts at 1 MiB,
 formatted as FAT32, whose file EFI/BOOT/BOOTX64.EFI equals UKI, and whose
-identifiers and timestamps are the fixed ones of the cvm family.
+identifiers and timestamps are the fixed ones of the cvm target.
 """
 import struct
 import sys

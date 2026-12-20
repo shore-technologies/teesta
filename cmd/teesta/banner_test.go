@@ -10,7 +10,9 @@ import (
 
 func TestBannerNotPrintedToNonTerminal(t *testing.T) {
 	var buffer bytes.Buffer
-	printBanner(&buffer)
+	if err := printBanner(&buffer); err != nil {
+		t.Fatal(err)
+	}
 	if buffer.Len() != 0 {
 		t.Fatalf("banner written to a buffer: %q", buffer.String())
 	}
@@ -19,8 +21,14 @@ func TestBannerNotPrintedToNonTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
-	printBanner(file)
+	defer func() {
+		if err := file.Close(); err != nil {
+			t.Errorf("close output file: %v", err)
+		}
+	}()
+	if err := printBanner(file); err != nil {
+		t.Fatal(err)
+	}
 	info, err := file.Stat()
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +38,9 @@ func TestBannerNotPrintedToNonTerminal(t *testing.T) {
 	}
 
 	var usage bytes.Buffer
-	printUsage(&usage)
+	if err := printUsage(&usage); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.HasPrefix(usage.String(), "Usage: teesta ") {
 		t.Fatalf("usage output changed for non-terminals: %q", usage.String())
 	}

@@ -1,0 +1,1 @@
+#define HELLO_TA_UUID "5b9e0e41-2636-11e1-ad9e-0002a5d5c51b"

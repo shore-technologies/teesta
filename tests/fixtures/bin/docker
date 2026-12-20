@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Fixture Docker CLI: knows every image except "missing:latest", "builds"
-# any context that has a Dockerfile and exports FAKE_DOCKER_ROOTFS.
+# Fixture Docker CLI: knows every image except "missing:latest" and the
+# volumes of FAKE_DOCKER_VOLUMES, "builds" any context that has a Dockerfile,
+# exports FAKE_DOCKER_ROOTFS and "runs" a container as a command of this
+# machine.
 set -euo pipefail
 [[ -z "${FAKE_DOCKER_LOG:-}" ]] || printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 ${2:-}" in
@@ -15,6 +17,47 @@ case "$1 ${2:-}" in
     ;;
   "create "*) printf 'fixture-container\n' ;;
   "export "*) tar -cf - -C "$FAKE_DOCKER_ROOTFS" . ;;
-  "rm "*) ;;
+  "rm "* | "kill "*) ;;
+  "volume inspect")
+    [[ " ${FAKE_DOCKER_VOLUMES:-} " == *" ${*: -1} "* ]] || { printf 'Error: No such volume: %s\n' "${*: -1}" >&2; exit 1; }
+    ;;
+  "run "*)
+    # The command of the container runs here: a path below the destination of
+    # a volume is the path below its source.
+    shift
+    volumes=()
+    variables=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --rm | --interactive | --tty) shift ;;
+        --name) shift 2 ;;
+        --volume) volumes+=("$2"); shift 2 ;;
+        --env) variables+=("$2"); shift 2 ;;
+        -*) printf 'fixture docker: unsupported option of run: %s\n' "$1" >&2; exit 2 ;;
+        *) break ;;
+      esac
+    done
+    shift
+    on_host() {
+      local value="$1" volume source destination
+      for volume in ${volumes[@]+"${volumes[@]}"}; do
+        source="${volume%%:*}"
+        destination="${volume#*:}"
+        destination="${destination%:ro}"
+        if [[ "$value" == "$destination" || "$value" == "${destination}/"* ]]; then
+          value="${source}${value#"$destination"}"
+        fi
+      done
+      printf '%s' "$value"
+    }
+    command=()
+    for word in "$@"; do
+      command+=("$(on_host "$word")")
+    done
+    for variable in ${variables[@]+"${variables[@]}"}; do
+      export "${variable%%=*}=$(on_host "${variable#*=}")"
+    done
+    exec "${command[@]}"
+    ;;
   *) printf 'fixture docker: unsupported: %s\n' "$*" >&2; exit 2 ;;
 esac

@@ -37,7 +37,7 @@ func TestCreateAndValidateStatement(t *testing.T) {
 		SignerIdentity: "https://release.example.test", SignerOIDCIssuer: "https://issuer.example.test",
 	}
 	statement, err := Create(dir, Options{
-		TeestaVersion: "1.2.3", CosignVersion: "3.1.6", Settings: map[string]string{"debug": "true"},
+		TeestaVersion: "1.2.3", CosignVersion: "3.1.7", Settings: map[string]string{"debug": "true"},
 		StartedOn: started, Payload: verification,
 	})
 	if err != nil {
@@ -102,6 +102,48 @@ func TestValidateRejectsChangedSignedStatementAndMeasurements(t *testing.T) {
 	}
 }
 
+func TestSHA384ChecksumsAreBoundIntoProvenance(t *testing.T) {
+	dir := writeOutput(t, false)
+	if err := signing.WriteSHA384Checksums(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := signing.AddFileToChecksums(dir, signing.SHA384SumsFilename); err != nil {
+		t.Fatal(err)
+	}
+	statement, err := Create(dir, Options{TeestaVersion: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, subject := range statement.Subject {
+		if subject.Name == signing.SHA384SumsFilename || subject.Name == "SHA256SUMS" {
+			if len(subject.Digest) != 1 || subject.Digest["sha256"] == "" {
+				t.Errorf("checksum-list subjects should have only their acyclic SHA-256 digest: %#v", subject)
+			}
+			continue
+		}
+		if subject.Digest["sha256"] == "" || subject.Digest["sha384"] == "" {
+			t.Errorf("subject lacks one of the checksum algorithms: %#v", subject)
+		}
+	}
+	if _, err := Validate(dir, statement, statement); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, signing.SHA384SumsFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[0] ^= 1
+	if err := os.WriteFile(filepath.Join(dir, signing.SHA384SumsFilename), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := signing.AddFileToChecksums(dir, signing.SHA384SumsFilename); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Validate(dir, statement, statement); err == nil {
+		t.Fatal("changed SHA384SUMS passed provenance validation")
+	}
+}
+
 func TestValidateRejectsManifestDependencyMismatch(t *testing.T) {
 	dir := writeOutput(t, false)
 	statement, err := Create(dir, Options{TeestaVersion: "dev"})
@@ -111,6 +153,71 @@ func TestValidateRejectsManifestDependencyMismatch(t *testing.T) {
 	statement.Predicate.BuildDefinition.ResolvedDependencies[0].Digest["sha256"] = strings.Repeat("0", 64)
 	if _, err := Validate(dir, statement, statement); err == nil || !strings.Contains(err.Error(), "dependency") {
 		t.Fatalf("dependency mismatch error = %v", err)
+	}
+}
+
+func TestProvenanceNamesThePipelineOnlyWhenTheRecordDoes(t *testing.T) {
+	dir := writeOutput(t, false)
+	statement, err := Create(dir, Options{TeestaVersion: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	external := statement.Predicate.BuildDefinition.ExternalParameters
+	if _, present := external["pipeline"]; present {
+		t.Error("the statement of a target that is its own pipeline has the pipeline parameter")
+	}
+	external["pipeline"] = "tdx"
+	if _, err := Validate(dir, statement, statement); err == nil || !strings.Contains(err.Error(), "pipeline") {
+		t.Fatalf("a pipeline that the record does not name: error = %v", err)
+	}
+
+	// The record of a target that builds with the pipeline of another one.
+	sums := make([]string, 0, 3)
+	for _, name := range []string{"kernel.bin", "measurements.json", "manifest.json"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name != "kernel.bin" {
+			var record map[string]any
+			if err := json.Unmarshal(data, &record); err != nil {
+				t.Fatal(err)
+			}
+			record["target"], record["pipeline"] = "my-sev", "sev-snp"
+			if data, err = json.Marshal(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sums = append(sums, digest(data)+"  "+name)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(strings.Join(sums, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	statement, err = Create(dir, Options{TeestaVersion: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	external = statement.Predicate.BuildDefinition.ExternalParameters
+	if external["target"] != "my-sev" || external["pipeline"] != "sev-snp" {
+		t.Fatalf("external parameters = %v", external)
+	}
+	for _, value := range []any{"tdx", nil} {
+		changed := statement
+		changed.Predicate.BuildDefinition.ExternalParameters = map[string]any{}
+		for name, item := range external {
+			changed.Predicate.BuildDefinition.ExternalParameters[name] = item
+		}
+		if value == nil {
+			delete(changed.Predicate.BuildDefinition.ExternalParameters, "pipeline")
+		} else {
+			changed.Predicate.BuildDefinition.ExternalParameters["pipeline"] = value
+		}
+		if _, err := Validate(dir, changed, changed); err == nil || !strings.Contains(err.Error(), "pipeline") {
+			t.Errorf("pipeline %v: error = %v", value, err)
+		}
 	}
 }
 
@@ -124,6 +231,44 @@ func TestReadBundleStatementRequiresDSSEPayload(t *testing.T) {
 	}
 }
 
+func TestReadBundleStatementOfAnExperimentalV2Bundle(t *testing.T) {
+	dir := writeOutput(t, false)
+	statement, err := Create(dir, Options{TeestaVersion: "test", CosignVersion: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := base64.StdEncoding.EncodeToString(encoded)
+	path := filepath.Join(t.TempDir(), "bundle.json")
+	write := func(bundle string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(bundle), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"mediaType":"` + signing.BundleV2MediaType + `","payload":{"payloadType":"application/vnd.in-toto+json","payload":"` + payload + `"}}`)
+	signed, err := ReadBundleStatement(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Validate(dir, statement, signed); err != nil {
+		t.Fatalf("statement of the v2 bundle does not validate: %v", err)
+	}
+	for name, bundle := range map[string]string{
+		"another media type": `{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","payload":{"payloadType":"application/vnd.in-toto+json","payload":"` + payload + `"}}`,
+		"another payload":    `{"mediaType":"` + signing.BundleV2MediaType + `","payload":{"payloadType":"text/plain","payload":"` + payload + `"}}`,
+		"no payload":         `{"mediaType":"` + signing.BundleV2MediaType + `","verificationMaterial":{}}`,
+	} {
+		write(bundle)
+		if _, err := ReadBundleStatement(path); err == nil || !strings.Contains(err.Error(), "no DSSE payload") {
+			t.Errorf("%s: error = %v", name, err)
+		}
+	}
+}
+
 func writeOutput(t *testing.T, payload bool) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -131,7 +276,7 @@ func writeOutput(t *testing.T, payload bool) string {
 	if err := os.WriteFile(filepath.Join(dir, "kernel.bin"), artifact, 0644); err != nil {
 		t.Fatal(err)
 	}
-	measurementsBytes := []byte(`{"target":"sev-snp","family":"sev","measurements":{"measurement":{"status":"computed","algorithm":"sha384","value":"expected","method":"fixture"}}}` + "\n")
+	measurementsBytes := []byte(`{"target":"sev-snp","measurements":{"measurement":{"status":"computed","algorithm":"sha384","value":"expected","method":"fixture"}}}` + "\n")
 	if err := os.WriteFile(filepath.Join(dir, "measurements.json"), measurementsBytes, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +293,7 @@ func writeOutput(t *testing.T, payload bool) string {
 		inputs = append(inputs, map[string]string{"name": "payload", "kind": "binary", "reference": "demo", "digest": "sha256:" + digest(binary)})
 	}
 	manifestValue := map[string]any{
-		"target": "sev-snp", "family": "sev", "payload": map[string]string{"kind": "binary", "reference": "demo"},
+		"target": "sev-snp", "payload": map[string]string{"kind": "binary", "reference": "demo"},
 		"inputs": inputs, "tools": map[string]string{"packer": "1.16.3"},
 		"artifacts":    []map[string]any{{"name": "kernel.bin", "sha256": digest(artifact), "size": len(artifact)}},
 		"measurements": "measurements.json",

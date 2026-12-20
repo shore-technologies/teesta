@@ -499,7 +499,7 @@ func TestNonTerminalStylesStayPlain(t *testing.T) {
 	if got := styles.Success("ready"); got != "ready" {
 		t.Fatalf("non-terminal success output = %q", got)
 	}
-	if got := styles.Target("tdx", "tdx"); got != "tdx            tdx" {
+	if got := styles.Target("tdx"); got != "tdx" {
 		t.Fatalf("non-terminal target output = %q", got)
 	}
 	if got := styles.Banner(); strings.Contains(got, "\x1b[") {
@@ -591,11 +591,45 @@ func TestCharacterDeviceWithoutTerminalIsNotTTY(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer device.Close()
+	defer func() {
+		if err := device.Close(); err != nil {
+			t.Errorf("close /dev/null: %v", err)
+		}
+	}()
 	if IsTerminal(device) {
 		t.Fatal("/dev/null was classified as a terminal")
 	}
 	if ShouldAnimate(device, device) {
 		t.Fatal("animation was enabled for /dev/null")
+	}
+}
+
+func TestIconNeedsATerminalThatDrawsEmoji(t *testing.T) {
+	if got := Terminal().Icon("🔏"); got != "🔏 " {
+		t.Errorf("Icon on a colour terminal = %q", got)
+	}
+	if got := Terminal().Icon("⌨"); got != "⌨  " {
+		t.Errorf("Icon of a character that is one column wide = %q", got)
+	}
+	if got := Terminal().Icon(""); got != "" {
+		t.Errorf("Icon without an emoji = %q", got)
+	}
+	if got := (&Styles{terminal: true, profile: colorprofile.TrueColor, unicode: true}).Icon("🔏"); got != "" {
+		t.Errorf("Icon on a terminal without emoji = %q", got)
+	}
+	for name, styles := range map[string]*Styles{
+		"not a terminal": {profile: colorprofile.NoTTY, unicode: true},
+		"ASCII locale":   {terminal: true, profile: colorprofile.TrueColor},
+		"no colour":      {terminal: true, profile: colorprofile.Ascii, unicode: true},
+	} {
+		if styles.drawsEmoji("xterm-256color") {
+			t.Errorf("drawsEmoji with %s is true", name)
+		}
+	}
+	terminal := &Styles{terminal: true, profile: colorprofile.ANSI256, unicode: true}
+	for name, want := range map[string]bool{"xterm-256color": true, "linux": false, "dumb": false, "": false} {
+		if got := terminal.drawsEmoji(name); got != want {
+			t.Errorf("drawsEmoji(%q) = %v", name, got)
+		}
 	}
 }

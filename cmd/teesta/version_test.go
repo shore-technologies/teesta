@@ -47,14 +47,25 @@ func TestVersionCommandRejectsArguments(t *testing.T) {
 
 func TestUsageListsTheVersionCommandAndSigstoreOptions(t *testing.T) {
 	var usage bytes.Buffer
-	printUsage(&usage)
-	for _, want := range []string{
-		"<list|eject|builder|build|sign|verify|attest|emulate|launch|version>",
-		"  version                                   print the TEESTA version and platform",
-		"--sigstore-instance production|staging (or TEESTA_SIGSTORE_INSTANCE) --trusted-root FILE --signing-config FILE",
-	} {
+	if err := printUsage(&usage); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Other", "version    Print version and platform details"} {
 		if !strings.Contains(usage.String(), want) {
 			t.Errorf("usage does not contain %q:\n%s", want, usage.String())
+		}
+	}
+	if strings.Contains(usage.String(), "--signing-algorithm") || strings.Contains(usage.String(), "--checksums") || strings.Contains(usage.String(), "--sigstore-instance") {
+		t.Fatalf("root help contains command-specific options:\n%s", usage.String())
+	}
+	var buildHelp, helpErr bytes.Buffer
+	code := run([]string{"build", "--help"}, &buildHelp, &helpErr)
+	if code != 0 {
+		t.Fatalf("build --help returned %d: %s", code, helpErr.String())
+	}
+	for _, want := range []string{"--signing-algorithm NAME", "--checksums sha384", "--payload-sigstore-instance NAME", "--sigstore-instance NAME", "--trusted-root FILE", "--signing-config FILE"} {
+		if !strings.Contains(buildHelp.String(), want) {
+			t.Errorf("build --help does not contain %q:\n%s", want, buildHelp.String())
 		}
 	}
 }
