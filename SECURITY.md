@@ -1,18 +1,18 @@
 # Security policy
 
-## Supported versions
+## 🔖 Supported versions
 
 Fixes go to `main` and to the release line of the newest release. A release line is a `release/X.Y.0` branch: `release/0.X.0` carries the versions `0.X.*`, and `release/N.0.0` carries the versions `N.*.*` from 1.0 on. An older line gets a fix when the maintainers say so in its advisory.
 
 The rolling `canary` prerelease is built from `main` for trying changes early. It is signed on the Sigstore staging instance and is not a supported release.
 
-## Reporting a vulnerability
+## 🚨 Reporting a vulnerability
 
 Please report suspected vulnerabilities privately through **Report a vulnerability** on the repository's [Security tab](https://github.com/shore-technologies/teesta/security). Do not disclose a suspected vulnerability in a public issue or pull request.
 
 Reports are most useful when they include the affected component or target, impact, conditions needed to reproduce the issue, and a suggested mitigation. Do not include secrets, private signing keys, or sensitive payloads in a report.
 
-## Scope and security notes
+## 🔭 Scope and security notes
 
 Reports are in scope when they affect this repository's build pipeline, scripts, packaging, target configuration, or documented security properties. This project also uses upstream tools, images, and source projects; identify the affected upstream component when known.
 

@@ -8,6 +8,9 @@
     "start": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
+    "pages": "node scripts/pages.mjs",
+    "site": "node scripts/site.mjs",
+    "test": "node --test scripts/site.test.mjs",
     "renders": "bash tapes/render.sh",
     "share-images": "node scripts/share-images.mjs",
     "astro": "astro"

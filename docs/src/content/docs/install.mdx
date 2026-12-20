@@ -3,24 +3,16 @@ title: Installation
 description: The teesta CLI installs on Linux and macOS with one command. Homebrew, deb and rpm packages, a container image, a GitHub Action and Go are alternatives.
 ---
 
-The `teesta` CLI is a single binary that embeds the build pipeline.
+import { Aside, Code } from '@astrojs/starlight/components';
+import { canary, installCommand } from '../../data/install';
 
-## 📋 Requirements
+`teesta` is one binary with the build pipeline inside it. One command installs it on Linux and macOS; packages, a container image and a GitHub Action are there if you prefer them. Docker, Packer, cosign and QEMU, the tools that it works with, are listed under [Requirements](/quick-start/#requirements).
 
-- Linux or macOS on `amd64` or `arm64`.
-- [Docker](https://docs.docker.com/get-docker/) with a working daemon, for image builds.
-- [Packer](https://developer.hashicorp.com/packer/install) 1.x on the `PATH`, for image builds.
-- [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.x on the `PATH`, for signing and verifying, and for the [builder image](/build/#builder-image) that a first build pulls.
-
-TEESTA runs these tools and downloads none of them. A command that needs a tool that is missing stops before it does any work and names the tool; see [Tool Options](/reference/cli/#tool-options).
-
-Trusty, CCA and OP-TEE builds need substantial disk space and build time. Their source caches are stored in the `tee-trusty-source`, `tee-cca-cache` and `tee-optee-cache` Docker volumes.
+New to TEESTA? The [Quick Start](/quick-start/) goes from this command to a first image.
 
 ## 💾 Install
 
-```sh
-curl -fsSL https://teesta.io/install.sh | sh
-```
+<Code code={installCommand()} lang="sh" />
 
 The script downloads the binary for your machine, checks it against the signed checksum list of the release, and installs it as `teesta`. To check a download yourself, see [Verify a Release](/validation/).
 
@@ -30,6 +22,12 @@ The script downloads the binary for your machine, checks it against the signed c
 | `TEESTA_INSTALL_DIR` | Where the binary goes. Default: `/usr/local/bin` when you can write there, otherwise `$HOME/.local/bin`. |
 
 ## 📦 Other Ways to Install
+
+{canary && (
+	<Aside>
+		Homebrew, the <code>latest</code> downloads and the image tag <code>latest</code> carry releases only. For the canary, take the packages from the <a href="https://github.com/shore-technologies/teesta/releases/tag/canary">canary prerelease</a> and use the image tag <code>canary</code>.
+	</Aside>
+)}
 
 | Form | Install |
 | --- | --- |
@@ -55,7 +53,7 @@ Access to the Docker socket gives the container control of the Docker daemon. Th
 
 ## 🗂️ Working Files
 
-The CLI keeps the files that it works with in one directory, in the cache directory of the user:
+The CLI keeps the files that it works with in one directory, in your cache directory. A project directory holds only your payload and the output.
 
 | System | Directory |
 | --- | --- |
@@ -70,20 +68,13 @@ The CLI keeps the files that it works with in one directory, in the cache direct
 | `builders/` | The digests of the published builder images whose signature was verified; see [Builder Image](/build/#builder-image). |
 | `.payload-*` | The copy of a payload that `--verify-payload` checks, for the time of the build. |
 
-No tool is installed there, and a project directory holds only the payload and the output.
+All projects on a machine share the directory, also across versions of the CLI, and several builds can run at the same time.
 
-Every project on the machine shares the directory, and builds can run at the same time:
+You can delete the directory whenever no build is running. The next command creates what it needs again: Packer fetches its plugin, cosign fetches the trust data, and a build verifies the signature of its builder image.
 
-- The pipeline is stored under the hash of its content, so the pipelines of different versions of the CLI lie side by side.
-- The trust data is kept for each Sigstore instance, and for each private instance by its trusted root.
-- The pipeline and the digests of the builder images are written under a temporary name and then renamed, so no build reads a file that another is still writing.
-- Packer fetches a missing plugin in one build at a time; a build that has to wait says so.
-
-The directory can be deleted whenever no build is running. The next command creates what it needs: Packer fetches its plugin again, cosign fetches the trust data again, and a build verifies the signature of its published builder image again.
-
-`TEESTA_CACHE_DIR` names another directory, such as one that a CI job caches. A relative path is taken from the working directory. The container image sets it to `.teesta`: the Docker daemon of the host mounts the pipeline from the path that the container names, so the files have to lie in the project directory, which both see at the same path.
+`TEESTA_CACHE_DIR` names another directory, such as one that a CI job caches. A relative path is taken from the working directory. The container image sets it to `.teesta`, because the Docker daemon of the host has to find the files in the project directory that you mount.
 
 ## 🧭 Next Steps
 
-- [Verify a Release](/validation/) before you rely on a download.
-- [Build your first image](/quick-start/).
+- Build a first image with the [Quick Start](/quick-start/).
+- Check a download yourself with [Verify a Release](/validation/).

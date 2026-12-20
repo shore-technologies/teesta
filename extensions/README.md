@@ -2,14 +2,14 @@
 
 A target is its pipeline. Each target has one directory, `extensions/<target>/`, named like the target:
 
-- `target.pkrvars.hcl`: the target file, a Packer variable file with the [target variables](#target-variables).
+- `target.pkrvars.hcl`: the target file, a Packer variable file with the [target variables](#-target-variables).
 - `builder.pkrvars.hcl`: the variables of the builder image, `target`, `base_image` and `builder_version`.
 - `builder.sh`: the shell provisioner that sets up the builder image of the target.
 - `pipeline.sh` and the stage scripts: the pipeline.
 
 The built-in directories are `extensions/sev-snp`, `extensions/tdx`, `extensions/cvm`, `extensions/nitro`, `extensions/cca`, `extensions/trusty` and `extensions/optee`. Built-in targets use the same structure as external target extensions, so a repository can add a target or replace an entire build pipeline without changing TEESTA itself.
 
-## Add-on extensions
+## 🧩 Add-on extensions
 
 An add-on is a directory passed with repeatable `--extension DIR`. Include one or more of these hooks:
 
@@ -26,7 +26,7 @@ teesta build tdx ./payload --extension ./my-image-customization
 
 An add-on can combine the four hooks. Files written by its stages are covered by `SHA256SUMS` and listed as non-artifact outputs unless the target declares them as artifacts.
 
-## Target extensions and pipeline export
+## 🎯 Target extensions and pipeline export
 
 A target extension is a directory named like its target that holds `pipeline.sh`, `builder.sh`, `builder.pkrvars.hcl` with `target = "<name>"`, `target.pkrvars.hcl` with the same `target`, and its numbered stages. The file `pipeline.sh` tells a target extension from an add-on. A target extension supplies exactly one target. A name that a built-in target has is an error: `target extension "<name>" conflicts with an existing target`.
 
@@ -37,7 +37,7 @@ teesta build custom-target ./payload --extension ./custom-target
 
 `teesta build` builds the builder image of a target extension from its `builder.sh`, under a tag that follows the base image, the builder version, the script and the features of the build; `teesta build custom-target --extension ./custom-target`, without a payload, only prepares it.
 
-The Packer build template mounts the pipeline read-only at `/opt/images/targets/<pipeline>` and the shared scripts at `/opt/images/scripts`, and sets `TEESTA_SCRIPTS_DIR` to that directory. A stage finds the shared scripts through the variable, as in `source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"`. The pipeline receives the environment variables `TARGET`, the name of the target, and `PIPELINE`, the name of the pipeline that it runs; the two are equal unless a [target file of the caller](#a-target-file-of-your-own) selected the pipeline. Preserve the existing pipeline contract: numbered stages run in order, environment variables carry target settings, and the final stage calls `lib/package.sh` of the shared scripts to validate and checksum outputs. A target extension can replace the pipeline completely; it does not need to use the scripts of the built-in targets.
+The Packer build template mounts the pipeline read-only at `/opt/images/targets/<pipeline>` and the shared scripts at `/opt/images/scripts`, and sets `TEESTA_SCRIPTS_DIR` to that directory. A stage finds the shared scripts through the variable, as in `source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"`. The pipeline receives the environment variables `TARGET`, the name of the target, and `PIPELINE`, the name of the pipeline that it runs; the two are equal unless a [target file of the caller](#-a-target-file-of-your-own) selected the pipeline. Preserve the existing pipeline contract: numbered stages run in order, environment variables carry target settings, and the final stage calls `lib/package.sh` of the shared scripts to validate and checksum outputs. A target extension can replace the pipeline completely; it does not need to use the scripts of the built-in targets.
 
 The shared scripts under `images/scripts/` are there for a target extension as they are for the built-in targets:
 
@@ -47,29 +47,29 @@ The shared scripts under `images/scripts/` are there for a target extension as t
 | `lib/guest.sh` | The guest image: `install_guest_base`, the kernel modules, the initramfs, and `install_qemu_runner`. |
 | `lib/component.sh` | The pinned source components of a stack that is built from source, as `cca` and `optee` are: `fetch_component DIR URL COMMIT` checks out exactly one commit, and `component_cached NAME STAMP FILE...` and `component_done NAME STAMP` keep each component built once per pin in the cache directory. |
 | `lib/package.sh` | The final stage: it validates the artifacts and measurements and writes the records and `SHA256SUMS`. |
-| `qemu/run-qemu.sh` | The template of the runner of `sev-snp`, `tdx` and `cvm`; see [Run scripts of the qemu profile](#run-scripts-of-the-qemu-profile). |
+| `qemu/run-qemu.sh` | The template of the runner of `sev-snp`, `tdx` and `cvm`; see [Run scripts of the qemu profile](#-run-scripts-of-the-qemu-profile). |
 
 The Armored Witness target is not part of TEESTA: it lives in the separate repository [teesta-witness](https://github.com/shore-technologies/teesta-witness) as the target extension `extensions/armored-witness`, which is used with `--extension`.
 
 To edit a built-in pipeline, use `teesta eject [DIR]` (default `teesta-pipeline`) and pass the resulting tree with `--pipeline-dir DIR`. Ejection refuses non-empty destinations. This is a full copy rather than a patch layer, so a project that ejects the pipeline owns updating it from upstream.
 
-## Target variables
+## 🔧 Target variables
 
 Each target file defines:
 
 - `target`: stable name of the target and of its output directory; in a target directory it must match the name of the directory.
-- Optional `pipeline`: the target whose pipeline builds the image; see [A target file of your own](#a-target-file-of-your-own). A target file in its own target directory needs none, and a built-in target must not set one.
+- Optional `pipeline`: the target whose pipeline builds the image; see [A target file of your own](#-a-target-file-of-your-own). A target file in its own target directory needs none, and a built-in target must not set one.
 - `payload_kind` and `payload_source`: application source. `dir` and `binary` inputs are mounted read-only into the builder; `image` refers to an image in the host Docker daemon. An empty `payload_source` names no payload.
 - `artifacts`: exact names the pipeline must produce in `output/<target>/`; a missing one fails the build.
 - `measurements`: names that must appear in `measurements.json`, each computed or explicitly not-computed with a reason.
 - `settings`: values for the pipeline, exported as uppercase environment variables.
 - Optional `cache_volume`, `docker_socket`, and `builder_image` overrides.
-- Optional `profiles`: comma-separated names of the profiles that the target offers; see [Profiles](#profiles).
-- Optional `profile_selection`: `all` (the default), `any` or `one`; see [Profiles](#profiles).
+- Optional `profiles`: comma-separated names of the profiles that the target offers; see [Profiles](#-profiles).
+- Optional `profile_selection`: `all` (the default), `any` or `one`; see [Profiles](#-profiles).
 
-`trusty` expects an applet source checkout and the name of its app (see [Trusty](#trusty)), `optee` expects a project directory with its description (see [OP-TEE](#op-tee)), `nitro` expects a Docker build context, an image or a binary, and `tdx`, `sev-snp`, `cvm` and `cca` package a guest filesystem into an initramfs. For guest images, the payload entrypoint must be executable and any ELF binary must match the guest architecture. The built-in targets name no payload, and each of them needs one: `teesta build <target>` without a payload only prepares the builder image, and with Make, `PAYLOAD` is required. See the target files and pipeline scripts for the current settings and output contracts of each target.
+`trusty` expects an applet source checkout and the name of its app (see [Trusty](#-trusty)), `optee` expects a project directory with its description (see [OP-TEE](#-op-tee)), `nitro` expects a Docker build context, an image or a binary, and `tdx`, `sev-snp`, `cvm` and `cca` package a guest filesystem into an initramfs. For guest images, the payload entrypoint must be executable and any ELF binary must match the guest architecture. The built-in targets name no payload, and each of them needs one: `teesta build <target>` without a payload only prepares the builder image, and with Make, `PAYLOAD` is required. See the target files and pipeline scripts for the current settings and output contracts of each target.
 
-### A target file of your own
+### 📝 A target file of your own
 
 `teesta build ./my-target.pkrvars.hcl ./app` builds from a target file outside a target directory. Such a file names the pipeline that it builds with:
 
@@ -90,14 +90,14 @@ settings = {
 - These are usage errors (exit 2): `target file <path> names no pipeline: add pipeline = "TARGET" with the target whose pipeline it builds with (cca, cvm, nitro, optee, sev-snp, tdx, trusty)`; `unknown pipeline "<name>"`; `target file <path> is named like the built-in target <name>; give it another target name`.
 - `manifest.json` and `measurements.json` of such a build hold `"target": "my-sev"` and `"pipeline": "sev-snp"`, and the `externalParameters` of the provenance statement hold `pipeline` as well. The records of a build whose pipeline has the name of the target have no `pipeline` field. The pipeline-specific section of `manifest.json`, such as `trusty` or `optee`, is keyed by the name of the pipeline.
 
-### Payload arguments
+### 📥 Payload arguments
 
 `settings.payload_args` holds the arguments of the payload command; `--setting payload_args="..."` sets it for one build.
 
 - `tdx`, `sev-snp`, `cvm` and `cca`: the generated guest `/init` runs `payload_entrypoint` followed by the arguments.
 - `nitro` with a `binary` payload: the binary is packaged in a scratch image whose `CMD` is `/payload` followed by the arguments, split on whitespace. A `dir` or `image` payload keeps the `CMD` of its own image, and `payload_args` is not used.
 
-### What a guest image does at boot
+### 🚀 What a guest image does at boot
 
 The generated `/init` of `tdx`, `sev-snp`, `cvm` and `cca` mounts the pseudo filesystems, loads the kernel modules of the guest, runs the `init.sh` snippets of add-on extensions, starts the payload, and powers off when the payload exits. The modules are in the image so that software in the payload can use the kernel's TEE interface, for example the TSM report interface in configfs, `/dev/sev-guest` or `/dev/tdx_guest`. The pipeline puts nothing else of TEESTA into an image.
 
@@ -107,7 +107,7 @@ The initramfs of `optee` is the normal world of the stack and uses the same `/in
 
 The enclave image of `nitro` is built from the payload alone.
 
-### Settings of the guest images
+### 🔩 Settings of the guest images
 
 The pipelines of `tdx`, `sev-snp`, `cvm` and `cca` read these settings for the kernel modules of the guest:
 
@@ -120,7 +120,7 @@ A module whose device a machine does not have is not loaded. The console then ha
 
 The builder images of `sev-snp` and `tdx` (builder version `24.04-2`) contain the kernel's extra modules and `zstd`. A build against a builder image without them stops with `kernel module tsm is not installed under /lib/modules/<version>; rebuild the builder image for this target`; build the image again: `make builder TARGET=sev-snp` or `make builder TARGET=tdx` in the Makefile workflow, or remove the image that `teesta build` built with `docker image rm`.
 
-### Artifacts of sev-snp
+### 📦 Artifacts of sev-snp
 
 `sev-snp` declares the artifacts `vmlinuz`, `initrd.cpio.gz`, `cmdline.txt`, `firmware.fd`, `launch.json` and, for the `qemu` profile, `run-qemu.sh`. `firmware.fd` is the firmware binary that `LAUNCH_DIGEST` was computed with, and `launch.json` holds the launch parameters that define the measurement:
 
@@ -142,7 +142,7 @@ Both files are listed in `SHA256SUMS`. A build also writes `manifest.json`, `mea
 
 `firmware.fd` and `launch.json` are for whoever launches the image on an AMD SEV-SNP host: a guest that is launched with another firmware or other parameters reports another launch digest. TEESTA does not launch the image. `LAUNCH_DIGEST` has not been confirmed on SEV-SNP hardware.
 
-### Artifacts of tdx
+### 📦 Artifacts of tdx
 
 `tdx` declares the artifacts `guest.efi`, `vmlinuz`, `initrd.cpio.gz`, `cmdline.txt`, `firmware.fd`, `launch.json` and, for the `qemu` profile, `run-qemu.sh`. `firmware.fd` is the TDVF firmware binary that `MRTD` was computed from, and `launch.json` holds the launch parameters:
 
@@ -174,7 +174,7 @@ The manifest inputs are `payload`, `busybox`, `module-tsm`, `module-tdx-guest`, 
 
 `firmware.fd` and `launch.json` are for whoever launches the image as a TD on an Intel TDX host, with the vCPU count of `launch.json` and at least `minMemoryMiB` of memory. TEESTA does not launch the image. Nothing has run in a TDX guest or on a TDX host: the recorded `MRTD`, `RTMR1` and `RTMR2` have not been compared with a quote from hardware.
 
-### Profiles
+### 🔘 Profiles
 
 A target can offer profiles: variants of the target that a build selects with `--profile NAME`. Every built-in target has profiles, and each has the profile `qemu`, which writes the runner `run-qemu.sh`:
 
@@ -182,7 +182,7 @@ A target can offer profiles: variants of the target that a build selects with `-
 |---|---|---|---|
 | `sev-snp`, `tdx`, `nitro` | `qemu` | `any` | Writes no runner. `--profile qemu` adds `run-qemu.sh`, and for `nitro` also `emulator.Dockerfile`. |
 | `cca`, `optee` | `qemu` | `all` | Builds `qemu`, the only profile. `--profile qemu` is accepted. |
-| `trusty` | `qemu`, `imx95` | `one` | Stops and asks for a profile. |
+| `trusty` | `imx95`, `qemu` | `one` | Stops and asks for a profile. |
 | `cvm` | `aws-ec2`, `aws-snp`, `gcp-tdx`, `gcp-snp`, `azure-snp`, `azure-tdx`, `qemu` | `all` | Builds every service and the runner. A build that names services only writes no runner. `--profile qemu` alone gives the disk, the unified kernel image and the runner, with no cloud disk format, no measurement and an empty `services.json` (`"services": {}`). |
 
 Where the `qemu` profile is optional, it adds files and does not change the image: the measurements and every other artifact are the same with and without it. The runner is an artifact, so it is in `SHA256SUMS`, in the manifest and in the signed record.
@@ -191,10 +191,10 @@ Where the `qemu` profile is optional, it adds files and does not change the imag
 - `profile_selection`: top-level variable of the target file. With `all`, the default, every profile is built unless `--profile` selects some. With `any`, none is built unless `--profile` selects some. With `one`, exactly one must be selected.
 - `teesta list` prints the profiles after the name of the target, as `profiles: NAME NAME ...`.
 - `teesta build <target> --profile NAME` (repeatable) selects profiles. The pipeline of the target receives the selected profiles as the comma-separated environment variable `PROFILES`, in the order of the target file. The setting `profiles` sets the same value: `--setting profiles=...`, or `SETTINGS='{ profiles = "aws-ec2" }'` with Make.
-- These are usage errors (exit 2): `target <name> has no profiles` for `--profile` on a target without profiles, which only the target of an extension can be; `target <name> has no profile "<x>"; its profiles are: a, b`; `profile <x> is given more than once`; `target trusty needs a profile: pass --profile qemu or --profile imx95` and `target trusty builds one profile at a time` for the selection `one`; `--profile cannot be combined with the setting profiles`.
+- These are usage errors (exit 2): `target <name> has no profiles` for `--profile` on a target without profiles, which only the target of an extension can be; `target <name> has no profile "<x>"; its profiles are: a, b`; `profile <x> is given more than once`; `target trusty needs a profile: pass --profile imx95 or --profile qemu` and `target trusty builds one profile at a time` for the selection `one`; `--profile cannot be combined with the setting profiles`.
 - The target declares the artifacts and measurements of every profile; the pipeline reduces both lists to those of the selected profiles.
 
-### The cvm target
+### 💿 The cvm target
 
 `cvm` builds one confidential-VM disk image for the VM-type services of AWS, Google Cloud and Azure. Each service is a profile of the target. The guest runs from the initramfs inside a unified kernel image, so the disk has one partition: an EFI system partition with the unified kernel image as `EFI/BOOT/BOOTX64.EFI`.
 
@@ -218,7 +218,7 @@ The builder image of `cvm` contains the disk tools, the kernel's extra modules, 
 
 TEESTA writes the files of the target. Registering the disk, launching an instance and attesting it are done with the provider's tools. No `cvm` image has been registered or run on AWS, Google Cloud or Azure. Of the six services, the evidence of three covers the image: `aws-ec2`, whose evidence is the attestation document of the NitroTPM, and `azure-snp` and `azure-tdx`, whose evidence is a quote of the virtual TPM over its PCRs together with the hardware report that binds the key of the virtual TPM. The record has `PCR11` for an Azure service and no reference value for Microsoft's paravisor. On an `azure-tdx` instance, a TD quote needs the instance metadata service, and the image brings up no network. The SEV-SNP reports of `aws-snp` and `gcp-snp` and the TD quote of `gcp-tdx` describe the provider's firmware, not the image. See [Cloud Confidential VMs](https://teesta.io/targets/cvm/) for the services, the measurements and the limits.
 
-### Run scripts of the qemu profile
+### 💻 Run scripts of the qemu profile
 
 The `qemu` profile of a target writes the runner `run-qemu.sh` to the output. Every runner has the same form:
 
@@ -244,11 +244,11 @@ output/<target>/run-qemu.sh [--memory MIB] [--timeout SECONDS] [--qemu PATH] [--
 
 Without the `qemu` profile, a `nitro` build writes the enclave image only (`enclave.eif`, `build.json`, `pcrs.json`). With it, the output also holds `run-qemu.sh` and `emulator.Dockerfile`. The enclave image and its PCRs are the same with and without the profile.
 
-[Validation](https://teesta.io/targets/#validation) states which runners have booted an image and which have been checked with stand-ins only.
+[Emulators](https://teesta.io/targets/emulators/) describes the runners for users and states which of them have booted an image and which have been checked with stand-ins only.
 
-## Add a target
+## ➕ Add a target
 
-1. Add the directory `extensions/<target>/` with `target.pkrvars.hcl` (the fields above), `builder.pkrvars.hcl`, `builder.sh`, `pipeline.sh` and its stages. When an existing pipeline fits, a [target file](#a-target-file-of-your-own) with `pipeline = "<target>"` is enough. For Trusty, use the actual project and registration file from the board's manifest; do not assume the generic manifest has the vendor tree or key layout.
+1. Add the directory `extensions/<target>/` with `target.pkrvars.hcl` (the fields above), `builder.pkrvars.hcl`, `builder.sh`, `pipeline.sh` and its stages. When an existing pipeline fits, a [target file](#-a-target-file-of-your-own) with `pipeline = "<target>"` is enough. For Trusty, use the actual project and registration file from the board's manifest; do not assume the generic manifest has the vendor tree or key layout.
 2. Declare only the exact artifacts and measurements needed and document how to deploy or boot them.
 3. Validate Packer syntax and run the smoke test:
 
@@ -259,9 +259,9 @@ Without the `qemu` profile, a `nitro` build writes the enclave image only (`encl
 
 The smoke test checks the target contract of every `extensions/*/target.pkrvars.hcl` file. `make validate` validates `extensions/<target>/builder.pkrvars.hcl` and `extensions/<target>/target.pkrvars.hcl` of every target, and `make list` prints the target names.
 
-## Trusty
+## 📱 Trusty
 
-The `trusty` payload is your applet checkout. The built-in target names no app, crate or build variable: the applet describes its app in `teesta-trusty.toml`, see [The description of a Trusty app](#the-description-of-a-trusty-app). A build takes exactly one profile:
+The `trusty` payload is your applet checkout. The built-in target names no app, crate or build variable: the applet describes its app in `teesta-trusty.toml`, see [The description of a Trusty app](#-the-description-of-a-trusty-app). A build takes exactly one profile:
 
 ```sh
 teesta build trusty /path/to/applet-checkout --profile qemu
@@ -277,12 +277,12 @@ Both profiles write to `output/trusty/`, and `manifest.json` records the profile
 | Setting | Meaning |
 |---|---|
 | `trusty_config` | The file of the applet that describes the app. The default is `teesta-trusty.toml`. |
-| `trusty_variant` | The variant of the description that the build takes; see [Variants of a description](#variants-of-a-description). |
+| `trusty_variant` | The variant of the description that the build takes; see [Variants of a description](#-variants-of-a-description). |
 | `trusty_crates_registry` | The address that crate releases are downloaded from, for a mirror of crates.io. The default is `https://static.crates.io/crates`. |
 
-In `artifacts` and `measurements` of a trusty target file, `{app}` stands for the name of the app; the `imx95` profile uses it for `{app}.app` and `{app}.elf`. A project that always builds with the same settings can copy the built-in target file, give it a `target` name of its own, add `pipeline = "trusty"` and its settings, and pass the file to `teesta build`; see [A target file of your own](#a-target-file-of-your-own).
+In `artifacts` and `measurements` of a trusty target file, `{app}` stands for the name of the app; the `imx95` profile uses it for `{app}.app` and `{app}.elf`. A project that always builds with the same settings can copy the built-in target file, give it a `target` name of its own, add `pipeline = "trusty"` and its settings, and pass the file to `teesta build`; see [A target file of your own](#-a-target-file-of-your-own).
 
-### The description of a Trusty app
+### 📝 The description of a Trusty app
 
 `extensions/trusty/app.py` reads `teesta-trusty.toml` from the root of the applet:
 
@@ -323,14 +323,14 @@ public_key = "keys/publicKey0.der"
 | `version`, `sha256`, `package` | A release of the registry, downloaded as `<registry>/<package>/<package>-<version>.crate` and checked against `sha256` before it is unpacked. `package` defaults to `name`. |
 | `git`, `rev`, `subdir` | A commit of a Git repository, named with its full hash, and a directory in it. |
 | `rules` | A directory of the applet whose files are laid over the crate. Required for a registry release. |
-| `[signing]` | The signing of a loadable app; see [Signing of a loadable app](#signing-of-a-loadable-app). |
-| `[variant.NAME]`, `default_variant` | What one kind of build adds; see [Variants of a description](#variants-of-a-description). |
+| `[signing]` | The signing of a loadable app; see [Signing of a loadable app](#-signing-of-a-loadable-app). |
+| `[variant.NAME]`, `default_variant` | What one kind of build adds; see [Variants of a description](#-variants-of-a-description). |
 
 Stage `20-inject-applet.sh` puts each crate into the Trusty tree and stops when one ends up without a `rules.mk`. No script of the applet runs. Every path of the file must stay inside the applet, and an unknown key is an error.
 
 Stage `60-package.sh` records each crate as the input `crate-<name>` (kind `dir`, `crate` or `git`; digest of the directory, checksum of the release, or the commit) and with its source under `trusty.crates` of `manifest.json`, next to `trusty.app`, `trusty.app_path`, `trusty.config` and, for a build of a variant, `trusty.variant`.
 
-### Signing of a loadable app
+### 🔏 Signing of a loadable app
 
 The `[signing]` table of the description says how the `imx95` profile, or any build with `app_mode = loadable`, signs the app. No setting and no mount carries a key.
 
@@ -346,7 +346,7 @@ The `[signing]` table of the description says how the `imx95` profile, or any bu
 
 The keys are copied to a temporary directory in the build container and never to the output or the source cache. `manifest.json` records the value of the last column under `trusty.signing_key`, the slot of a signed app under `trusty.signing_key_id` and the digest of its public key as the input `signing-public-key`. `BUILD_INFO.txt` has a `signed with:` or a `not signed:` line.
 
-### Variants of a description
+### 🔀 Variants of a description
 
 A table `[variant.NAME]` holds `env`, `crates` and `signing` for one kind of build; the top level of the file applies to every build.
 
@@ -363,9 +363,9 @@ public_key = "keys/release.pub.der"
 
 `--setting trusty_variant=NAME` selects a variant, `default_variant` names the one of a build that selects none, and without either the top level alone is built. `app.py load` lays the variant over the top level and writes the result: variables of the variant replace those of the same name, a crate of the variant takes the place of the crate with its name or is appended, and the keys of its `signing` table are set over those of the top level, where a variant that names a key (`key`, `private_key` or `public_key`) replaces the key of the top level. Every variant of the file is checked in every build. An unknown variant stops the build with the names of the file.
 
-## OP-TEE
+## 🔐 OP-TEE
 
-The `optee` target builds OP-TEE for QEMU's `virt` machine with TrustZone (AArch64, OP-TEE platform `vexpress-qemu_armv8a`), with the trusted applications of a project. The payload is the project directory, and the project describes itself in `teesta-optee.toml`, see [The description of an OP-TEE project](#the-description-of-an-op-tee-project). The `qemu` profile is the only one, and every build makes it:
+The `optee` target builds OP-TEE for QEMU's `virt` machine with TrustZone (AArch64, OP-TEE platform `vexpress-qemu_armv8a`), with the trusted applications of a project. The payload is the project directory, and the project describes itself in `teesta-optee.toml`, see [The description of an OP-TEE project](#-the-description-of-an-op-tee-project). The `qemu` profile is the only one, and every build makes it:
 
 ```sh
 teesta build optee /path/to/project
@@ -405,7 +405,7 @@ The section `optee` of `manifest.json` holds `signing_key`, `platform`, `config`
 
 The target has been built and booted under QEMU's emulation only (QEMU 8.2.2, the `hello_world` example of `optee_examples` 4.11.0, both signing choices). It has not been run on hardware, and the attestation features of OP-TEE are not used or recorded.
 
-### The description of an OP-TEE project
+### 📝 The description of an OP-TEE project
 
 `extensions/optee/config.py` reads `teesta-optee.toml` from the root of the payload:
 

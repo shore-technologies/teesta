@@ -45,13 +45,16 @@ const { title, id, lead, center = false } = Astro.props;
 		margin-top: 1.5rem;
 	}
 
-	.center h2,
-	.center .lead {
-		margin-inline: auto;
-	}
+	/* A centred section is centred where the page is wide; on a narrow
+	   screen it starts at the left edge like the sections around it. */
+	@media (min-width: 60rem) {
+		.center h2,
+		.center .lead {
+			margin-inline: auto;
+		}
 
-	.center {
-		text-align: center;
+		.center {
+			text-align: center;
+		}
 	}
-
 </style>

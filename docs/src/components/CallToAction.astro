@@ -1,4 +1,6 @@
 ---
+import { withBase } from '../data/build.mjs';
+
 interface Props {
 	title: string;
 	description: string;
@@ -18,8 +20,8 @@ const { title, description, primaryLabel, primaryHref, secondaryLabel, secondary
 		<p>{description}</p>
 	</div>
 	<div class="actions">
-		<a class="primary" href={primaryHref}>{primaryLabel}</a>
-		<a class="secondary" href={secondaryHref}>{secondaryLabel}</a>
+		<a class="primary" href={withBase(primaryHref)}>{primaryLabel}</a>
+		<a class="secondary" href={withBase(secondaryHref)}>{secondaryLabel}</a>
 	</div>
 </section>
 {Astro.slots.has('default') && <div class="footnote"><slot /></div>}

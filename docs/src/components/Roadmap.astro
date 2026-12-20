@@ -1,83 +1,13 @@
 ---
 // One track of the roadmap: its stages in order, as a column on a phone and
 // as a row on a wider screen. Without styles it reads as an ordered list of
-// stages, each with its state, its gate and its items.
-interface Stage {
-	title: string;
-	state: 'now' | 'next' | 'later' | 'tracking';
-	gate: string;
-	items: string[];
-}
+// stages, each with its state, its gate and its items. The stages are data,
+// in src/data/roadmap.ts.
+import { stateLabels, tracks } from '../data/roadmap';
 
 interface Props {
 	track: keyof typeof tracks;
 }
-
-const stateLabels = {
-	now: 'Now',
-	next: 'Next',
-	later: 'Later',
-	tracking: 'Tracking',
-};
-
-const tracks = {
-	signing: {
-		label: 'The signing track of the TEESTA roadmap',
-		stages: [
-			{
-				title: 'Canary',
-				state: 'now',
-				gate: 'Published from the main branch.',
-				items: [
-					"Signatures use cosign's default key, ECDSA P-256 today.",
-					'P-384 signatures on request.',
-					"Release files are signed on Sigstore's staging instance.",
-				],
-			},
-			{
-				title: '0.1.0',
-				state: 'next',
-				gate: "Sigstore's public Rekor log signs its checkpoints with P-384.",
-				items: ['The first release outside canary.', "Release files are signed on Sigstore's production instance."],
-			},
-			{
-				title: '1.0.0',
-				state: 'later',
-				gate: "A cosign release with ML-DSA and Sigstore's post-quantum public instance.",
-				items: ['A P-384 signature and an ML-DSA signature side by side.', 'Verification can require either signature or both.'],
-			},
-		],
-	},
-	targets: {
-		label: 'The targets and emulation track of the TEESTA roadmap',
-		stages: [
-			{
-				title: 'Local boot',
-				state: 'now',
-				gate: 'In canary.',
-				items: ['A qemu profile on every target.', 'One script, run-qemu.sh, boots an image under QEMU.', 'OP-TEE as the seventh target.'],
-			},
-			{
-				title: 'Arm CCA on KVM',
-				state: 'tracking',
-				gate: 'QEMU and Linux merge realm support for KVM.',
-				items: ['Launch parameters for hosts with RME.', 'A computed realm initial measurement.'],
-			},
-			{
-				title: 'RISC-V CoVE',
-				state: 'tracking',
-				gate: 'A QEMU release with CoVE guests and KVM support in mainline Linux.',
-				items: ['A target for CoVE guests is evaluated.'],
-			},
-			{
-				title: 'IGVM',
-				state: 'tracking',
-				gate: 'QEMU reads IGVM files for Intel TDX as it does for AMD SEV-SNP.',
-				items: ['IGVM as an output of the sev-snp and tdx targets is evaluated.'],
-			},
-		],
-	},
-} satisfies Record<string, { label: string; stages: Stage[] }>;
 
 const { track } = Astro.props;
 const { label, stages } = tracks[track];
@@ -155,10 +85,6 @@ const { label, stages } = tracks[track];
 		background: var(--sl-color-text-accent);
 	}
 
-	.next .marker {
-		border-color: var(--sl-color-text-accent);
-	}
-
 	.tracking .marker {
 		border-style: dashed;
 		border-color: var(--teesta-gold-deep);
@@ -176,8 +102,7 @@ const { label, stages } = tracks[track];
 		color: var(--sl-color-gray-3);
 	}
 
-	.now .state,
-	.next .state {
+	.now .state {
 		color: var(--sl-color-text-accent);
 	}
 

@@ -1,4 +1,6 @@
 ---
+import { withBase } from '../data/build.mjs';
+
 const targets = [
 	{ name: 'AMD SEV-SNP', type: 'Confidential VM', ids: ['sev-snp'], href: '/targets/sev-snp/', icon: 'chip' },
 	{ name: 'Intel TDX', type: 'Confidential VM', ids: ['tdx'], href: '/targets/tdx/', icon: 'chip' },
@@ -14,7 +16,7 @@ const targets = [
 <ul class="targets not-content" aria-label="TEESTA targets">
 	{targets.map((target) => (
 		<li>
-			<a href={target.href}>
+			<a href={withBase(target.href)}>
 				<span class="icon" aria-hidden="true">
 					{target.icon === 'chip' && (
 						<svg viewBox="0 0 40 40" fill="none">

@@ -1,18 +1,48 @@
 ---
 title: Quick Start
-description: The TEESTA quick start packages a binary or a directory into a TEE image with one command, then walks through the record that the build writes.
+description: TEESTA packages a program into an image for a trusted execution environment and records the build. The quick start installs the CLI and builds a first image.
 ---
 
+import { Code } from '@astrojs/starlight/components';
 import Terminal from '../../components/Terminal.astro';
+import { installCommand } from '../../data/install';
 import list from '../../../assets/renders/list.png';
 import record from '../../../assets/renders/record.png';
 
-This guide packages your program into an AMD SEV-SNP image and reads the record of the build. You need:
+TEESTA is a command-line tool for trusted execution environments (TEEs) such as AMD SEV-SNP, Intel TDX and AWS Nitro Enclaves. It packages your program into an image that a TEE can boot, and it writes down what went into that image and which measurements the TEE should report for it. You can sign that record, and anyone you hand the image to can verify it.
 
-- The `teesta` binary and a running Docker daemon; see [Installation](/install/).
-- Your program as a statically linked Linux executable for `amd64`. The guest has no shared libraries.
+This guide installs the CLI, builds a first image, boots it on your machine and reads its record. You do not need TEE hardware to follow it.
 
-## 🎯 Available Targets
+## 📋 Requirements
+
+TEESTA runs on Linux and macOS, on `amd64` and `arm64`, and works with these tools, which you install yourself:
+
+| Tool | Version | You need it to |
+| --- | --- | --- |
+| [Docker](https://docs.docker.com/get-docker/) | A running daemon | Build images. |
+| [Packer](https://developer.hashicorp.com/packer/install) | 1.x | Build images. |
+| [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) | 3.x | Sign and verify, and let a first build check the signature of its [builder image](/build/#builder-image). |
+| [QEMU](https://www.qemu.org/download/) | For x86-64 in this guide | Boot an image on your machine. The version that each target needs is on the [Emulators](/targets/emulators/) page. |
+
+For this guide you also need a program to package: one Linux executable for `amd64` that is statically linked, because the guest has no shared libraries. A Go program built with `CGO_ENABLED=0` is one, and so is a Rust program built for a `musl` target.
+
+The `trusty`, `cca` and `optee` targets compile large source trees, so plan for substantial disk space and a long first build. Their sources are cached in the Docker volumes `tee-trusty-source`, `tee-cca-cache` and `tee-optee-cache`.
+
+## 💾 Install the CLI
+
+<Code code={installCommand()} lang="sh" />
+
+The script installs the `teesta` binary and says where it put it. Check that it runs:
+
+```sh
+teesta version
+```
+
+Homebrew, the packages, the container image and the other ways to install are on the [Installation](/install/) page.
+
+## 🎯 Pick a Target
+
+A target is the kind of TEE that an image is built for. `teesta list` shows the ones the CLI can build:
 
 <Terminal
 	title="teesta list"
@@ -21,26 +51,40 @@ This guide packages your program into an AMD SEV-SNP image and reads the record 
 	alt="Terminal listing TEESTA targets and their profiles."
 />
 
+This guide uses `sev-snp`, an AMD SEV-SNP guest. [Targets](/targets/) describes all of them.
+
 ## 🏗️ Build the Image
 
+Give `teesta build` the target and your program:
+
 ```sh
-teesta build sev-snp ./app
+teesta build sev-snp ./app --profile qemu
 ```
 
-The build writes the output under `output/sev-snp/`. The build runs in the builder image of the target, which the first build pulls and verifies; see [Builder Image](/build/#builder-image).
+The first build prepares the [builder image](/build/#builder-image) of the target, so it takes longer than the builds after it. When it is done, the image is in `output/sev-snp/`. `--profile qemu` adds a script to the output that boots the image on your machine; the image itself is the same with and without it.
 
-The guest starts your binary at boot and powers off when it exits. Pass arguments with `--setting payload_args='--port 8080'`. A payload can also be a directory or a container image; see [Build an Image](/build/).
+A payload can also be a directory or a container image, and it can take arguments; see [Build an Image](/build/).
+
+## 🚀 Boot the Image
+
+```sh
+output/sev-snp/run-qemu.sh
+```
+
+The script starts the image under QEMU. The guest boots, runs your program with its output on the console, and powers off when the program exits.
+
+This boot runs outside a TEE, so it shows that the image starts and that your program runs, and nothing more: no hardware protects the guest and nothing is measured. [Emulators](/targets/emulators/) describes the script and its options, and [AMD SEV-SNP](/targets/sev-snp/) names the files that an SEV-SNP host launches.
 
 ## 📦 Read the Output
 
-The output contains the kernel, initramfs, command line, firmware and `launch.json`, plus the build records:
+Next to the kernel, the initramfs, the firmware and the boot script, the output holds the record of the build:
 
-| File | Purpose |
+| File | What it tells you |
 | --- | --- |
-| `manifest.json` | Inputs and artifact digests. |
-| `measurements.json` | Expected values and reasons for values not computed. |
-| `SHA256SUMS` | Checksums of the artifacts and build records. |
-| `provenance.json` | Statement connecting the output, inputs and measurements. |
+| `manifest.json` | What went into the image, and the digest of every file that came out. |
+| `measurements.json` | The values a TEE should report for this image, and the reason for each value that the build could not compute. |
+| `SHA256SUMS` | The checksums of the image files and of the records. |
+| `provenance.json` | One statement that ties the output, its inputs and its measurements together. |
 
 <Terminal
 	title="Build records"
@@ -51,11 +95,14 @@ The output contains the kernel, initramfs, command line, firmware and `launch.js
 	The records of a `tdx` build.
 </Terminal>
 
-`measurements.json` holds expected values that the build computed offline. They have not been confirmed on SEV-SNP hardware; see [Validation](/targets/#validation).
+The build computes the measurements without the hardware. They have not yet been confirmed on SEV-SNP hardware; see [Validation](/targets/#validation).
 
 ## 🧭 Next Steps
 
-- [Sign the build](/sign/) with `teesta sign output/sev-snp`.
-- [Verify the build](/verify/build/) with `teesta verify output/sev-snp` and the identity of the signer.
-- [Choose another target](/targets/).
-- [Customize an image with extensions](/build/customizing/).
+You have an image and its record. From here:
+
+- **Sign it.** `teesta sign output/sev-snp` signs the record with your identity; see [Sign a Build](/sign/).
+- **Verify it.** `teesta verify output/sev-snp` checks the signatures, the files and the record against the signer you expect; see [Verify a Build](/verify/build/).
+- **Build for another TEE.** [Targets](/targets/) has a guide for each one.
+- **Change what is in the image.** [Customizing Images](/build/customizing/) adds files, boot steps and build stages.
+- **Build in CI.** [GitHub Actions](/build/github-actions/) installs the CLI in a workflow and signs with the identity of the workflow.

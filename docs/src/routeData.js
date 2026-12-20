@@ -4,13 +4,14 @@
 // full address.
 import { defineRouteMiddleware } from '@astrojs/starlight/route-data';
 import { getCollection } from 'astro:content';
+import { withBase } from './data/build.mjs';
 import { cardHeight, cardWidth, hasPageCard, pageCard, pageCardAlt, siteCard, siteCardAlt } from './social/paths.mjs';
 
 let pageTitlesPromise;
 
 function pageHref(id) {
 	const slug = id === 'index' ? '' : id.replace(/\/index$/, '');
-	return slug ? `/${slug}/` : '/';
+	return withBase(slug ? `/${slug}/` : '/');
 }
 
 function hasCustomPaginationLabel(value) {
@@ -26,7 +27,7 @@ function destinationTitle(link, pageTitles, site) {
 export const onRequest = defineRouteMiddleware(async (context) => {
 	const route = context.locals.starlightRoute;
 	const own = hasPageCard(route.entry);
-	const card = new URL(own ? pageCard(route.entry.id) : siteCard, context.site).href;
+	const card = new URL(withBase(own ? pageCard(route.entry.id) : siteCard), context.site).href;
 	const alt = own ? pageCardAlt(route.entry.data.title, route.entry.data.description) : siteCardAlt;
 	pageTitlesPromise ??= getCollection('docs').then((pages) => new Map(pages.map((page) => [pageHref(page.id), page.data.title])));
 	const pageTitles = await pageTitlesPromise;

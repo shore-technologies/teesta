@@ -25,7 +25,7 @@ The Linux of the normal world runs from an initramfs with BusyBox, `tee-supplica
 
 The first build compiles the firmware and a kernel, which took about 25 minutes on the development machine. The sources and the build results are kept in the `tee-optee-cache` Docker volume, so a later build takes seconds to a few minutes.
 
-The target has one [profile](/targets/#profiles), `qemu`, and every build makes it. `--profile qemu` is accepted and changes nothing.
+The stack is built for QEMU's emulation of Arm TrustZone, so every build writes the runner `run-qemu.sh`.
 
 ### 📝 Project File
 
@@ -136,46 +136,17 @@ A signature made with TEESTA is separate from this key: `teesta sign` signs the 
 
 ## 🚀 Booting
 
-The runner of the output boots the stack under QEMU's emulation of Arm TrustZone:
+The stack boots under QEMU's emulation of Arm TrustZone, with the [runner of the output](/targets/emulators/#op-tee):
 
 ```sh
-teesta build optee ./project
 output/optee/run-qemu.sh
 ```
 
-The script needs `bash` and `qemu-system-aarch64` 6.0 or later; [Local Boot](/targets/#local-boot) describes its options and its exit status.
-
-| The boot | Value |
-| --- | --- |
-| Files | TF-A, OP-TEE OS and EDK2 from `flash.bin`, and the normal world from `Image` and `initrd.cpio.gz` with the kernel command line of the build. |
-| Memory and vCPUs | 1024 MiB, which `--memory` changes, and two vCPUs, which the environment variable `CPU_COUNT` changes. |
-| Acceleration | None. The whole stack is emulated in software. |
-| Devices | No network device. |
-
-The stack has two consoles:
-
-| Console | Where it goes |
-| --- | --- |
-| Normal world: Linux, `/init` and the start command | The standard output. |
-| Secure world: the log of OP-TEE OS and of the trusted applications | The file `secure.log` beside the script, or the file that the environment variable `SECURE_LOG` names. Set the variable when the output directory is read-only. |
-
-With the `hello_world` example of `optee_examples` 4.11.0 as the project, the console of the normal world shows that the program called its trusted application:
-
-```text
-tee-guest: tee-supplicant started
-tee-guest: starting optee_example_hello_world
-Invoking TA to increment 42
-TA incremented value to 43
-tee-guest: payload exited with 0
-```
-
-`secure.log` then has the lines of the application, `I/TA: Hello World!` and `I/TA: Increase value to: 43`. Such a boot took 6 to 12 seconds from start to power-off.
-
-The boot is not rooted in hardware: the secure world is emulated. The runner produces no TEESTA verdict.
+The boot shows that the stack starts and that the start command reaches the trusted applications. It is not rooted in hardware: the secure world is emulated. The runner produces no TEESTA verdict.
 
 ## 🧪 Validation
 
-The target has been built and booted under QEMU's emulation only, with QEMU 8.2.2 and the `hello_world` example above. It has not been run on hardware.
+The target has been built and booted under QEMU's emulation only, with QEMU 8.2.2 and the `hello_world` example of `optee_examples` 4.11.0. It has not been run on hardware.
 
 Both signing choices have been built and booted. Firmware that was built for one key refused an application that the other key signed.
 

@@ -14,7 +14,7 @@ teesta list
 teesta build sev-snp ./payload
 ```
 
-An image build needs Docker and Packer, and stops before any work when one is missing; see [Requirements](/install/#requirements). The output is written to `output/<target>/` unless `--output DIR` is set. See the [target guides](/targets/) for the artifacts of each target and [Artifacts Reference](/reference/artifacts/) for the record files.
+An image build needs Docker and Packer, and stops before any work when one is missing; see [Requirements](/quick-start/#requirements). The output is written to `output/<target>/` unless `--output DIR` is set. See the [target guides](/targets/) for the artifacts of each target and [Artifacts Reference](/reference/artifacts/) for the record files.
 
 ## 📥 Choose a Payload
 
@@ -39,7 +39,7 @@ The `payload_args` setting passes arguments to the payload. On Nitro binary payl
 
 ## 🎛️ Select a Profile
 
-A profile is a variant of a target, which `--profile NAME` selects. Every built-in target has the profile `qemu`, which adds a script to the output that boots the image under QEMU on the machine; see [Local Boot](/targets/#local-boot).
+A profile is a variant of a target, which `--profile NAME` selects. Every built-in target has the profile `qemu`, which adds a script to the output that boots the image under QEMU on the machine; see [Emulators](/targets/emulators/).
 
 ```sh
 teesta build sev-snp ./payload --profile qemu

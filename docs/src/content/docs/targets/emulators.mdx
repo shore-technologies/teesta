@@ -1,0 +1,254 @@
+---
+title: Emulators
+description: The qemu profile of a TEESTA target writes run-qemu.sh, a boot test that starts the built image under QEMU, outside a TEE or under QEMU's emulation of one.
+---
+
+Every target has the profile `qemu`. It writes one script to the output, the runner `run-qemu.sh`, which boots the image of the build under QEMU on the machine:
+
+```sh
+teesta build sev-snp ./payload --profile qemu
+output/sev-snp/run-qemu.sh
+```
+
+The runner is a boot test: it shows that the image starts and that the payload runs. What QEMU emulates depends on the target:
+
+| Target | The runner boots | QEMU emulates |
+| --- | --- | --- |
+| `sev-snp`, `tdx` | The kernel and the initramfs of the output. | The machine only. The guest runs outside a TEE, and nothing is measured. |
+| `cvm` | The disk of the output, through a UEFI firmware and with a software TPM. | The machine only. The guest runs outside a TEE, and no provider's firmware runs. |
+| `nitro` | The enclave image. | AWS Nitro Enclaves, with its `nitro-enclave` machine. |
+| `cca` | The firmware, the CCA host and the realm. | Arm CCA, with the Realm Management Extension. |
+| `trusty` | The Trusty firmware with the app built in. | Arm TrustZone. |
+| `optee` | The firmware, OP-TEE OS and the Linux of the normal world. | Arm TrustZone. |
+
+An emulated TEE is not rooted in hardware, and an image that runs in it is not protected by TEE hardware. The stacks of `cca` and `optee` are built for QEMU only.
+
+The runner never starts a real SEV-SNP, TDX or Nitro Enclave guest, also on a host that could: it does not use QEMU's `sev-snp-guest` or `tdx-guest` objects or the `nitro` accelerator. Launching an image in its TEE stays with the tooling of whoever operates the host; the "Booting" section of each target guide names the files for it.
+
+## 🎛️ Profile Selection
+
+| Target | The runner is written |
+| --- | --- |
+| `sev-snp`, `tdx`, `nitro` | With `--profile qemu` only. For `nitro`, the profile also writes `emulator.Dockerfile`. |
+| `cca`, `optee` | By every build: `qemu` is the only profile. `--profile qemu` is accepted and changes nothing. |
+| `trusty` | With `--profile qemu`, which builds Trusty firmware for QEMU and no loadable app. |
+| `cvm` | By a build without `--profile`, and by a build that names `qemu`. A build that names services only writes no runner. |
+
+Where the profile is optional, it adds files and does not change the image: the other artifacts and the measurements of a build are the same with and without it. The script is an artifact of the build, so it is listed in `SHA256SUMS`, in the manifest and in the signed record.
+
+[Cloud Confidential VMs](/targets/cvm/) states what a `cvm` build writes for each selection of services and `qemu`.
+
+## ⚙️ Options
+
+Every runner takes these options:
+
+```text
+output/<target>/run-qemu.sh [--memory MIB] [--timeout SECONDS] [--qemu PATH] [-- QEMU arguments]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--memory MIB` | The memory of the guest. |
+| `--timeout SECONDS` | Stops the boot when the guest has not powered off in time. The default, `0`, sets no limit. |
+| `--qemu PATH` | The QEMU binary to run. The default is the one on the `PATH`. |
+| `-- ARGUMENTS` | Further arguments for QEMU. |
+| `--help` | Prints the options of the runner. |
+
+The values of the build, such as the file names, the memory, the vCPU count and the kernel command line, are written into the script, and it reads no other file for them. Where `sha256sum` is installed, the runner checks the files that it boots against the `SHA256SUMS` beside it and boots nothing that does not match.
+
+The first line that a runner prints states what the boot is:
+
+| Targets | First line |
+| --- | --- |
+| `sev-snp`, `tdx`, `cvm` | `Booting <target> under QEMU, outside a TEE: nothing is measured` |
+| `nitro`, `cca`, `trusty`, `optee` | `Booting <target> under QEMU's emulation of <TEE>: not rooted in hardware`, where the TEE is AWS Nitro Enclaves, Arm CCA or Arm TrustZone |
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The guest powered off. |
+| `1` | A file does not match `SHA256SUMS`, QEMU is missing or too old, or the timeout passed. |
+| `2` | Usage error. |
+
+Exit status `0` says that the guest powered off, not that the payload succeeded. The status of the payload is on the console, in the line `tee-guest: payload exited with <status>` of the generated `/init`; see [Boot Sequence](/targets/#boot-sequence). No runner produces a TEESTA verdict.
+
+## 📋 Requirements
+
+Every runner needs `bash`, and a QEMU of at least this version:
+
+| Target | QEMU | Also needed |
+| --- | --- | --- |
+| `sev-snp`, `tdx` | `qemu-system-x86_64` 2.9 or later | |
+| `cvm` | `qemu-system-x86_64` 2.9 or later | For a software TPM: `swtpm` and QEMU 2.11 or later. |
+| `nitro` | QEMU 9.2 or later with the `nitro-enclave` machine. The image of `emulator.Dockerfile` holds QEMU 11.1.2. | Docker, KVM and the vsock device of the host. |
+| `cca` | `qemu-system-aarch64` 9.0 or later | |
+| `trusty` | The QEMU of the Trusty source tree | Docker, the builder image and the source volume of the build. |
+| `optee` | `qemu-system-aarch64` 6.0 or later | |
+
+Of these versions, only QEMU 8.2.2 and 11.1.2 have been run. The other numbers come from the release history of QEMU.
+
+## 🖥️ Boots Outside a TEE
+
+The runners of `sev-snp`, `tdx` and `cvm` boot the image on QEMU's `q35` machine, with KVM when `/dev/kvm` is usable and with software emulation otherwise; the runner says which on its standard error. The console of the guest is the standard output, and the machine has no network device.
+
+The console shows the boot of the image, the output of the payload and its exit status. It shows nothing about memory encryption, measurements or attestation. The guest is no TEE guest, so the console has one line for each kernel module whose device the machine does not have, for example `tee-guest: sev-guest.ko not loaded: No such device`.
+
+### ⚡ AMD SEV-SNP and Intel TDX
+
+```sh
+teesta build tdx ./payload --profile qemu
+output/tdx/run-qemu.sh
+```
+
+| The boot | `sev-snp` | `tdx` |
+| --- | --- | --- |
+| Files | `vmlinuz` and `initrd.cpio.gz` with the command line of `cmdline.txt`. `firmware.fd` is not booted. | The same. `firmware.fd` and `guest.efi` are not booted. |
+| Memory | 1024 MiB. | 2817 MiB, the value of the setting `tdx_min_memory_mib`. |
+| vCPUs | The value of the setting `sev_vcpus`. | The value of the setting `tdx_vcpus`. |
+
+### 💽 Cloud Confidential VMs
+
+```sh
+teesta build cvm ./service --profile azure-snp --profile qemu
+output/cvm/run-qemu.sh
+```
+
+| The boot | Value |
+| --- | --- |
+| Files | `disk.raw` through `firmware.fd`, both attached read-only. The firmware finds the unified kernel image on the EFI system partition, as the firmware of a cloud VM does. |
+| Memory and vCPUs | 1024 MiB and one vCPU. |
+| TPM | A software TPM 2.0, when `swtpm` is installed and QEMU is 2.11 or later. Its state is new for every boot and is removed afterwards. |
+
+With the TPM, the runner says `a software TPM 2.0 (swtpm) is attached: its PCRs are those of this boot under QEMU`; without `swtpm`, it says that it boots without a TPM. The stub of the unified kernel image extends PCR 11 of that TPM as it does on Azure, and a payload can read the register:
+
+```sh
+cat /sys/class/tpm/tpm0/pcr-sha256/11
+```
+
+The kernel prints the value in upper-case hexadecimal digits; `measurements.json` holds `azure-snp.PCR11` and `azure-tdx.PCR11` in lower case.
+
+The boot shows nothing about a cloud service: no provider's firmware runs, the TPM is software on the machine, and nothing is measured by a TEE.
+
+## 🎭 Emulated TEEs
+
+The runners of `nitro`, `cca`, `trusty` and `optee` boot under QEMU's emulation of the TEE. Such a boot shows that the stack starts and that the payload runs in it. It is not rooted in hardware.
+
+### 🛡️ AWS Nitro Enclaves
+
+The runner of `nitro` is the entrypoint of a container image. Build that image once from `emulator.Dockerfile`, then run it with the output directory mounted on `/output`:
+
+```sh
+teesta build nitro ./enclave-image --profile qemu
+cd output/nitro
+docker build -t tee-nitro-qemu -f emulator.Dockerfile .
+docker run --rm --network host --device /dev/kvm --device /dev/vsock \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  -v "$PWD:/output" tee-nitro-qemu
+```
+
+The host needs Docker, KVM and its vsock device: `/dev/vsock`, with the kernel module `vsock_loopback`. The image holds QEMU 11.1.2, built with the `nitro-enclave` machine, and the tools `vhost-device-vsock` and `socat`. The two `--security-opt` options are needed because the default seccomp and AppArmor profiles of Docker refuse vsock sockets.
+
+The runner boots `enclave.eif` with what a parent instance provides: it answers the heartbeat of the enclave at boot and forwards vsock connections. The serial console is written to `console.log` in the output directory. The options of the runner go after the name of the image. The runner also reads environment variables, which `docker run --env` sets:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MEMORY_MIB` | `1024` | The memory of the enclave. `--memory` comes before it. |
+| `CPU_COUNT` | `2` | The vCPU count of the enclave. |
+| `CID` | `16` | The vsock context ID of the enclave. |
+| `VSOCK_LISTEN_PORT` | `8080` | The vsock port that the enclave listens on. |
+| `TCP_PORT` | `18080` | The TCP port on `127.0.0.1` that is forwarded to `VSOCK_LISTEN_PORT` of the enclave. |
+| `EXTRA_LISTEN_PORTS` | | Further vsock ports that the enclave listens on, separated by `+`. |
+| `HEARTBEAT_PORT` | `9000` | The vsock port of the boot heartbeat. |
+| `CONSOLE_LOG` | `console.log` beside the script | The file that receives the serial console. |
+
+The `--help` of the runner names two more, `ENCLAVE_ID` and `INBOUND_DELAY`.
+
+The boot is not AWS's isolation, and QEMU's emulated security module signs nothing: an attestation document from it is not signed by AWS.
+
+### 🏰 Arm CCA
+
+```sh
+teesta build cca ./realm-payload
+output/cca/run-qemu.sh
+```
+
+| The boot | Value |
+| --- | --- |
+| Files | TF-A and TF-RMM from `flash.bin`, and the CCA host from `Image` and `host-initrd.cpio.gz`. The host starts the realm with the payload. |
+| Memory and vCPUs | 3072 MiB and four vCPUs for the CCA host; 512 MiB and one vCPU for the realm. |
+| Acceleration | None. The whole stack is emulated in software, and a boot takes minutes. |
+| Devices | A random-number device for the CCA host. No network device. |
+| Console | Written to `console.log` beside the script. |
+
+The runner also reads these environment variables. The options `--memory` and `--qemu` come before `MEMORY` and `QEMU`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MEMORY` | `3G` | The memory of the CCA host, as QEMU takes it. |
+| `CPU_COUNT` | `4` | The vCPU count of the CCA host. |
+| `REALM_MEM_MIB` | `512` | The memory of the realm in MiB. |
+| `REALM_CPUS` | `1` | The vCPU count of the realm. |
+| `CONSOLE_LOG` | `console.log` beside the script | The file that receives the console. `-` writes it to the standard output. |
+| `QEMU` | `qemu-system-aarch64` | The QEMU binary to run. |
+
+A realm token of this stack is signed with public test keys of TF-A.
+
+### 📱 Trusty
+
+```sh
+teesta build trusty ./applet --profile qemu
+output/trusty/run-qemu.sh
+```
+
+The QEMU of Trusty and the launch script that its build generates live in the Trusty source tree. The runner therefore works on the machine that built the output, and it needs more than `bash`:
+
+| Requirement | Use |
+| --- | --- |
+| Docker | The runner starts Trusty's launch script in a container. |
+| The builder image of the build | The image of that container. The build writes its reference into the script. |
+| The `tee-trusty-source` volume | The Trusty source tree of the build, with its QEMU. |
+
+Before it starts, the runner compares `lk.bin` of the source tree with the digest that the build recorded. When they differ, the tree has been built again since, and the runner exits with status `1`.
+
+These options differ for `trusty`:
+
+| Option or variable | Meaning |
+| --- | --- |
+| `--builder-image REF` | The builder image to run in. The default is the reference that the build wrote into the script, which `teesta build` prints as `Builder image: REF`. |
+| `--qemu PATH` | A QEMU binary of the host to use in place of the QEMU of the Trusty tree. The version of the QEMU of the tree is not checked. |
+| `--memory MIB` | The memory of the machine. The default is the memory that Trusty's launch script sets. |
+| `TRUSTY_SOURCE_VOLUME` | An environment variable: the Docker volume, or the absolute directory, that holds the Trusty source tree. The default is `tee-trusty-source`. |
+
+Nothing in the boot verifies or measures the firmware.
+
+### 🔒 OP-TEE
+
+```sh
+teesta build optee ./project
+output/optee/run-qemu.sh
+```
+
+| The boot | Value |
+| --- | --- |
+| Files | TF-A, OP-TEE OS and EDK2 from `flash.bin`, and the normal world from `Image` and `initrd.cpio.gz` with the kernel command line of the build. |
+| Memory and vCPUs | 1024 MiB and two vCPUs, which the environment variable `CPU_COUNT` changes. |
+| Acceleration | None. The whole stack is emulated in software. |
+| Devices | No network device. |
+
+The stack has two consoles:
+
+| Console | Where it goes |
+| --- | --- |
+| Normal world: Linux, `/init` and the start command | The standard output. |
+| Secure world: the log of OP-TEE OS and of the trusted applications | The file `secure.log` beside the script, or the file that the environment variable `SECURE_LOG` names. Set the variable when the output directory is read-only. |
+
+With the `hello_world` example of `optee_examples` 4.11.0 as the project, the console of the normal world shows that the program called its trusted application:
+
+```text
+tee-guest: tee-supplicant started
+tee-guest: starting optee_example_hello_world
+Invoking TA to increment 42
+TA incremented value to 43
+tee-guest: payload exited with 0
+```
+
+`secure.log` then has the lines of the application, `I/TA: Hello World!` and `I/TA: Increase value to: 43`. Such a boot took 6 to 12 seconds from start to power-off.

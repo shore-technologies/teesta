@@ -2,7 +2,7 @@
 
 TEESTA uses the upstream Sigstore command-line client, `cosign`, for signatures and attestations. A private instance can use the same service types as Sigstore's public deployment: an OIDC issuer, Fulcio certificate authority, certificate-transparency log, Rekor transparency log, timestamp authority and a trust root distributed to clients.
 
-## Local end-to-end test
+## 🧪 Local end-to-end test
 
 Run the complete chain with:
 
@@ -15,7 +15,7 @@ The test uses the upstream Sigstore scaffolding test environment. It starts isol
 - A build with a directory payload, a start script. The test signs and verifies the output. It checks that `manifest.json` records the payload of the kind `dir` and the inputs `payload`, `busybox`, `module-tsm`, `module-sev-guest`, `kernel` and `firmware`, that `SHA256SUMS` covers `firmware.fd` and `launch.json`, that the initramfs holds the payload and no program of TEESTA, and that a modified image fails verification. When `qemu-system-x86_64` is installed, the test boots the kernel and the initramfs under QEMU, outside a TEE, and checks the console for the line of the payload with its arguments and for its exit status. Without QEMU it prints a warning and skips the boot.
 - A build with a signed binary payload. The test signs a binary with `cosign`, verifies that signature before Packer starts, builds and signs the image output, and verifies both the checksum signature and the SLSA provenance attestation.
 
-The test also expects rejection of modified artifacts and measurements, a substituted provenance bundle, incorrect builder and payload identities, corrupted Fulcio, CT, Rekor and TSA trust material, and verification of private signatures against production trust. It needs Docker Compose, Go, `jq` and network access to fetch the pinned scaffolding sources and build their service images; QEMU for x86-64 is optional. The test stops the containers and removes the temporary state directory when it exits. No production or public staging transparency log is used.
+The test also expects rejection of modified artifacts and measurements, a substituted provenance bundle, incorrect builder and payload identities, corrupted Fulcio, CT, Rekor and TSA trust material, and verification of private signatures against production trust. It needs Docker Compose, Go, Packer and cosign on the `PATH`, `jq` and network access to fetch the pinned scaffolding sources and build their service images; QEMU for x86-64 is optional. The test stops the containers and removes the temporary state directory when it exits. No production or public staging transparency log is used.
 
 The test verifies the signed output with `--checksums sha384` and checks both checksum-signing paths: cosign's ECDSA P-256 default and an explicitly selected ECDSA P-384 key. The provenance attestation uses cosign's default algorithm.
 
@@ -29,7 +29,7 @@ TEESTA_SIGSTORE_BIND_ADDRESS=127.0.0.2 make e2e
 
 The scaffold and service sources are checked out at pinned commits by `images/sigstore/bootstrap.sh`; generated keys and trust files use a private temporary directory. To keep the generated files for inspection, set `TEESTA_SIGSTORE_STATE_DIR` to an empty directory before running `make e2e`. An explicit state directory is not deleted by the cleanup routine; remove it only after confirming that it contains no data you need.
 
-## Using a hosted private instance
+## 🏠 Using a hosted private instance
 
 For a hosted private service, use the [Sigstore scaffolding project](https://github.com/sigstore/scaffolding) or its [Kubernetes Helm chart](https://github.com/sigstore/helm-charts/tree/main/charts/scaffold) to configure and operate the services. A hosted deployment needs persistent custody and backup for its Fulcio, CT, Rekor and timestamp-authority keys, an OIDC issuer trusted by Fulcio, protected service endpoints, and a way to distribute updated trust material. The local test setup is not a production deployment.
 
@@ -52,7 +52,7 @@ teesta verify ./output/sev-snp \
 
 Sigstore's public staging environment is separate from a private instance, but its transparency log is publicly readable. Use staging only for non-sensitive test artifacts. Use a private instance when the transparency log entries or signer identities must not be public.
 
-## Upstream references
+## 🔗 Upstream references
 
 - [Cosign custom components and private trust roots](https://docs.sigstore.dev/cosign/system_config/custom_components/)
 - [Sigstore scaffolding](https://github.com/sigstore/scaffolding)

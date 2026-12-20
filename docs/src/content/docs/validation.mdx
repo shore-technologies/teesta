@@ -3,15 +3,16 @@ title: Verify a Release
 description: How to verify with cosign that a teesta download comes from the TEESTA release workflow, and how the release, release-candidate and canary channels differ.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import { installCommand } from '../../data/install';
+
 Every TEESTA download is covered by a signed checksum list. The [install script](/install/) compares its download with that list, and checks the signature of the list when cosign is on your `PATH`. This page shows how to require that check and how to do it yourself.
 
 ## 🔏 Require Signature Checks
 
 Set `TEESTA_VERIFY=cosign` to make the install script fail unless it checked the signature:
 
-```sh
-curl -fsSL https://teesta.io/install.sh | TEESTA_VERIFY=cosign sh
-```
+<Code code={installCommand('TEESTA_VERIFY=cosign')} lang="sh" />
 
 | `TEESTA_VERIFY` | Behaviour |
 | --- | --- |
@@ -142,6 +143,6 @@ A released `teesta` verifies the builder image of its version on its own before 
 
 ## 🧭 Next Steps
 
-- [Build your first image](/quick-start/).
+- Build a first image with the [Quick Start](/quick-start/).
 - [Sign a Build](/sign/).
 - [Verify a Build](/verify/build/).

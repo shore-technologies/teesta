@@ -1,38 +1,27 @@
 ---
 title: Roadmap
-description: The TEESTA roadmap, from canary to 0.1.0 and 1.0.0 with P-384 and ML-DSA signatures, and the QEMU work on Arm CCA, RISC-V CoVE and IGVM that it tracks.
+description: The TEESTA roadmap, with the Sigstore work on P-384 and ML-DSA that its releases wait for and the QEMU work on Arm CCA, RISC-V CoVE and IGVM that it tracks.
 ---
 
 import Roadmap from '../../../components/Roadmap.astro';
 
-The roadmap has two tracks: how TEESTA signs, and which targets it builds and boots under emulation. Both depend on work in other projects. A stage is reached when its gate is met; the dates on this page belong to those projects and are not TEESTA release dates.
+The roadmap has two tracks: how TEESTA signs, and which targets it builds and boots under emulation. Each track starts with where TEESTA is today, followed by the work in other projects that it waits for. A stage is reached when its gate is met; the dates on this page belong to those projects and are not TEESTA release dates.
+
+TEESTA is in canary and makes no release until that work has settled. Until then the targets are validated on their platforms; [Validation](/targets/#validation) states what has been confirmed so far.
 
 ## 🔏 Signing
 
 <Roadmap track="signing" />
 
-### 🚦 Canary
+### 📡 Upstream Work
 
-Canary is the channel for testing TEESTA while its release path is prepared. Signatures use cosign's default key, which is ECDSA P-256 in cosign 3.1.7. P-384 can be selected with `--signing-algorithm ecdsa-sha2-384-nistp384`; [Signing Algorithms](/sign/algorithms/) describes the options.
+TEESTA follows three pieces of work in Sigstore, the three tracked stages above. None has a TEESTA date: each row states what happens once the work is done. The states were checked on 19 December 2026.
 
-### 🧭 0.1.0
-
-The gate for leaving canary is a P-384-signed Rekor checkpoint in Sigstore's public classical instance. Sigstore's migration issue sets no date for this Rekor change, so 0.1.0 has no date either.
-
-### 🔐 1.0.0
-
-The signing goal of 1.0.0 is a classical P-384 signature and an ML-DSA signature side by side, with a verification that lets a relying party require either signature or both. This depends on a cosign release with ML-DSA support and on Sigstore's separate post-quantum instance; an experimental cosign build is not the path to 1.0.0.
-
-### 📡 Sigstore Milestones
-
-These statements of the Sigstore project were checked on 19 December 2026.
-
-| Upstream change | Statement |
-| --- | --- |
-| P-384 in cosign | cosign 3.1.7 supports ECDSA P-384 keys, so that the infrastructure of Sigstore's public instance can move to them. |
-| P-384 TUF root | The migration issue targets the week of 15 March 2027 for rotating the keys of the public TUF repository to P-384. |
-| P-384 Rekor | The migration issue proposes a new Rekor instance and an updated signing configuration. Its timeline is not set. |
-| Post-quantum Sigstore | A separate public instance with ML-DSA is targeted for mid-2027. The classical instance stays in operation until a turndown that is tentatively scheduled for 2029 or 2030. |
+| Work | State | Then |
+| --- | --- | --- |
+| P-384 Rekor | In preparation. cosign 3.1.7 supports ECDSA P-384 keys, so that the infrastructure of Sigstore's public instance can move to them. The migration issue targets the week of 15 March 2027 for rotating the keys of the public TUF repository to P-384. It proposes a new Rekor instance and an updated signing configuration, with no timeline set. | 0.1.0, the first release outside canary, signed on Sigstore's production instance. |
+| ML-DSA in cosign | Not released. cosign 3.1.7, the newest release, does not sign with ML-DSA; a custom build can, with the options under [Experimental PQC Signing](/sign/algorithms/#experimental-pqc-signing). An experimental build is not the path to a release. | ML-DSA signatures with a cosign release. |
+| Post-quantum Sigstore | Announced. A separate public instance with ML-DSA is targeted for mid-2027. The classical instance stays in operation until a turndown that is tentatively scheduled for 2029 or 2030. | 1.0.0, with a classical P-384 signature and an ML-DSA signature side by side, and a verification that lets a relying party require either signature or both. |
 
 Sources: the [cosign 3.1.7 release notes](https://github.com/sigstore/cosign/releases/tag/v3.1.7), [Sigstore's P-384 migration issue](https://github.com/sigstore/community/issues/807) and [Sigstore's post-quantum announcement](https://blog.sigstore.dev/pqc-sigstore/).
 
@@ -40,15 +29,9 @@ Sources: the [cosign 3.1.7 release notes](https://github.com/sigstore/cosign/rel
 
 <Roadmap track="targets" />
 
-### 🖥️ Local Boot
-
-Every target has a `qemu` profile, and its output holds one script, `run-qemu.sh`, that boots the image under QEMU; [Local Boot](/targets/#local-boot) describes the script and the QEMU version that each target needs. [OP-TEE](/targets/optee/) is the seventh target. Both are in canary.
-
-The script is a boot test. For AMD SEV-SNP, Intel TDX and the cloud disk it boots the image outside a TEE; for AWS Nitro Enclaves, Arm CCA, Trusty and OP-TEE it runs QEMU's emulation of the TEE, which is not rooted in hardware.
-
 ### 🔭 Upstream Work
 
-TEESTA follows three pieces of work in QEMU and Linux. None has a TEESTA date: each row states what happens once the work is in a QEMU release. The states were checked on 19 December 2026.
+TEESTA follows three pieces of work in QEMU and Linux, the three tracked stages above. None has a TEESTA date: each row states what happens once the work is in a QEMU release. The states were checked on 19 December 2026.
 
 | Work | State | Then |
 | --- | --- | --- |

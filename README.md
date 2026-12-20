@@ -12,10 +12,10 @@ The documentation is at **[teesta.io](https://teesta.io)**. It is the reference 
 
 ## 🚀 Quick start
 
-Install the CLI:
+Install the canary, the build of `main`. It is unstable, and it is the only build until the first release; see the [Roadmap](https://teesta.io/project/roadmap/).
 
 ```sh
-curl -fsSL https://teesta.io/install.sh | sh
+curl -fsSL https://teesta.io/install.sh | TEESTA_VERSION=canary sh
 ```
 
 Build an image:
@@ -24,11 +24,11 @@ Build an image:
 teesta build sev-snp ./payload
 ```
 
-A build needs [Docker](https://docs.docker.com/get-docker/) and [Packer](https://developer.hashicorp.com/packer/install); see [Requirements](https://teesta.io/install/#requirements). `./payload` is a directory whose executable file `run` is the command of the guest; a single statically linked Linux binary works too. The image and its build record are written to `output/sev-snp/`.
+A build needs [Docker](https://docs.docker.com/get-docker/), [Packer](https://developer.hashicorp.com/packer/install) and [cosign](https://docs.sigstore.dev/cosign/system_config/installation/); see [Requirements](https://teesta.io/quick-start/#requirements). `./payload` is a directory whose executable file `run` is the command of the guest; a single statically linked Linux binary works too. The image and its build record are written to `output/sev-snp/`.
 
+- [Quick Start](https://teesta.io/quick-start/): what TEESTA is, and a first build step by step.
 - [Installation](https://teesta.io/install/): packages, Homebrew, the container image and the GitHub Actions setup action.
 - [Verify a Release](https://teesta.io/validation/): release channels and how to check a download.
-- [Quick Start](https://teesta.io/quick-start/): a first build, step by step.
 
 ## 📚 Documentation
 
@@ -40,7 +40,7 @@ A build needs [Docker](https://docs.docker.com/get-docker/) and [Packer](https:/
 - [Validation](https://teesta.io/targets/#validation): what the recorded measurements are, and what has not been confirmed on TEE hardware or a cloud service
 - [Roadmap](https://teesta.io/project/roadmap/): the release path and the Sigstore changes it depends on
 
-## 🛠️ Contributing
+## 🤝 Contributing
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers the development setup, the checks, the branches and how a release is made. Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 

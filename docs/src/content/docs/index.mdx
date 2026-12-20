@@ -34,16 +34,19 @@ hero:
     file: ../../../assets/logo.svg
   actions:
     - text: Get started
-      link: /install/
+      link: /quick-start/
       icon: right-arrow
     - text: View on GitHub
       link: https://github.com/shore-technologies/teesta
       icon: external
       variant: minimal
-  install: curl -fsSL https://teesta.io/install.sh | sh
+  install: true
   license:
     text: MIT License
     link: /project/legal/#mit-license
+  more:
+    text: One build, a clear record
+    link: "#build-record"
 ---
 
 import CallToAction from '../../components/CallToAction.astro';
@@ -57,7 +60,7 @@ import introStart from '../../../assets/renders/intro-start.png';
 import introMp4 from '../../../assets/renders/intro.mp4';
 import introWebm from '../../../assets/renders/intro.webm';
 
-<Section title="One build, a clear record">
+<Section id="build-record" title="One build, a clear record">
 	<Points items={[
 		{ title: 'Build for the target', description: 'Package a workload for a supported trusted execution environment.' },
 		{ title: 'Inspect the output', description: 'Review input digests, artifacts, and expected measurements together.' },
@@ -87,7 +90,7 @@ import introWebm from '../../../assets/renders/intro.webm';
 
 <CallToAction
 	title="Build your first image"
-	description="Install the CLI, then follow the quick start to build and inspect an output."
+	description="The quick start installs the CLI, builds an image and walks through its record."
 	primaryLabel="Start here"
 	primaryHref="/quick-start/"
 	secondaryLabel="Browse targets"

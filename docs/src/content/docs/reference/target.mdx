@@ -64,7 +64,7 @@ The setting `payload_args` holds arguments for the payload, separated by spaces.
 
 ## 🎛️ Profiles
 
-A target can offer profiles. A profile is a variant of the target that a build selects with `--profile NAME`. [Profiles](/targets/#profiles) lists those of the built-in targets. Each of them has the profile `qemu`, which writes the script `run-qemu.sh` to the output; see [Local Boot](/targets/#local-boot).
+A target can offer profiles. A profile is a variant of the target that a build selects with `--profile NAME`. [Profiles](/targets/#profiles) lists those of the built-in targets. Each of them has the profile `qemu`, which writes the script `run-qemu.sh` to the output; see [Emulators](/targets/emulators/).
 
 ```hcl title="extensions/nitro/target.pkrvars.hcl"
 profiles          = "qemu"

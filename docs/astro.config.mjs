@@ -2,21 +2,29 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
+import { base, preview, site, withBase } from './src/data/build.mjs';
+import teestaBaseLinks from './src/integrations/base-links.mjs';
 import teestaHeadingAnchors from './src/integrations/heading-anchors.mjs';
 import teestaSocialPreviews from './src/integrations/social-previews.mjs';
+import teestaVersions from './src/integrations/versions.mjs';
 
-// A preview build is served from another address than teesta.io. It shows a
-// work-in-progress banner on every page and asks search engines not to index it.
-const site = process.env.TEESTA_DOCS_SITE || 'https://teesta.io';
-const preview = process.env.TEESTA_DOCS_PREVIEW === '1';
+// src/data/build.mjs reads what the build is told through its environment.
+// A preview build is served from another address than teesta.io: the notice
+// of its landing page says that it is a preview. The copy of a version is
+// served under /v/<version>/. Neither is for a search engine to index: the
+// pages at the root of teesta.io are.
+const indexed = !preview && base === '/';
 
 // https://astro.build/config
 export default defineConfig({
 	site,
+	base,
 	output: 'static',
 	integrations: [
 		teestaHeadingAnchors(),
+		teestaBaseLinks(),
 		teestaSocialPreviews({ enabled: preview }),
+		teestaVersions(),
 		starlight({
 			title: 'TEESTA',
 			description:
@@ -24,7 +32,7 @@ export default defineConfig({
 			logo: {
 				src: './assets/logo.svg',
 			},
-			favicon: '/favicon.svg',
+			favicon: withBase('/favicon.svg'),
 			social: [
 				{
 					icon: 'github',
@@ -46,20 +54,25 @@ export default defineConfig({
 			routeMiddleware: './src/routeData.js',
 			head: [
 				{ tag: 'meta', attrs: { name: 'theme-color', content: '#288C80' } },
-				{ tag: 'link', attrs: { rel: 'icon', href: '/favicon.ico', sizes: '48x48' } },
-				{ tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' } },
-				...(preview ? [{ tag: 'meta', attrs: { name: 'robots', content: 'noindex' } }] : []),
+				{ tag: 'link', attrs: { rel: 'icon', href: withBase('/favicon.ico'), sizes: '48x48' } },
+				{ tag: 'link', attrs: { rel: 'apple-touch-icon', href: withBase('/apple-touch-icon.png') } },
+				...(indexed ? [] : [{ tag: 'meta', attrs: { name: 'robots', content: 'noindex' } }]),
 			],
 			components: {
 				Hero: './src/components/Hero.astro',
 				SiteTitle: './src/components/SiteTitle.astro',
-				...(preview ? { Banner: './src/components/PreviewBanner.astro' } : {}),
+				// The version status: a circle and the version in the header of
+				// every page, and one line at the top of the landing page.
+				Header: './src/components/Header.astro',
+				Banner: './src/components/StatusNotice.astro',
 			},
-			plugins: [starlightLinksValidator()],
+			// The links are written from the root of the site and validated in
+			// the build for the root; the copy of a version has the same pages.
+			plugins: base === '/' ? [starlightLinksValidator()] : [],
 			sidebar: [
 				{
 					label: 'Start',
-					items: ['install', 'validation', 'quick-start'],
+					items: ['quick-start', 'install', 'validation'],
 				},
 				{
 					label: 'Build',
@@ -98,6 +111,7 @@ export default defineConfig({
 						'targets/trusty',
 						'targets/cvm',
 						'targets/optee',
+						'targets/emulators',
 					],
 				},
 				{

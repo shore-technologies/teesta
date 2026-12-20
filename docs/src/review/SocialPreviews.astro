@@ -4,6 +4,7 @@
 // it to the dev server and to a preview build.
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import { getCollection } from 'astro:content';
+import { withBase } from '../data/build.mjs';
 import { cardHeight, cardWidth, hasPageCard, pageCard, pageCardAlt, siteCard, siteCardAlt } from '../social/paths.mjs';
 
 const limit = 160;
@@ -58,8 +59,8 @@ const pages = entries
 		{
 			pages.map((page) => (
 				<li>
-					<a class="card" href={page.path}>
-						<img src={page.image} alt={page.alt} width={cardWidth} height={cardHeight} loading="lazy" decoding="async" />
+					<a class="card" href={withBase(page.path)}>
+						<img src={withBase(page.image)} alt={page.alt} width={cardWidth} height={cardHeight} loading="lazy" decoding="async" />
 						<span class="text">
 							<span class="host">{host}</span>
 							<span class="title">{page.title}</span>

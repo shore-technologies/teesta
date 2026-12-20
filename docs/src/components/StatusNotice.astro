@@ -1,0 +1,80 @@
+---
+// Replaces Starlight's banner. The landing page gets one line that stays under
+// the header: the warning of the canary documentation on yellow, or the
+// announcement of a release on green until its last day; see
+// src/data/status.ts. The pages of the documentation get no line: their
+// header shows the version status. A preview build (TEESTA_DOCS_PREVIEW=1,
+// see src/data/build.mjs) says in the line that it is one. The banner of the
+// page itself follows when it has one.
+import Default from '@astrojs/starlight/components/Banner.astro';
+import { base, preview } from '../data/build.mjs';
+import { status } from '../data/status';
+
+const landing = Astro.url.pathname.replace(/\/?$/, '/') === base;
+const notice = landing ? status.notice : null;
+---
+
+{
+	notice && (
+		<p class:list={['status-notice', status.kind]} role="note" data-pagefind-ignore data-until={notice.until}>
+			{preview && 'Preview of the documentation. '}
+			{notice.text} <a href={status.href}>{notice.link}</a>.
+		</p>
+	)
+}
+{
+	notice && (
+		// The landing page of a narrow screen fits its first screen, so it has
+		// to know how tall the line is: one line of text or two. And the site
+		// is not built again on the last day of an announcement, so the page
+		// takes the line away itself after that day.
+		<script is:inline>
+			(() => {
+				const notice = document.currentScript.previousElementSibling;
+				const root = document.documentElement;
+				const until = notice.dataset.until;
+				if (until && Date.now() > Date.parse(until + 'T23:59:59Z')) {
+					notice.remove();
+					return;
+				}
+				const measure = () => root.style.setProperty('--teesta-notice-height', notice.offsetHeight + 'px');
+				measure();
+				if ('ResizeObserver' in window) new ResizeObserver(measure).observe(notice);
+			})();
+		</script>
+	)
+}
+<Default />
+
+<style>
+	.status-notice {
+		/* The line stays under the header while the page scrolls, and under the menu of a narrow screen when that is open. */
+		position: sticky;
+		top: var(--sl-nav-height);
+		z-index: calc(var(--sl-z-index-menu) - 1);
+		margin: 0;
+		padding: 0.45rem var(--sl-nav-pad-x);
+		background: var(--teesta-gold-deep);
+		/* Black on the gold of the kernel: 11.5:1. On the green: 11.2:1. */
+		color: #000;
+		font-size: var(--sl-text-xs);
+		font-weight: 600;
+		line-height: 1.5;
+		text-align: center;
+		text-wrap: balance;
+	}
+
+	/* A heading that a link scrolls to stops below the line, also where the line wraps. */
+	:global(html:has(.status-notice)) {
+		scroll-padding-top: calc(1.5rem + var(--sl-nav-height) + 3.5rem);
+	}
+
+	.status-notice.release {
+		background: var(--teesta-green);
+	}
+
+	a {
+		color: inherit;
+		text-underline-offset: 0.15em;
+	}
+</style>

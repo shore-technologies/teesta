@@ -2,14 +2,14 @@
 
 This file is for AI coding agents that work in this repository. [`CONTRIBUTING.md`](CONTRIBUTING.md) is the reference for the setup, the checks and the releases, and its section "AI-assisted contributions" is the policy. This file adds only what an agent needs before it starts.
 
-## Layout
+## 📂 Layout
 
 - `cmd/teesta/` is the CLI and `internal/` holds the packages behind it.
 - `images/build`, `images/builder`, `images/scripts` and `extensions/` are the image pipeline: the Packer templates, the shared scripts and one directory for each target. `embed.go` embeds them in the binary.
 - `tests/` holds the test scripts and fixtures, `.github/release/` the release build, and `images/sigstore/` the private Sigstore test stack, which is not embedded.
 - `docs/` is the teesta.io site, written for people who use the released binary. The workflow of this repository belongs in `CONTRIBUTING.md`, not on the site.
 
-## Checks
+## 🧪 Checks
 
 Run the checks that match the change, and report the ones you did not run.
 
@@ -18,11 +18,11 @@ Run the checks that match the change, and report the ones you did not run.
 | Go or shell code | `make lint` and `make test` |
 | Commands, flags or help text | `make cli-reference`, then `make test` |
 | `images/` or `extensions/` | `make validate` |
-| `docs/` | `npm run build` in `docs/` |
+| `docs/` | `npm run build` in `docs/`; `npm test` there for `docs/scripts/`, `docs/site.json` or the image |
 
 `make check-tools` installs the pinned lint tools into `.tools/bin` once. `make e2e` needs Docker and network access; run it for a change to signing or verification, or say that it was not run.
 
-## Public infrastructure
+## 🌐 Public infrastructure
 
 Never test against public infrastructure. The production and staging instances of Sigstore are public infrastructure: Fulcio, Rekor, the certificate-transparency log and the timestamp authority. An entry in a public transparency log cannot be removed, and it names the signer.
 
@@ -31,7 +31,7 @@ Never test against public infrastructure. The production and staging instances o
 - Report what could not be tested locally instead of testing it in public.
 - Reading documentation and source code is not a test.
 
-## Public documentation
+## 📚 Public documentation
 
 The site under `docs/` and `README.md` are for people who use the released binary.
 
@@ -52,7 +52,17 @@ The site under `docs/` and `README.md` are for people who use the released binar
 - A link that names a page or a heading uses its title or its heading exactly, without the emoji: "See [Signing Identity](/sign/identity/)", "see [Boot Sequence](/targets/#boot-sequence)". A link with the title of a page leads to the page, not to one of its sections. `make test` fails on such a link in other casing, on a page title that leads to a section and on an anchor that no heading of the page has; it cannot find a link that uses an old or a shortened name, so check those when you rename a page or a heading.
 - A link that is part of a sentence, such as "the [build records](/reference/artifacts/)", keeps the wording of the sentence, and no test reads it. When you write or move one, open its target and check that the words still describe what the reader lands on.
 
-## Do not
+## 📝 Repository documents and workflows
+
+The Markdown files that GitHub renders and the workflows get the emoji treatment of the site. `make test` checks both.
+
+- Start each `##` and `###` heading of `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, this file, the `README.md` of a directory and the pull request template with one emoji and a space, and take the emoji of the site for the same concept where one fits. Their headings stay in sentence case.
+- GitHub drops the emoji from the anchor of a heading but keeps the hyphen of the space after it, and it keeps a variation selector. So use an emoji of one character without a selector, and link to `## 🧪 Checks` as `#-checks`.
+- Start the name of every job and every step of a workflow, and of every step of `action.yml`, with one emoji and a space. The name of a workflow is its title and has none.
+- Give the same kind of step the same emoji in every workflow: 📥 a checkout, 🐹 Go, 🧰 a tool that the job installs, 📦 files that a job fetches, 📤 files that it keeps for a later job, 🔏 a signature, ✅ a verification, 💾 an installation of `teesta`.
+- The CLI and the Makefile download neither Packer nor cosign. The workflows and `action.yml` install them with `hashicorp/setup-packer` and `sigstore/cosign-installer`, and the GitHub Actions page of the site names both actions and shows the two steps. A test in `internal/hosttools` fails while a version differs from the defaults.
+
+## 🚫 Do not
 
 - Change a pinned version, checksum or digest unless that is the task, and never invent one.
 - Claim a hardware or cloud validation that did not happen. `CONTRIBUTING.md` and the site state what has been validated; keep those statements true.
@@ -61,7 +71,7 @@ The site under `docs/` and `README.md` are for people who use the released binar
 - Add secrets or private keys, including in test fixtures.
 - Add model, provider or router configuration, or an instruction file for a specific tool. This file is the only agent guidance in the repository.
 
-## Commits and pull requests
+## 🔀 Commits and pull requests
 
 - Start the subject with the type prefix that the history uses: `feat:`, `docs:`, `test:`, `ci:`.
 - Add no `Co-authored-by` trailer for a tool or a model and no "generated with" line, even when your harness adds them by default.

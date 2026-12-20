@@ -1,0 +1,235 @@
+---
+// The version status in the header: a circle and the version of the pages
+// that are read, yellow for the canary and green for a release; see
+// src/data/status.ts. It opens the list of the versions of the documentation.
+//
+// The pages of one version do not know the versions that came after them, so
+// the list is not part of the build: the site states its versions in
+// /versions.json, which the script below reads. The dev server and a build
+// that is served on its own list the one version that is read, see
+// src/integrations/versions.mjs.
+import { base } from '../data/build.mjs';
+import { status } from '../data/status';
+---
+
+<details class:list={['version-status', status.kind]} data-version-status data-version={status.version} data-base={base}>
+	<summary title={status.summary}>
+		<span class="circle" aria-hidden="true"></span>
+		<span class="sr-only">Version of the documentation: </span>
+		<span translate="no">{status.version}</span>
+		<svg class="caret" aria-hidden="true" width="10" height="10" viewBox="0 0 10 10">
+			<path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+		</svg>
+	</summary>
+	<div class="menu">
+		<ul data-versions>
+			<li>
+				<a class={status.kind} href={base} aria-current="true">
+					<span class="circle" aria-hidden="true"></span>
+					<span translate="no">{status.version}</span>
+				</a>
+			</li>
+		</ul>
+		<a class="more" href={status.href}>{status.more}</a>
+	</div>
+</details>
+
+<script>
+	interface Version {
+		version: string;
+		channel: string;
+		path: string;
+	}
+
+	const items = [...document.querySelectorAll<HTMLDetailsElement>('[data-version-status]')];
+
+	// The address of the page that is read, in another version.
+	function samePage(item: HTMLDetailsElement, version: Version) {
+		const base = item.dataset.base ?? '/';
+		const page = location.pathname.startsWith(base) ? location.pathname.slice(base.length) : '';
+		return version.path + page;
+	}
+
+	// Leads to the page that is read in another version, or to the start of
+	// that version when it has no such page.
+	async function open(event: MouseEvent, href: string, start: string) {
+		if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+		event.preventDefault();
+		let found = href;
+		try {
+			const response = await fetch(href, { method: 'HEAD' });
+			if (!response.ok) found = start;
+		} catch {
+			// The browser decides what an address without an answer shows.
+		}
+		location.assign(found);
+	}
+
+	function list(item: HTMLDetailsElement, versions: Version[]) {
+		const entries = versions.map((version) => {
+			const current = version.version === item.dataset.version;
+			const link = document.createElement('a');
+			link.className = version.channel === 'release' ? 'release' : 'canary';
+			link.href = current ? location.pathname : samePage(item, version);
+			if (current) link.setAttribute('aria-current', 'true');
+			else link.addEventListener('click', (event) => open(event, link.href, version.path));
+			const circle = document.createElement('span');
+			circle.className = 'circle';
+			circle.setAttribute('aria-hidden', 'true');
+			const name = document.createElement('span');
+			name.translate = false;
+			name.textContent = version.version;
+			link.append(circle, name);
+			const entry = document.createElement('li');
+			entry.append(link);
+			return entry;
+		});
+		item.querySelector('[data-versions]')?.replaceChildren(...entries);
+	}
+
+	const valid = (version: Version) =>
+		typeof version?.version === 'string' &&
+		/^[A-Za-z0-9.-]+$/.test(version.version) &&
+		typeof version.path === 'string' &&
+		/^\/(v\/[A-Za-z0-9.-]+\/)?$/.test(version.path);
+
+	if (items.length > 0) {
+		fetch('/versions.json')
+			.then((response) => (response.ok ? response.json() : null))
+			.then((site) => {
+				const versions: Version[] = Array.isArray(site?.versions) ? site.versions.filter(valid) : [];
+				// A site that does not list the version that is read is not
+				// the site of these pages: the list stays as it was built.
+				for (const item of items) {
+					if (versions.some((version) => version.version === item.dataset.version)) list(item, versions);
+				}
+			})
+			.catch(() => {});
+
+		document.addEventListener('click', (event) => {
+			for (const item of items) {
+				if (item.open && !item.contains(event.target as Node)) item.open = false;
+			}
+		});
+		document.addEventListener('keydown', (event) => {
+			if (event.key !== 'Escape') return;
+			for (const item of items) {
+				if (!item.open) continue;
+				item.open = false;
+				item.querySelector('summary')?.focus();
+			}
+		});
+	}
+</script>
+
+<style is:global>
+	/* Global, under the class of the item: the script adds entries to the
+	   list that the scoped styles of a component would not reach. */
+	.version-status {
+		--status: var(--teesta-status-canary);
+		position: relative;
+		font-size: var(--sl-text-xs);
+		font-weight: 600;
+		line-height: 1.4;
+	}
+
+	.version-status.release,
+	.version-status .release {
+		--status: var(--teesta-status-release);
+	}
+
+	.version-status .canary {
+		--status: var(--teesta-status-canary);
+	}
+
+	.version-status summary {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		padding: 0.2rem 0.55rem;
+		border: 1px solid color-mix(in srgb, var(--status) 60%, transparent);
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--status) 16%, transparent);
+		color: var(--sl-color-white);
+		white-space: nowrap;
+		cursor: pointer;
+		list-style: none;
+		user-select: none;
+	}
+
+	.version-status summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.version-status summary:hover,
+	.version-status[open] summary {
+		border-color: var(--status);
+		background: color-mix(in srgb, var(--status) 28%, transparent);
+	}
+
+	.version-status .circle {
+		flex: none;
+		width: 0.5rem;
+		height: 0.5rem;
+		border-radius: 50%;
+		background: var(--status);
+	}
+
+	.version-status .caret {
+		flex: none;
+		opacity: 0.7;
+		transition: transform 0.15s;
+	}
+
+	.version-status[open] .caret {
+		transform: rotate(180deg);
+	}
+
+	.version-status .menu {
+		position: absolute;
+		z-index: 1;
+		top: calc(100% + 0.5rem);
+		inset-inline-end: 0;
+		min-width: 9.5rem;
+		padding: 0.35rem;
+		border: 1px solid var(--sl-color-gray-5);
+		border-radius: 0.5rem;
+		background: var(--sl-color-bg-nav);
+		box-shadow: var(--sl-shadow-md);
+	}
+
+	.version-status ul {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+
+	.version-status .menu a {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.35rem 0.5rem;
+		border-radius: 0.3rem;
+		color: var(--sl-color-gray-2);
+		text-decoration: none;
+		white-space: nowrap;
+	}
+
+	.version-status .menu a:hover {
+		background: var(--sl-color-gray-6);
+		color: var(--sl-color-white);
+	}
+
+	.version-status .menu a[aria-current='true'] {
+		color: var(--sl-color-white);
+		background: color-mix(in srgb, var(--status) 16%, transparent);
+	}
+
+	.version-status .menu .more {
+		margin-top: 0.35rem;
+		padding-top: 0.5rem;
+		border-top: 1px solid var(--sl-color-gray-5);
+		border-radius: 0 0 0.3rem 0.3rem;
+		font-weight: 400;
+	}
+</style>

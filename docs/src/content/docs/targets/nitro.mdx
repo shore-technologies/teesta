@@ -9,10 +9,9 @@ The `nitro` target builds an enclave image (EIF) with `nitro-cli`. Its [profile]
 
 ```sh
 teesta build nitro ./enclave-image --sign
-teesta build nitro ./enclave-image --profile qemu
 ```
 
-The payload is a Docker build context, a container image or a binary, which the build wraps in a scratch image. The enclave image is built from the payload alone: TEESTA adds nothing of its own to it. The enclave image and its PCRs are the same with and without the profile.
+The payload is a Docker build context, a container image or a binary, which the build wraps in a scratch image. The enclave image is built from the payload alone: TEESTA adds nothing of its own to it.
 
 ## 📦 Output
 
@@ -49,42 +48,12 @@ TEESTA does not run the enclave.
 | Where | Who runs it | With |
 | --- | --- | --- |
 | On AWS | The operator of an Amazon EC2 instance with Nitro Enclaves enabled, with AWS's `nitro-cli`. | `enclave.eif` |
-| Under QEMU, with the `qemu` profile | You, on a Linux host with Docker, KVM and the vsock device of the host (`/dev/vsock`, with the kernel module `vsock_loopback`). | `enclave.eif`, `run-qemu.sh` and `emulator.Dockerfile` |
+| Under QEMU's emulation | You, with the [runner of the `qemu` profile](/targets/emulators/#aws-nitro-enclaves). | `enclave.eif`, `run-qemu.sh` and `emulator.Dockerfile` |
 
 On AWS, the attestation document of an enclave comes from the Nitro Secure Module, on request of software in the payload. To compare its PCRs with the recorded ones, use AWS's attestation tooling or another verifier; see [Validation](/targets/#validation). An enclave that runs in debug mode reports PCRs of zeros.
-
-For the `qemu` profile, build the emulator image once, then run it with the output directory mounted on `/output`. The runner is the entrypoint of that image:
-
-```sh
-teesta build nitro ./enclave-image --profile qemu
-cd output/nitro
-docker build -t tee-nitro-qemu -f emulator.Dockerfile .
-docker run --rm --network host --device /dev/kvm --device /dev/vsock \
-  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-  -v "$PWD:/output" tee-nitro-qemu
-```
-
-The image holds QEMU 11.1.2, built with the `nitro-enclave` machine, which QEMU has from 9.2 on, and the tools `vhost-device-vsock` and `socat`. The two `--security-opt` options are needed because the default seccomp and AppArmor profiles of Docker refuse vsock sockets.
-
-The runner boots `enclave.eif` under QEMU's `nitro-enclave` machine, with what a parent instance provides: it answers the heartbeat of the enclave at boot and forwards vsock connections. The serial console is written to `console.log` in the output directory. The options of the runner go after the name of the image; [Local Boot](/targets/#local-boot) describes them and the exit status. The runner also reads environment variables, which `docker run --env` sets:
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `MEMORY_MIB` | `1024` | The memory of the enclave. `--memory` comes before it. |
-| `CPU_COUNT` | `2` | The vCPU count of the enclave. |
-| `CID` | `16` | The vsock context ID of the enclave. |
-| `VSOCK_LISTEN_PORT` | `8080` | The vsock port that the enclave listens on. |
-| `TCP_PORT` | `18080` | The TCP port on `127.0.0.1` that is forwarded to `VSOCK_LISTEN_PORT` of the enclave. |
-| `EXTRA_LISTEN_PORTS` | | Further vsock ports that the enclave listens on, separated by `+`. |
-| `HEARTBEAT_PORT` | `9000` | The vsock port of the boot heartbeat. |
-| `CONSOLE_LOG` | `console.log` beside the script | The file that receives the serial console. |
-
-The `--help` of the runner names two more, `ENCLAVE_ID` and `INBOUND_DELAY`.
-
-The boot is not rooted in hardware. It is not AWS's isolation, and QEMU's emulated security module signs nothing: an attestation document from it is not signed by AWS.
 
 ## 🧪 Validation
 
 The recorded PCRs are computed by `nitro-cli` at build time. No enclave has been run on AWS, so they have not been compared with an AWS-signed attestation document.
 
-A build with the `qemu` profile gave the same `pcrs.json` and the same measurements as a build without it. The image of `emulator.Dockerfile` builds, and the refusals of the runner have been run in it. No enclave has been booted under the emulator with this runner: the machine of the checks has no vsock device.
+No enclave has been booted under QEMU with the runner of the `qemu` profile either. The image of `emulator.Dockerfile` has been built, and the refusals of the runner have been run in it.

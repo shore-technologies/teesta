@@ -10,6 +10,10 @@
 	--teesta-teal: #288c80;
 	--teesta-teal-light: #58c2a9;
 	--teesta-gold-deep: #dfbc6a;
+	/* The background of the notice of a release, beside the gold of the canary warning. */
+	--teesta-green: #79d08a;
+	/* The button that closes the menu of a narrow screen. White on it reaches 5.9:1. */
+	--teesta-red: #b8322a;
 }
 
 /* Dark theme. Links and accent text use the light teal: 8.2:1 on the page, 7.0:1 on the navigation bar. */
@@ -20,6 +24,9 @@
 	/* Text on accent backgrounds, such as the current sidebar item. The dark teal reaches only 4.1:1 on the light teal; the page background reaches 8.2:1. */
 	--sl-color-text-invert: var(--sl-color-black);
 	--teesta-title-accent: var(--teesta-teal-light);
+	/* The circle of the version status in the header: 8.3:1 and 8.1:1 on the navigation bar. */
+	--teesta-status-canary: var(--teesta-gold-deep);
+	--teesta-status-release: var(--teesta-green);
 }
 
 /* Light theme. The base teal reaches only 4.1:1 on white, so links and accent text use the dark teal: 8.9:1 on the page, 8.3:1 on the navigation bar. */
@@ -32,6 +39,56 @@
 	--sl-color-bg-accent: var(--sl-color-accent-high);
 	/* The site title is large bold text, for which the base teal is sufficient: 3.8:1 on the navigation bar. */
 	--teesta-title-accent: var(--teesta-teal);
+	/* Darker on the light navigation bar: 4.4:1 and 5.0:1. */
+	--teesta-status-canary: #9a6b00;
+	--teesta-status-release: #1f7a3a;
+}
+
+/*
+ * The menu button of a narrow screen is the light teal in the dark theme,
+ * with a dark icon: 8.2:1. While the menu is open the button closes it and
+ * is red in both themes, with a white cross.
+ */
+:root:not([data-theme='light']) button.sl-menu-button:not(:has(~ :popover-open)) {
+	background-color: var(--teesta-teal-light);
+	color: var(--sl-color-black);
+}
+
+button.sl-menu-button:has(~ :popover-open) {
+	background-color: var(--teesta-red);
+	color: #fff;
+}
+
+/*
+ * Scroll bars in the teal of the logo: of the page, the sidebar, a code block
+ * and a table. The property is inherited, so one rule covers them all; a
+ * browser that does not know it keeps its own scroll bars.
+ */
+:root {
+	scrollbar-color: color-mix(in srgb, var(--sl-color-accent) 75%, transparent) transparent;
+}
+
+/*
+ * The carets of the sidebar groups, of the table of contents on a narrow
+ * screen and of the theme selector, and the arrows of the previous and next
+ * links, in the colour of a link.
+ */
+.sidebar-pane .caret,
+mobile-starlight-toc .caret,
+starlight-theme-select .caret,
+.pagination-links svg {
+	color: var(--sl-color-text-accent);
+}
+
+/*
+ * A page fades into the next one. The browser does this between two pages of
+ * the site, also between two versions of the documentation, without a script;
+ * a browser that does not know the rule changes the page as before.
+ */
+@media (prefers-reduced-motion: no-preference) {
+	@view-transition {
+		navigation: auto;
+	}
 }
 
 /*
@@ -39,6 +96,13 @@
  * that has a hero. The page is wider than a text column, so running text is
  * limited to a readable measure and the sections are set further apart.
  */
+@media (prefers-reduced-motion: no-preference) {
+	/* The arrow at the foot of the hero glides to the section that it names. */
+	:root[data-has-hero] {
+		scroll-behavior: smooth;
+	}
+}
+
 [data-has-hero] .sl-markdown-content > .sl-heading-wrapper.level-h2 {
 	margin-top: 0;
 }

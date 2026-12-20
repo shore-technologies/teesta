@@ -1,13 +1,20 @@
 ---
 title: GitHub Actions
-description: "TEESTA in GitHub Actions: the setup action installs the teesta CLI, and a workflow builds a TEE image, signs its output with cosign and verifies the result."
+description: "TEESTA in GitHub Actions: the setup action installs the teesta CLI with Packer and cosign, and a workflow builds a TEE image, signs its output and verifies it."
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import { canary } from '../../../data/install';
 
-A CI job installs the released `teesta` binary with the setup action and builds from the consuming repository. The job needs no TEESTA checkout, because the binary embeds the pipeline.
+A CI job installs the released `teesta` binary with the setup action and builds from the consuming repository. The job needs no TEESTA checkout, because the binary embeds the pipeline. The setup action also installs the Packer and the cosign that `teesta` runs, each with the action of its project.
 
 ## 💾 Install the CLI
+
+{canary && (
+	<Aside>
+		The examples of this page name the release <code>0.1.0</code>. For the canary, write <code>shore-technologies/teesta@main</code> and <code>version: canary</code>.
+	</Aside>
+)}
 
 ```yaml title=".github/workflows/image.yml"
 name: Image
@@ -38,13 +45,21 @@ jobs:
           path: output/tdx/
 ```
 
-The action downloads the binary for the runner, compares it with the checksum list of the release, checks the signature of that list with cosign, and puts `teesta` on the `PATH`. It installs cosign and Packer when the runner has none, each with the action of its project. The step fails, and the job with it, when a check fails. It runs on Linux and macOS runners.
+The setup action does three things, and the step fails, and the job with it, when one of them fails. It runs on Linux and macOS runners.
+
+| Step | What it does | With |
+| --- | --- | --- |
+| cosign | Installs cosign when the runner has none. | [`sigstore/cosign-installer`](https://github.com/sigstore/cosign-installer) |
+| Packer | Installs Packer when the runner has none. | [`hashicorp/setup-packer`](https://github.com/hashicorp/setup-packer) |
+| `teesta` | Downloads the binary for the runner, compares it with the checksum list of the release, checks the signature of that list with cosign, and puts `teesta` on the `PATH`. | The [install script](/install/#install) |
+
+TEESTA itself downloads neither tool: `teesta build` runs the Packer on the `PATH`, and `teesta sign`, `teesta verify` and the check of a [builder image](/build/#builder-image) run the cosign on the `PATH`. The two upstream actions are what puts them there.
 
 | Input | Meaning |
 | --- | --- |
 | `version` | `latest` (default), `canary`, or a version such as `0.1.0` or `0.1.0-rc.1`. |
-| `install-cosign` | `true` (default) installs cosign when it is missing. With `false`, cosign must already be on the `PATH`. |
-| `install-packer` | `true` (default) installs Packer when it is missing. With `false`, a job that builds needs a Packer 1.x on the `PATH`. |
+| `install-cosign` | `true` (default) installs cosign when the runner has none. With `false`, cosign must already be on the `PATH`: the signature of the release is always checked. |
+| `install-packer` | `true` (default) installs Packer when the runner has none. With `false`, a job that builds needs a Packer 1.x on the `PATH`. |
 
 The outputs are `version`, the line that `teesta version` prints, and `path`, the path of the binary.
 
@@ -52,13 +67,33 @@ The reference after `@` selects the action, and `version` selects the binary. A 
 
 To install without the action, run the install script with `TEESTA_VERIFY=cosign` as in [Require Signature Checks](/validation/#require-signature-checks), or follow [Verify a Download](/validation/#verify-a-download).
 
+### 🧰 Packer and Cosign
+
+The setup action leaves a Packer 1.x and a cosign that are already on the `PATH` as they are. To choose the releases of the two tools, or to pin their actions by commit, install them in steps before it:
+
+```yaml
+- uses: hashicorp/setup-packer@v3
+  with:
+    version: "1.16.3"
+
+- uses: sigstore/cosign-installer@v4.1.4
+  with:
+    cosign-release: "v3.1.7"
+
+- uses: shore-technologies/teesta@release/0.1.0
+  with:
+    version: 0.1.0
+```
+
+These are the releases that the setup action installs itself and that this version of TEESTA is tested with; any Packer 1.x and any cosign 3.x is supported.
+
 ### 📌 Pin a Release
 
 With `version: latest`, a job installs the newest release each time it runs. Name a version, as in the job above, to build with the same binary every time.
 
 ### 🛠️ Install with Go
 
-As an alternative to the release binary, build the CLI with Go in the job. Replace the setup action with these steps:
+As an alternative to the release binary, build the CLI with Go in the job. Replace the setup action with these steps, and install the tools as in [Packer and Cosign](#packer-and-cosign): nothing else installs them then.
 
 ```yaml
 - uses: actions/setup-go@v7
@@ -71,9 +106,9 @@ To build one specific release, write its tag in place of `latest`.
 
 ## 📋 Runner Requirements
 
-- The runner must have a usable Docker daemon.
+- The runner must have a usable [Docker](https://docs.docker.com/get-docker/) daemon. The Linux runners that GitHub hosts have one.
 - The runner needs sufficient disk and network capacity for the selected target. Full Trusty and CCA builds are large and need tens of gigabytes of free disk space and substantial build time.
-- `teesta build` runs the Packer of the runner, and `teesta sign` and `teesta verify` its cosign. The setup action installs both when they are missing; a job that installs the CLI another way installs them with [`hashicorp/setup-packer`](https://github.com/hashicorp/setup-packer) and [`sigstore/cosign-installer`](https://github.com/sigstore/cosign-installer).
+- Packer 1.x and cosign 3.x must be on the `PATH`. The setup action sees to both; a job that installs the CLI another way installs them as in [Packer and Cosign](#packer-and-cosign). A command that misses one stops before it does any work and names the tool.
 
 ## 📦 Output Files
 

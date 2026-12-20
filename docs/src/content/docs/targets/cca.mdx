@@ -13,7 +13,7 @@ teesta build cca ./realm-payload --sign
 
 The build is long and uses the `tee-cca-cache` Docker volume for its sources. The realm runs the payload and powers off when it exits; see [Boot Sequence](/targets/#boot-sequence). The guest architecture is `arm64`, so an ELF binary in the payload must be built for it.
 
-The target has one [profile](/targets/#profiles), `qemu`, and every build makes it. `--profile qemu` is accepted and changes nothing.
+The stack is built for QEMU's emulation of Arm CCA, so every build writes the runner `run-qemu.sh`.
 
 ## 📦 Output
 
@@ -44,38 +44,16 @@ The target has one [profile](/targets/#profiles), `qemu`, and every build makes 
 
 ## 🚀 Booting
 
-The runner of the output boots the stack under QEMU's emulation of Arm CCA:
+The stack boots under QEMU's emulation of Arm CCA, with the [runner of the output](/targets/emulators/#arm-cca):
 
 ```sh
-teesta build cca ./realm-payload
 output/cca/run-qemu.sh
 ```
 
-The script needs `bash` and `qemu-system-aarch64` 9.0 or later, for its emulation of the Realm Management Extension (FEAT_RME); [Local Boot](/targets/#local-boot) describes its options and its exit status.
-
-| The boot | Value |
-| --- | --- |
-| Files | TF-A and TF-RMM from `flash.bin`, and the CCA host from `Image` and `host-initrd.cpio.gz`. The host starts the realm with the payload. |
-| Memory and vCPUs | 3072 MiB and four vCPUs for the CCA host; 512 MiB and one vCPU for the realm. |
-| Acceleration | None. The whole stack is emulated in software, and a boot takes minutes. |
-| Devices | A random-number device for the CCA host. No network device. |
-| Console | Written to `console.log` beside the script. |
-
-The runner also reads these environment variables. The options `--memory` and `--qemu` come before `MEMORY` and `QEMU`.
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `MEMORY` | `3G` | The memory of the CCA host, as QEMU takes it. |
-| `CPU_COUNT` | `4` | The vCPU count of the CCA host. |
-| `REALM_MEM_MIB` | `512` | The memory of the realm in MiB. |
-| `REALM_CPUS` | `1` | The vCPU count of the realm. |
-| `CONSOLE_LOG` | `console.log` beside the script | The file that receives the console. `-` writes it to the standard output. |
-| `QEMU` | `qemu-system-aarch64` | The QEMU binary to run. |
-
-The boot shows that the stack starts and that the realm runs the payload. It is not rooted in hardware: a realm token of this stack is signed with public test keys of TF-A. The runner produces no TEESTA verdict.
+The boot shows that the stack starts and that the realm runs the payload. It is not rooted in hardware, and the runner produces no TEESTA verdict.
 
 ## 🧪 Validation
 
 The stack runs under QEMU only. Its platform token and realm attestation key are public test values, so anyone can forge a token of this stack, and `RIM` is not computed. The recorded digests describe the files of the realm; they are not values that a realm reports.
 
-The runner has been checked with stand-ins only. No `cca` image has been built or booted with it.
+No stack has been booted with `run-qemu.sh`; the runner has been checked against a stand-in only.

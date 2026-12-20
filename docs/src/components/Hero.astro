@@ -3,15 +3,19 @@
 // astro.config.mjs. Starlight renders the hero on a page that sets `hero` in
 // its frontmatter, which is the landing page.
 //
-// The name, the tagline, the image, the actions, the install command and the
-// licence come from the `hero` frontmatter of the page.
+// The name, the tagline, the image, the actions, the licence and what the
+// arrow at the foot of a narrow screen leads to come from the `hero`
+// frontmatter of the page, which also says whether the hero shows the install
+// command of src/data/install.ts.
 // As in the site title, the first three letters of the name, TEE, take the
 // accent colour.
 import { LinkButton } from '@astrojs/starlight/components';
 import logoSvg from '../../assets/logo.svg?raw';
+import { withBase } from '../data/build.mjs';
+import { installCommand } from '../data/install';
 
 const { data } = Astro.locals.starlightRoute.entry;
-const { title = data.title, tagline, image, actions = [], install, license } = data.hero ?? {};
+const { title = data.title, tagline, image, actions = [], install, license, more } = data.hero ?? {};
 const emphasis = title.slice(0, 3);
 const rest = title.slice(3);
 const markSvg = logoSvg
@@ -31,7 +35,7 @@ const markSvg = logoSvg
 		{tagline && <p class="tagline">{tagline}</p>}
 		{install && <div class="install-command" data-install-command>
 			<span class="prompt" aria-hidden="true">$</span>
-			<code>{install}</code>
+			<code>{installCommand()}</code>
 			<button type="button" aria-label="Copy the install command">Copy</button>
 			<span class="copy-status visually-hidden" aria-live="polite"></span>
 		</div>}
@@ -40,7 +44,7 @@ const markSvg = logoSvg
 				<div class="actions sl-flex">
 					{actions.map(
 						({ attrs: { class: className, ...attrs } = {}, icon, link: href, text, variant }) => (
-							<LinkButton {href} {variant} icon={icon?.name} class:list={[className]} {...attrs}>
+							<LinkButton href={withBase(href)} {variant} icon={icon?.name} class:list={[className]} {...attrs}>
 								{text}
 								{icon?.html && <Fragment set:html={icon.html} />}
 							</LinkButton>
@@ -49,8 +53,18 @@ const markSvg = logoSvg
 				</div>
 			)
 		}
-		{license && <p class="license">Open source under the <a href={license.link}>{license.text}</a></p>}
+		{license && <p class="license">Open source under the <a href={withBase(license.link)}>{license.text}</a></p>}
 	</div>
+	{
+		more && (
+			<a class="more" href={more.link}>
+				<span class="visually-hidden">Continue to: {more.text}</span>
+				<svg aria-hidden="true" width="22" height="22" viewBox="0 0 22 22">
+					<path d="M5 8.5 11 14.5 17 8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+				</svg>
+			</a>
+		)
+	}
 </div>
 
 <script>
@@ -79,9 +93,35 @@ const markSvg = logoSvg
 		const observer = new IntersectionObserver((entries) => {
 			for (const entry of entries) {
 				entry.target.toggleAttribute('data-in-view', entry.isIntersecting);
+				// Out of view the seedling is back in its seed.
+				if (!entry.isIntersecting) {
+					entry.target.removeAttribute('data-sprouted');
+					entry.target.removeAttribute('data-gust');
+				}
 			}
 		});
 		for (const mark of marks) observer.observe(mark);
+
+		// Once the seedling has grown, a pointer that comes over the mark or a
+		// press on it sends a gust through it. The attribute is taken away and
+		// set again, so that a press during a gust starts a new one.
+		for (const mark of marks) {
+			const gust = () => {
+				if (!mark.hasAttribute('data-sprouted')) return;
+				mark.removeAttribute('data-gust');
+				void (mark as HTMLElement).offsetWidth;
+				mark.setAttribute('data-gust', '');
+			};
+			mark.addEventListener('pointerenter', (event) => {
+				if ((event as PointerEvent).pointerType === 'mouse') gust();
+			});
+			mark.addEventListener('pointerdown', gust);
+			mark.addEventListener('animationend', (event) => {
+				const name = (event as AnimationEvent).animationName;
+				if (name === 'sprout-grow') mark.setAttribute('data-sprouted', '');
+				if (name === 'sprout-gust') mark.removeAttribute('data-gust');
+			});
+		}
 	} else {
 		for (const mark of marks) mark.setAttribute('data-in-view', '');
 	}
@@ -145,6 +185,15 @@ const markSvg = logoSvg
 		44%, 100% { transform: scale(1); }
 	}
 
+	/* One gust, for a pointer over the grown seedling or a press on it. */
+	@keyframes sprout-gust {
+		0%, 100% { transform: rotate(0deg) skewX(0deg); }
+		18% { transform: rotate(-4deg) skewX(-1deg); }
+		42% { transform: rotate(3deg) skewX(0.8deg); }
+		66% { transform: rotate(-1.8deg) skewX(-0.45deg); }
+		84% { transform: rotate(0.8deg) skewX(0.2deg); }
+	}
+
 	@keyframes kernel-glow {
 		0%, 10%, 46%, 100% { filter: brightness(1); }
 		28% { filter: brightness(1.18); }
@@ -190,6 +239,17 @@ const markSvg = logoSvg
 
 		.mark-column[data-in-view] .mark-art :global(.sprout) {
 			animation: sprout-grow 2.6s ease-in-out, sprout-breeze 18s ease-in-out 2.6s infinite;
+		}
+
+		.mark-column {
+			touch-action: manipulation;
+			-webkit-tap-highlight-color: transparent;
+		}
+
+		/* The growth and the breeze stay in the list, so that neither starts
+		   again; the gust is last and has the seedling while it blows. */
+		.mark-column[data-in-view][data-gust] .mark-art :global(.sprout) {
+			animation: sprout-grow 2.6s ease-in-out, sprout-breeze 18s ease-in-out 2.6s infinite, sprout-gust 1.4s ease-in-out;
 		}
 	}
 
@@ -311,6 +371,101 @@ const markSvg = logoSvg
 		clip: rect(0, 0, 0, 0);
 		white-space: nowrap;
 		border: 0;
+	}
+
+	/* The arrow to what follows the hero, for the first screen of a narrow screen. */
+	.more {
+		display: none;
+	}
+
+	@keyframes more-nudge {
+		0%, 60%, 100% { transform: translateY(0); }
+		80% { transform: translateY(0.3rem); }
+	}
+
+	/*
+	 * A narrow screen shows the hero as its first screen: the mark, the name,
+	 * the install command, the actions and the licence, and nothing of the
+	 * section after it; an arrow at its foot says that the page goes on, and
+	 * leads there. The mark takes the height that the text leaves, so it is
+	 * smaller on a short screen. --teesta-notice-height is the height of
+	 * the line under the header, which StatusNotice.astro measures; 1.5rem is
+	 * the padding of the page above the hero. A screen that is too short for
+	 * the text and a mark keeps the mark at its size and scrolls.
+	 */
+	@media (max-width: 49.99rem) and (min-height: 36rem) {
+		.hero {
+			display: flex;
+			flex-direction: column;
+			align-items: stretch;
+			justify-content: center;
+			gap: 0.75rem;
+			box-sizing: border-box;
+			height: calc(100svh - var(--sl-nav-height) - var(--teesta-notice-height, 0px) - 1.5rem);
+			padding-block: 0 0.25rem;
+		}
+
+		/* The mark and the text stand in the middle of the space above the arrow. */
+		.mark-column {
+			display: flex;
+			flex: 0 1 auto;
+			flex-direction: column;
+			align-items: center;
+			min-height: 0;
+			width: 100%;
+			margin-top: auto;
+		}
+
+		.more {
+			display: flex;
+			flex: none;
+			align-items: center;
+			justify-content: center;
+			align-self: center;
+			width: 3rem;
+			height: 2rem;
+			margin-top: auto;
+			border-radius: 999px;
+			color: var(--sl-color-gray-3);
+		}
+
+		.more:hover,
+		.more:focus-visible {
+			color: var(--sl-color-text-accent);
+		}
+
+		@media (prefers-reduced-motion: no-preference) {
+			.more svg {
+				animation: more-nudge 2.4s ease-in-out infinite;
+			}
+		}
+
+		.mark-art {
+			display: flex;
+			flex: 0 1 22rem;
+			justify-content: center;
+			min-height: 0;
+			width: 100%;
+		}
+
+		.mark-art :global(svg.mark) {
+			width: auto;
+			max-width: 100%;
+			height: 100%;
+		}
+
+		.mark-caption {
+			flex: none;
+			margin-top: 0;
+		}
+
+		.copy {
+			flex: none;
+		}
+
+		.install-command {
+			margin-block: 0.4rem 0.25rem;
+		}
 	}
 
 	@media (min-width: 50rem) {

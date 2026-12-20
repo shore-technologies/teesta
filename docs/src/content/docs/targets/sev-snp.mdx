@@ -9,10 +9,9 @@ The `sev-snp` target builds a direct-boot guest together with the firmware and l
 
 ```sh
 teesta build sev-snp ./payload --sign
-teesta build sev-snp ./payload --profile qemu
 ```
 
-The guest runs the payload and powers off when it exits; see [Boot Sequence](/targets/#boot-sequence). An ELF binary in the payload must be built for `amd64`. The [profile](/targets/#profiles) `qemu` adds a script for a boot test under QEMU to the output; the image and its `LAUNCH_DIGEST` are the same with and without it.
+The guest runs the payload and powers off when it exits; see [Boot Sequence](/targets/#boot-sequence). An ELF binary in the payload must be built for `amd64`.
 
 ## 📦 Output
 
@@ -25,7 +24,7 @@ The guest runs the payload and powers off when it exits; see [Boot Sequence](/ta
 | `cmdline.txt` | The kernel command line. |
 | `firmware.fd` | The firmware binary that `LAUNCH_DIGEST` was computed with. |
 | `launch.json` | The launch parameters that define the measurement. |
-| `run-qemu.sh` | With `--profile qemu` only: the runner that boots the kernel and the initramfs under QEMU, outside a TEE. |
+| `run-qemu.sh` | With `--profile qemu` only: the runner of [Emulators](/targets/emulators/), which boots the kernel and the initramfs under QEMU, outside a TEE. |
 
 ```json title="output/sev-snp/launch.json"
 {
@@ -87,26 +86,8 @@ TEESTA does not launch the image. Whoever operates an AMD SEV-SNP host launches 
 
 A guest that is launched with another file or parameter reports another launch digest. To compare the digest in the attestation report of a guest with `LAUNCH_DIGEST`, use AMD's attestation tooling or another verifier; see [Validation](/targets/#validation).
 
-The runner of the `qemu` profile is a boot test outside the TEE. It shows that the image boots and that the payload starts:
-
-```sh
-teesta build sev-snp ./payload --profile qemu
-output/sev-snp/run-qemu.sh
-```
-
-The script needs `bash` and `qemu-system-x86_64` 2.9 or later; [Local Boot](/targets/#local-boot) describes its options and its exit status.
-
-| The boot | Value |
-| --- | --- |
-| Files | `vmlinuz` and `initrd.cpio.gz` with the command line of `cmdline.txt`, on QEMU's `q35` machine. `firmware.fd` is not booted. |
-| Memory and vCPUs | 1024 MiB, which `--memory` changes, and the vCPU count of the setting `sev_vcpus`. |
-| Acceleration | KVM when `/dev/kvm` is usable, otherwise software emulation. The runner says which on its standard error. |
-| Devices | The console of the guest on the standard output. No network device. |
-
-The console shows the boot of the image, the output of the payload and its exit status. It shows nothing about memory encryption, the launch digest or attestation. The guest is no SEV-SNP guest, so the console has one line for each kernel module whose device the machine does not have, for example `tee-guest: sev-guest.ko not loaded: No such device`.
+For a boot test on a machine without SEV-SNP, build with `--profile qemu` and run the [runner of the output](/targets/emulators/#amd-sev-snp-and-intel-tdx). It boots the image under QEMU, outside the TEE.
 
 ## 🧪 Validation
 
 The recorded `LAUNCH_DIGEST` is computed offline and has not been confirmed on SEV-SNP hardware. No image of this target has been launched on an SEV-SNP host.
-
-The runner has booted an image to power-off under QEMU 8.2.2 with KVM, in under two seconds for a payload that prints one line. The other artifacts of a build with the `qemu` profile were byte-identical to those of a build without it.

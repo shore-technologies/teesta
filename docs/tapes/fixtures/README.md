@@ -2,7 +2,7 @@
 
 `render.sh` copies `tdx/` to `output/tdx/` in the project directory of every scene. The `record` scene reads these files with `cat`, `head` and `grep`. No scene runs a build.
 
-## tdx
+## 📦 tdx
 
 The three record files of a `tdx` build:
 
@@ -12,7 +12,7 @@ The three record files of a `tdx` build:
 | `manifest.json` | 2404 |
 | `measurements.json` | 2283 |
 
-### Where the files come from
+### 📥 Where the files come from
 
 The files are copies of `SHA256SUMS`, `manifest.json` and `measurements.json` from the output directory of a real build, `teesta build tdx ./app`, run on linux/amd64 on 2026-12-19 with a CLI built from this repository at that time. The payload `app` was a statically linked Linux binary.
 
@@ -25,7 +25,7 @@ What the record states about that build:
 
 The artifacts of the build, `guest.efi`, `vmlinuz`, `initrd.cpio.gz`, `cmdline.txt`, `firmware.fd` and `launch.json`, are not part of the fixture. `SHA256SUMS` still lists their digests, so `sha256sum --check SHA256SUMS` fails in this directory unless you pass `--ignore-missing`.
 
-### Checks made on the output directory
+### ✅ Checks made on the output directory
 
 The following checks were made against the complete output directory of the build:
 
@@ -36,7 +36,7 @@ The following checks were made against the complete output directory of the buil
 
 The `MRTD`, `RTMR1` and `RTMR2` values were not recomputed, and they have not been compared with a quote from TDX hardware.
 
-### What the record scene shows
+### 🎬 What the record scene shows
 
 `record.tape` runs three commands on the fixture:
 
@@ -46,7 +46,7 @@ The `MRTD`, `RTMR1` and `RTMR2` values were not recomputed, and they have not be
 | `head -n 12 output/tdx/measurements.json` | The entry of `MRTD`, which is computed with a SHA-384 value, and the entry of `RTMR0`, which is not computed, with its reason. |
 | `grep -B 3 -A 2 '"name": "kernel"' output/tdx/manifest.json` | The kernel input with its SHA-256 digest and the reference `vmlinuz-6.8.0-155-generic`. |
 
-### Replace the fixture
+### 🔁 Replace the fixture
 
 Build the target, check the output, then copy the three record files:
 

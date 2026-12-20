@@ -7,8 +7,8 @@ The `trusty` target has two [profiles](/targets/#profiles), and a build takes ex
 
 | Profile | Builds | Signed with |
 | --- | --- | --- |
-| `qemu` | Trusty firmware with your app built in, for QEMU. | Nothing; the app is part of the firmware. |
 | `imx95` | Your app as a loadable app for i.MX 95. | What the description of the app names: your own key pair, NXP's published development key, or nothing. |
+| `qemu` | Trusty firmware with your app built in, for QEMU. | Nothing; the app is part of the firmware. |
 
 ## 📝 Settings
 
@@ -65,14 +65,14 @@ The build runs no script of the applet to fetch a crate. It stops when a downloa
 ## 🏗️ Build
 
 ```sh
-teesta build trusty ./applet --profile qemu
 teesta build trusty ./applet --profile imx95
+teesta build trusty ./applet --profile qemu
 ```
 
 Without `--profile`, the build stops with exit status `2`:
 
 ```text
-target trusty needs a profile: pass --profile qemu or --profile imx95
+target trusty needs a profile: pass --profile imx95 or --profile qemu
 ```
 
 The build is long and keeps the Trusty sources in the `tee-trusty-source` Docker volume.
@@ -153,8 +153,8 @@ Both profiles write to `output/trusty/`:
 
 | Profile | Artifacts |
 | --- | --- |
-| `qemu` | `lk.bin` and `lk.elf`, the Trusty firmware with the app built in, and `run-qemu.sh`, the runner that boots the firmware under QEMU. |
 | `imx95` | `<app>.app`, the loadable app, signed as the description says, and `<app>.elf`. `<app>` is the name of the app. |
+| `qemu` | `lk.bin` and `lk.elf`, the Trusty firmware with the app built in, and `run-qemu.sh`, the runner that boots the firmware under QEMU. |
 
 Every build also writes the [build records](/reference/artifacts/). `manifest.json` records the profile as `"profile"`, the Trusty project, the app mode and the revision of the Trusty manifest under the key `trusty`.
 
@@ -162,7 +162,7 @@ Every crate is recorded twice: as an input of the build named `crate-<name>`, wi
 
 ## 📏 Measurements
 
-`measurements.json` records the SHA-256 digests of what the profile builds, as `sha256:lk.bin` and `sha256:lk.elf`, or `sha256:<app>.app` and `sha256:<app>.elf`. The runner has no measurement; its checksum is in `SHA256SUMS`.
+`measurements.json` records the SHA-256 digests of what the profile builds, as `sha256:<app>.app` and `sha256:<app>.elf`, or `sha256:lk.bin` and `sha256:lk.elf`. The runner has no measurement; its checksum is in `SHA256SUMS`.
 
 ## ⚙️ Build Settings
 
@@ -180,34 +180,10 @@ A project that always builds with the same settings can copy the built-in target
 
 | Profile | How it is run |
 | --- | --- |
-| `qemu` | Under QEMU's emulation of Arm TrustZone, with the runner `run-qemu.sh` of the output. |
 | `imx95` | On an i.MX 95 board, by firmware that accepts the key that signed the app. TEESTA does not load the app, and the profile has no runner. |
+| `qemu` | Under QEMU's emulation of Arm TrustZone, with the [runner of the output](/targets/emulators/#trusty), on the machine that built it. |
 
-```sh
-teesta build trusty ./applet --profile qemu
-output/trusty/run-qemu.sh
-```
-
-The QEMU of Trusty and the launch script that its build generates live in the Trusty source tree. The runner therefore works on the machine that built the output, and it needs more than `bash`:
-
-| Requirement | Use |
-| --- | --- |
-| Docker | The runner starts Trusty's launch script in a container. |
-| The builder image of the build | The image of that container. The build writes its reference into the script. |
-| The `tee-trusty-source` volume | The Trusty source tree of the build, with its QEMU. |
-
-Before it starts, the runner compares `lk.bin` of the source tree with the digest that the build recorded. When they differ, the tree has been built again since, and the runner exits with status `1`.
-
-[Local Boot](/targets/#local-boot) describes the options of every runner and the exit status. These differ for `trusty`:
-
-| Option or variable | Meaning |
-| --- | --- |
-| `--builder-image REF` | The builder image to run in. The default is the reference that the build wrote into the script, which `teesta build` prints as `Builder image: REF`. |
-| `--qemu PATH` | A QEMU binary of the host to use in place of the QEMU of the Trusty tree. The version of the QEMU of the tree is not checked. |
-| `--memory MIB` | The memory of the machine. The default is the memory that Trusty's launch script sets. |
-| `TRUSTY_SOURCE_VOLUME` | An environment variable: the Docker volume, or the absolute directory, that holds the Trusty source tree. The default is `tee-trusty-source`. |
-
-The boot is not rooted in hardware, and nothing in it verifies or measures the firmware. The runner produces no TEESTA verdict.
+The boot under QEMU is not rooted in hardware, and nothing in it verifies or measures the firmware.
 
 ## 🧪 Validation
 
@@ -217,4 +193,4 @@ The limits of the `qemu` profile and of a signature with NXP's development key a
 
 TEESTA's checks cover the build, the record and the handling of the signing key. They load no app on a board. A key ID other than `0` and an unsigned app have been checked against a stand-in for Trusty's build only.
 
-The runner of the `qemu` profile has been checked with stand-ins only. No Trusty firmware has been built or booted with it.
+No Trusty firmware has been built or booted under QEMU with the runner of the `qemu` profile; the runner has been checked against a stand-in only.
