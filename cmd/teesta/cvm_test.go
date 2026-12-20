@@ -18,7 +18,7 @@ func TestListShowsTheProfilesOfATarget(t *testing.T) {
 		"optee           profiles: qemu\n",
 		"sev-snp         profiles: qemu\n",
 		"tdx             profiles: qemu\n",
-		"trusty          profiles: qemu imx95\n",
+		"trusty          profiles: imx95 qemu\n",
 	} {
 		if !strings.Contains(stdout, line) {
 			t.Errorf("list has no line %q:\n%s", line, stdout)
@@ -84,7 +84,7 @@ func TestBuildOfATargetWithOneProfileNeedsAChoice(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no profile":   {[]string{"build", "trusty"}, "target trusty needs a profile: pass --profile qemu or --profile imx95"},
+		"no profile":   {[]string{"build", "trusty"}, "target trusty needs a profile: pass --profile imx95 or --profile qemu"},
 		"two profiles": {[]string{"build", "trusty", "--profile", "qemu", "--profile", "imx95"}, "target trusty builds one profile at a time"},
 	} {
 		code, _, stderr := fixture.run(append(item.args, base...)...)

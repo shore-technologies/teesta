@@ -215,6 +215,24 @@ func TestUpstreamInstallsNameTheDefaultVersions(t *testing.T) {
 		}
 	}
 
+	// The GitHub Actions page shows the same two steps for a job that installs
+	// the tools itself, with a tag where this repository has a commit.
+	page, err := os.ReadFile(filepath.Join(root, "docs", "src", "content", "docs", "build", "github-actions.mdx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for step, want := range map[string]string{
+		`uses: hashicorp/setup-packer@v[0-9.]+\n\s+with:\n\s+version: "([^"]+)"`:            DefaultPackerVersion,
+		`uses: sigstore/cosign-installer@v[0-9.]+\n\s+with:\n\s+cosign-release: "v([^"]+)"`: DefaultCosignVersion,
+	} {
+		match := regexp.MustCompile(step).FindSubmatch(page)
+		if match == nil {
+			t.Errorf("the GitHub Actions page has no step %s", step)
+		} else if got := string(match[1]); got != want {
+			t.Errorf("the GitHub Actions page installs release %s, the default is %s", got, want)
+		}
+	}
+
 	dockerfile, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
 	if err != nil {
 		t.Fatal(err)

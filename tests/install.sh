@@ -219,6 +219,9 @@ printf 'short  teesta-%s\n' "$platform" > "${tmp}/releases/download/v9.9.6/teest
 expect_failure "a malformed checksum installs nothing" 'malformed' "${tmp}/bin" TEESTA_VERSION=9.9.6
 
 expect_failure "a release that does not exist installs nothing" 'download failed' "${tmp}/bin" TEESTA_VERSION=7.7.7
+mv "${tmp}/releases/latest" "${tmp}/releases/latest.away"
+expect_failure "without a latest release the message names the canary" 'TEESTA_VERSION=canary' "${tmp}/bin"
+mv "${tmp}/releases/latest.away" "${tmp}/releases/latest"
 for version in 1.0 1.0.0.0 01.0.0 1.0.0-beta 1.0.0-rc.0 ../canary 'canary/../v0.1.0' '0.1.0;id' latest/x; do
 	: > "${tmp}/requests.log"
 	expect_failure "the version '${version}' is refused" 'TEESTA_VERSION must be' "${tmp}/bin" TEESTA_VERSION="$version"

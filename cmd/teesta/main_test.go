@@ -905,7 +905,7 @@ func TestListPrintsTargetsAndTheirProfiles(t *testing.T) {
 		"optee           profiles: qemu",
 		"sev-snp         profiles: qemu",
 		"tdx             profiles: qemu",
-		"trusty          profiles: qemu imx95",
+		"trusty          profiles: imx95 qemu",
 		"",
 	}, "\n")
 	if stdout.String() != want {

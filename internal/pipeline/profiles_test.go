@@ -16,7 +16,7 @@ func TestEmbeddedTargetsDeclareTheirProfiles(t *testing.T) {
 	want := map[string]profiles{
 		"cvm":     {[]string{"aws-ec2", "aws-snp", "gcp-tdx", "gcp-snp", "azure-snp", "azure-tdx", "qemu"}, ProfilesAll},
 		"nitro":   {[]string{"qemu"}, ProfilesAny},
-		"trusty":  {[]string{"qemu", "imx95"}, ProfilesOne},
+		"trusty":  {[]string{"imx95", "qemu"}, ProfilesOne},
 		"sev-snp": {[]string{"qemu"}, ProfilesAny},
 		"tdx":     {[]string{"qemu"}, ProfilesAny},
 		"cca":     {[]string{"qemu"}, ProfilesAll},
@@ -56,7 +56,7 @@ func TestParseTargetRejectsInvalidProfiles(t *testing.T) {
 func TestSelectProfiles(t *testing.T) {
 	all := Target{Name: "cvm", Profiles: []string{"aws-ec2", "gcp-tdx", "azure-snp"}, ProfileSelection: ProfilesAll}
 	any := Target{Name: "nitro", Profiles: []string{"qemu"}, ProfileSelection: ProfilesAny}
-	one := Target{Name: "trusty", Profiles: []string{"qemu", "imx95"}, ProfileSelection: ProfilesOne}
+	one := Target{Name: "trusty", Profiles: []string{"imx95", "qemu"}, ProfileSelection: ProfilesOne}
 	for name, item := range map[string]struct {
 		target       Target
 		chosen       []string
@@ -83,7 +83,7 @@ func TestSelectProfiles(t *testing.T) {
 		"unknown profile":         {all, []string{"aws-ec2", "nope"}, `has no profile "nope"; its profiles are: aws-ec2, gcp-tdx, azure-snp`},
 		"profile given twice":     {all, []string{"aws-ec2", "aws-ec2"}, "more than once"},
 		"target without profiles": {Target{Name: "tdx", ProfileSelection: ProfilesAll}, []string{"aws-ec2"}, "target tdx has no profiles"},
-		"no profile of one":       {one, nil, "target trusty needs a profile: pass --profile qemu or --profile imx95"},
+		"no profile of one":       {one, nil, "target trusty needs a profile: pass --profile imx95 or --profile qemu"},
 		"two profiles of one":     {one, []string{"qemu", "imx95"}, "target trusty builds one profile at a time"},
 	} {
 		if _, err := SelectProfiles(item.target, item.chosen, false); err == nil || !strings.Contains(err.Error(), item.want) {

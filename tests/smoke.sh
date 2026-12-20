@@ -676,7 +676,7 @@ import pathlib
 import sys
 
 target = pathlib.Path(sys.argv[1]).read_text()
-assert 'profiles          = "qemu,imx95"' in target and 'profile_selection = "one"' in target
+assert 'profiles          = "imx95,qemu"' in target and 'profile_selection = "one"' in target
 # The development key is pinned.
 for name in ("nxp_key_url", "nxp_private_key_sha256", "nxp_public_key_sha256"):
     assert name in target, name
@@ -771,11 +771,11 @@ if [[ -e "${tmp}/output/trusty-switch/lk.bin" || -e "${tmp}/output/trusty-switch
   printf 'an imx95 build left the artifacts of an earlier qemu build\n' >&2
   exit 1
 fi
-expect_failure trusty-no-profile 'target trusty needs a profile: pass --profile qemu or --profile imx95' \
+expect_failure trusty-no-profile 'target trusty needs a profile: pass --profile imx95 or --profile qemu' \
   run_trusty "" "${tmp}/output/no-profile" pinned
 expect_failure trusty-two-profiles 'target trusty builds one profile at a time' \
   run_trusty qemu,imx95 "${tmp}/output/two-profiles" pinned
-expect_failure trusty-unknown-profile 'target trusty builds one profile at a time, qemu or imx95, got: board' \
+expect_failure trusty-unknown-profile 'target trusty builds one profile at a time, imx95 or qemu, got: board' \
   run_trusty board "${tmp}/output/unknown-profile" pinned
 ok "trusty: one profile per build, chosen by the caller"
 
