@@ -1,35 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/lib/common.sh
-source "${script_dir}/../../scripts/lib/common.sh"
+# shellcheck source=images/scripts/lib/common.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"
 
-if [[ "$APP_MODE" != "loadable" ]]; then
+# Only a loadable app is signed, and only when its description names a key.
+if [[ "$APP_MODE" != "loadable" || "${TRUSTY_SIGNING_KIND:-}" == "none" ]]; then
   exit 0
 fi
 
+require_value BUILD_SIGNING_KEYS_DIR
+require_value TRUSTY_SIGNING_KEY_ID
 keys_dir="$BUILD_SIGNING_KEYS_DIR"
+private_key="${keys_dir}/privateKey${TRUSTY_SIGNING_KEY_ID}.der"
+public_key="${keys_dir}/publicKey${TRUSTY_SIGNING_KEY_ID}.der"
 mkdir -p "$keys_dir"
-if [[ -n "${SIGNING_KEYS_DIR:-}" ]]; then
-  for key in privateKey0.der publicKey0.der; do
-    [[ -f "${SIGNING_KEYS_DIR}/${key}" ]] || die "signing key not found: ${SIGNING_KEYS_DIR}/${key}"
-    cp "${SIGNING_KEYS_DIR}/${key}" "${keys_dir}/${key}"
-  done
-else
-  require_value NXP_KEY_URL
-  require_value NXP_PRIVATE_KEY_SHA256
-  require_value NXP_PUBLIC_KEY_SHA256
-  require_command curl
-  curl -fsSL --retry 3 "${NXP_KEY_URL}/privateKey0.der" -o "${keys_dir}/privateKey0.der"
-  curl -fsSL --retry 3 "${NXP_KEY_URL}/publicKey0.der" -o "${keys_dir}/publicKey0.der"
-fi
+chmod 0700 "$keys_dir"
 
-if [[ -n "${NXP_PRIVATE_KEY_SHA256:-}" ]]; then
-  verify_sha256 "${keys_dir}/privateKey0.der" "$NXP_PRIVATE_KEY_SHA256" "NXP privateKey0.der"
-fi
-if [[ -n "${NXP_PUBLIC_KEY_SHA256:-}" ]]; then
-  verify_sha256 "${keys_dir}/publicKey0.der" "$NXP_PUBLIC_KEY_SHA256" "NXP publicKey0.der"
-fi
+case "${TRUSTY_SIGNING_KIND:-}" in
+  caller)
+    # The key pair of the applet, under the names that the build expects.
+    for key in "$TRUSTY_SIGNING_PRIVATE_KEY" "$TRUSTY_SIGNING_PUBLIC_KEY"; do
+      [[ -f "${APPLET_SOURCE_DIR}/${key}" ]] || die "signing key not found in the applet: ${key}"
+    done
+    cp "${APPLET_SOURCE_DIR}/${TRUSTY_SIGNING_PRIVATE_KEY}" "$private_key"
+    cp "${APPLET_SOURCE_DIR}/${TRUSTY_SIGNING_PUBLIC_KEY}" "$public_key"
+    ;;
+  nxp-development)
+    # NXP's published development key pair, pinned by the target file.
+    require_value NXP_KEY_URL
+    require_value NXP_PRIVATE_KEY_SHA256
+    require_value NXP_PUBLIC_KEY_SHA256
+    require_command curl
+    curl -fsSL --retry 3 "${NXP_KEY_URL}/privateKey0.der" -o "$private_key"
+    curl -fsSL --retry 3 "${NXP_KEY_URL}/publicKey0.der" -o "$public_key"
+    verify_sha256 "$private_key" "$NXP_PRIVATE_KEY_SHA256" "NXP privateKey0.der"
+    verify_sha256 "$public_key" "$NXP_PUBLIC_KEY_SHA256" "NXP publicKey0.der"
+    ;;
+  *) die "the description of the app names no signing key" ;;
+esac
 
-chmod 0600 "${keys_dir}/privateKey0.der"
-export BUILD_SIGNING_KEYS_DIR="$keys_dir"
+chmod 0600 "$private_key"

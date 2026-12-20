@@ -66,5 +66,9 @@
     "format": "vhd-fixed",
     "register": {"hyperVGeneration": "V2", "securityType": "ConfidentialVmSupported", "architecture": "x64"},
     "instance": {"requires": ["security-type=ConfidentialVM", "secure-boot=disabled", "vtpm=enabled"], "families": ["DCesv5", "ECesv5"]}
+  },
+  "qemu": {
+    "service": false,
+    "artifact": "run-qemu.sh"
   }
 }

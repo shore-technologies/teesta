@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,19 +14,18 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	teesta "github.com/shore-technologies/teesta"
-	"github.com/shore-technologies/teesta/internal/attest"
-	"github.com/shore-technologies/teesta/internal/ciutil"
+	"github.com/shore-technologies/teesta/internal/hosttools"
 	"github.com/shore-technologies/teesta/internal/pipeline"
 	"github.com/shore-technologies/teesta/internal/provenance"
 	"github.com/shore-technologies/teesta/internal/signing"
 	"github.com/shore-technologies/teesta/internal/ui"
+	"github.com/shore-technologies/teesta/internal/workdir"
 )
 
 func main() {
@@ -33,53 +33,17 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		if err := ui.ShowIntro(stderr, os.Stdin, usageText(stderr)); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 2
-	}
-	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		if err := ui.ShowIntro(stdout, os.Stdin, usageText(stdout)); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
-	}
-	switch args[0] {
-	case "list":
-		return runList(args[1:], stdout, stderr)
-	case "eject":
-		return runEject(args[1:], stdout, stderr)
-	case "builder", "build":
-		return runImageCommand(args[0], args[1:], stdout, stderr)
-	case "sign", "verify":
-		return runSignVerify(args[0], args[1:], stdout, stderr)
-	case "attest":
-		return runAttest(args[1:], stdout, stderr)
-	case "emulate":
-		return runEmulate(args[1:], stdout, stderr)
-	case "launch":
-		return runLaunch(args[1:], stdout, stderr)
-	case "version", "--version":
-		return runVersion(args[1:], stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
-		printUsage(stderr)
-		return 2
-	}
+	return runCobraCLI(args, stdout, stderr)
 }
 
 type commandFlags struct {
-	ToolsDir                  string
-	PackerVersion             string
+	// CacheDir is the directory of the working files. No option names it:
+	// a build takes it from workdir.Locate.
+	CacheDir                  string
 	Packer                    string
-	CosignVersion             string
 	Cosign                    string
 	PipelineDir               string
 	Extensions                []string
-	Family                    string
 	BuilderImage              string
 	Payload                   string
 	PayloadKind               string
@@ -89,11 +53,16 @@ type commandFlags struct {
 	Privileged                bool
 	Devices                   []string
 	Sign                      bool
+	SigningAlgorithm          string
+	AllowUnpinnedCosign       bool
+	ExperimentalPQC           bool
+	Checksums                 string
 	VerifyPayload             bool
 	IdentityToken             string
 	PayloadBundle             string
-	GuestTool                 string
-	Services                  []string
+	PayloadSigstoreInstance   string
+	PayloadTrustedRoot        string
+	Profiles                  []string
 	CertificateIdentity       string
 	CertificateIdentityRegexp string
 	OIDCIssuer                string
@@ -106,6 +75,9 @@ type commandFlags struct {
 	Features                  map[string]string
 	PayloadSet                bool
 	PayloadKindSet            bool
+	SigningAlgorithmSet       bool
+	// Given holds the names of the options that the command line names.
+	Given map[string]bool
 }
 
 type mapFlag map[string]string
@@ -124,6 +96,10 @@ func (values *stringListFlag) Set(value string) error {
 	return nil
 }
 
+func (*stringListFlag) Type() string {
+	return "stringList"
+}
+
 func (values *mapFlag) String() string {
 	return fmt.Sprint(map[string]string(*values))
 }
@@ -140,34 +116,38 @@ func (values *mapFlag) Set(value string) error {
 	return nil
 }
 
+func (*mapFlag) Type() string {
+	return "keyValue"
+}
+
 func parseCommandFlags(command string, args []string, stderr io.Writer) (commandFlags, []string, int) {
 	var flags commandFlags
-	flags.ToolsDir = ".tools"
-	flags.PackerVersion = ciutil.DefaultPackerVersion
-	flags.CosignVersion = ciutil.DefaultCosignVersion
 	flags.PipelineDir = os.Getenv("TEESTA_PIPELINE_DIR")
 	flags.Output = "output"
 	flagSet := flag.NewFlagSet(command, flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
-	flagSet.StringVar(&flags.ToolsDir, "tools-dir", flags.ToolsDir, "directory for Packer and materialized pipeline files")
-	flagSet.StringVar(&flags.PackerVersion, "packer-version", flags.PackerVersion, "Packer version to install if needed")
-	flagSet.StringVar(&flags.Packer, "packer", "", "use this Packer executable instead of downloading one")
-	flagSet.StringVar(&flags.CosignVersion, "cosign-version", flags.CosignVersion, "cosign version to install if needed")
-	flagSet.StringVar(&flags.Cosign, "cosign", "", "use this cosign executable instead of downloading one")
+	flagSet.StringVar(&flags.Packer, "packer", "", "use this Packer executable")
+	flagSet.StringVar(&flags.Cosign, "cosign", "", "use this cosign executable")
 	flagSet.StringVar(&flags.PipelineDir, "pipeline-dir", flags.PipelineDir, "use a pipeline checkout instead of the embedded copy")
 	flagSet.Var((*stringListFlag)(&flags.Extensions), "extension", "extension directory; may be repeated")
-	flagSet.StringVar(&flags.Family, "family", "", "builder family (builder command only)")
 	flagSet.StringVar(&flags.BuilderImage, "builder-image", "", "override the builder image for this build")
 	flagSet.StringVar(&flags.Payload, "payload", "", "payload path or image reference")
-	flagSet.StringVar(&flags.PayloadKind, "payload-kind", "", "payload kind: dir, image, or binary")
-	flagSet.StringVar(&flags.GuestTool, "guest-tool", "", "static Linux teesta binary to package as the guest tool; defaults to this executable")
-	flagSet.Var((*stringListFlag)(&flags.Services), "service", "service profile to build for; may be repeated (targets with services only)")
+	flagSet.StringVar(&flags.PayloadKind, "payload-kind", "", "payload kind: dir, image, or binary; detected from the payload when omitted")
+	flagSet.Var((*stringListFlag)(&flags.Profiles), "profile", "profile of the target to build; may be repeated")
 	flagSet.StringVar(&flags.CacheVolume, "cache-volume", "", "named Docker volume used as the source cache")
 	flagSet.StringVar(&flags.CachePath, "cache-path", "", "host directory used as the source cache")
 	flagSet.StringVar(&flags.Output, "output", flags.Output, "output directory")
 	flagSet.BoolVar(&flags.Privileged, "privileged", false, "run the image build container in privileged mode")
 	flagSet.Var((*stringListFlag)(&flags.Devices), "device", "host device path to pass to the image build container; may be repeated")
 	flagSet.BoolVar(&flags.Sign, "sign", false, "sign SHA256SUMS with cosign after a successful build")
+	if command == "build" {
+		flagSet.StringVar(&flags.SigningAlgorithm, "signing-algorithm", "", "cosign signing algorithm for the checksum signatures (defaults to cosign's); requires --sign")
+		flagSet.BoolVar(&flags.AllowUnpinnedCosign, "allow-unpinned-cosign", false, "allow --cosign PATH to be any cosign, not only a 3.x release")
+		flagSet.BoolVar(&flags.ExperimentalPQC, "experimental-pqc", false, "pass --experimental-pqc to cosign when signing; requires --sign and an unpinned cosign")
+		flagSet.StringVar(&flags.PayloadSigstoreInstance, "payload-sigstore-instance", "", "Sigstore instance for payload verification; defaults to the build signing instance")
+		flagSet.StringVar(&flags.PayloadTrustedRoot, "payload-trusted-root", "", "trusted root file for a private payload Sigstore instance")
+		flagSet.StringVar(&flags.Checksums, "checksums", "", "write SHA-384 checksums in addition to SHA256SUMS")
+	}
 	flagSet.BoolVar(&flags.VerifyPayload, "verify-payload", false, "verify a binary payload signature before running Packer")
 	flagSet.StringVar(&flags.PayloadBundle, "payload-bundle", "", "cosign bundle for --verify-payload; defaults to <payload>.sigstore.json")
 	flagSet.StringVar(&flags.IdentityToken, "identity-token", "", "OIDC identity token for cosign blob signing")
@@ -185,12 +165,17 @@ func parseCommandFlags(command string, args []string, stderr io.Writer) (command
 		}
 		return flags, nil, 2
 	}
+	flags.Given = map[string]bool{}
 	flagSet.Visit(func(item *flag.Flag) {
+		flags.Given[item.Name] = true
 		if item.Name == "payload" {
 			flags.PayloadSet = true
 		}
 		if item.Name == "payload-kind" {
 			flags.PayloadKindSet = true
+		}
+		if item.Name == "signing-algorithm" {
+			flags.SigningAlgorithmSet = true
 		}
 	})
 	return flags, flagSet.Args(), -1
@@ -204,7 +189,7 @@ func sourceFS(pipelineDir string) (fs.FS, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("resolve pipeline directory: %w", err)
 	}
-	for _, required := range []string{"packer/build", "packer/builder", "extensions", "scripts"} {
+	for _, required := range []string{"images/build", "images/builder", "images/scripts", "extensions"} {
 		if info, err := os.Stat(filepath.Join(absolute, required)); err != nil || !info.IsDir() {
 			return nil, "", fmt.Errorf("pipeline directory %s is missing %s", absolute, required)
 		}
@@ -218,12 +203,16 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	if len(remaining) != 0 {
-		fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(remaining, " "))
+		if _, err := fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(remaining, " ")); err != nil {
+			return 1
+		}
 		return 2
 	}
 	source, _, err := sourceFS(flags.PipelineDir)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	extensions, err := pipeline.LoadExtensions(flags.Extensions)
@@ -231,12 +220,16 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		err = pipeline.ValidateExtensions(source, extensions)
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	targets, err := pipeline.ListTargetsWithExtensions(source, extensions)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	styles := ui.New(stdout)
@@ -246,30 +239,33 @@ func runList(args []string, stdout, stderr io.Writer) int {
 			width = len(target.Name)
 		}
 	}
-	familyWidth := 0
 	for _, target := range targets {
-		if len(target.Services) != 0 && len(target.Family) > familyWidth {
-			familyWidth = len(target.Family)
+		line := styles.Target(target.Name)
+		if len(target.Profiles) != 0 {
+			line = styles.TargetColumn(target.Name, width)
+			line += "  profiles: " + strings.Join(target.Profiles, " ")
 		}
-	}
-	for _, target := range targets {
-		line := styles.TargetColumn(target.Name, target.Family, width)
-		if len(target.Services) != 0 {
-			line += strings.Repeat(" ", familyWidth-len(target.Family)) + "  services: " + strings.Join(target.Services, " ")
+		if _, err := fmt.Fprintln(stdout, line); err != nil {
+			return 1
 		}
-		fmt.Fprintln(stdout, line)
 	}
 	return 0
 }
 
 func runEject(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(stdout, "Usage: teesta eject [DIR]")
-		fmt.Fprintln(stdout, "  write the embedded pipeline to DIR (default: teesta-pipeline)")
+		if _, err := fmt.Fprintln(stdout, "Usage: teesta eject [DIR]"); err != nil {
+			return 1
+		}
+		if _, err := fmt.Fprintln(stdout, "  write the embedded pipeline to DIR (default: teesta-pipeline)"); err != nil {
+			return 1
+		}
 		return 0
 	}
 	if len(args) > 1 {
-		fmt.Fprintln(stderr, "eject accepts at most one destination directory")
+		if _, err := fmt.Fprintln(stderr, "eject accepts at most one destination directory"); err != nil {
+			return 1
+		}
 		return 2
 	}
 	destination := "teesta-pipeline"
@@ -277,21 +273,40 @@ func runEject(args []string, stdout, stderr io.Writer) int {
 		destination = args[0]
 	}
 	if err := pipeline.Eject(teesta.Pipeline, destination); err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	absolute, err := filepath.Abs(destination)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	styles := ui.New(stdout)
-	fmt.Fprintln(stdout, styles.Success(fmt.Sprintf("Pipeline exported to %s", absolute)))
-	fmt.Fprintf(stdout, "Use %s %s to build from the exported pipeline.\n", styles.Command("--pipeline-dir"), absolute)
+	if _, err := fmt.Fprintln(stdout, styles.Success(fmt.Sprintf("Pipeline exported to %s", absolute))); err != nil {
+		return 1
+	}
+	if _, err := fmt.Fprintf(stdout, "Use %s %s to build from the exported pipeline.\n", styles.Command("--pipeline-dir"), absolute); err != nil {
+		return 1
+	}
 	return 0
 }
 
-func runImageCommand(command string, args []string, stdout, stderr io.Writer) int {
+// The options of teesta build that describe an image build. Without a
+// payload a build only prepares the builder image, and these have no meaning.
+var imageBuildOptions = []string{
+	"sign", "verify-payload", "payload-bundle", "payload-kind", "payload-sigstore-instance", "payload-trusted-root",
+	"profile", "setting", "mount", "output", "checksums", "privileged", "device", "cache-volume", "cache-path",
+	"identity-token", "signing-algorithm", "certificate-identity", "certificate-identity-regexp",
+	"certificate-oidc-issuer", "certificate-oidc-issuer-regexp", "sigstore-instance", "trusted-root", "signing-config",
+	"allow-unpinned-cosign", "experimental-pqc",
+}
+
+func runBuild(args []string, stdout, stderr io.Writer) int {
+	const command = "build"
 	var positional []string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		positional = append(positional, args[0])
@@ -301,14 +316,77 @@ func runImageCommand(command string, args []string, stdout, stderr io.Writer) in
 	if code >= 0 {
 		return code
 	}
+	if flags.SigningAlgorithmSet {
+		if !flags.Sign {
+			if _, err := fmt.Fprintln(stderr, "--signing-algorithm requires --sign"); err != nil {
+				return 1
+			}
+			return 2
+		}
+		if err := signing.ValidateSigningAlgorithm(flags.SigningAlgorithm); err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
+			return 2
+		}
+	}
+	if flags.Checksums != "" && flags.Checksums != "sha384" {
+		if _, err := fmt.Fprintf(stderr, "unsupported checksum list %q; supported value is sha384\n", flags.Checksums); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if flags.AllowUnpinnedCosign && flags.Cosign == "" {
+		if _, err := fmt.Fprintln(stderr, "--allow-unpinned-cosign requires --cosign PATH"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if flags.ExperimentalPQC {
+		if message := checkExperimentalPQC(signing.ExperimentalPQCFlag, flags.Sign, flags.AllowUnpinnedCosign, flags.SigningAlgorithmSet); message != "" {
+			if _, err := fmt.Fprintln(stderr, message); err != nil {
+				return 1
+			}
+			return 2
+		}
+	}
 	positional = append(positional, remaining...)
+	// The payload of a build is its second argument: a directory or a binary.
+	if len(positional) >= 2 {
+		if flags.PayloadSet {
+			if _, err := fmt.Fprintln(stderr, "the payload was given twice: as an argument and with --payload"); err != nil {
+				return 1
+			}
+			return 2
+		}
+		flags.Payload, flags.PayloadSet = positional[1], true
+		positional = append(positional[:1], positional[2:]...)
+	}
 	if len(positional) > 1 {
-		fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(positional[1:], " "))
+		if _, err := fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(positional[1:], " ")); err != nil {
+			return 1
+		}
+		return 2
+	}
+	// A payload that is named and empty is a mistake, such as an unset
+	// variable in a script, and not a request to prepare the builder image.
+	if flags.PayloadSet && flags.Payload == "" {
+		if _, err := fmt.Fprintln(stderr, "the payload is empty: name a directory or a binary after the target, or leave the payload out to prepare the builder image only"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if flags.BuilderImage != "" && len(flags.Features) != 0 {
+		if _, err := fmt.Fprintln(stderr, "--feature cannot be combined with --builder-image: a feature changes the builder image that teesta builds"); err != nil {
+			return 1
+		}
 		return 2
 	}
 	source, checkoutDir, err := sourceFS(flags.PipelineDir)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	extensions, err := pipeline.LoadExtensions(flags.Extensions)
@@ -316,111 +394,156 @@ func runImageCommand(command string, args []string, stdout, stderr io.Writer) in
 		err = pipeline.ValidateExtensions(source, extensions)
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 2
 	}
-	if command == "builder" {
-		if flags.Sign || flags.VerifyPayload || flags.PayloadBundle != "" || flags.SigstoreInstance != "" || flags.TrustedRoot != "" || flags.SigningConfig != "" {
-			fmt.Fprintln(stderr, "signing options are only valid for build")
-			return 2
+	if len(positional) != 1 {
+		if _, err := fmt.Fprintln(stderr, "build requires a target or target file"); err != nil {
+			return 1
 		}
-		if flags.Privileged || len(flags.Devices) != 0 {
-			fmt.Fprintln(stderr, "--privileged and --device are only valid for build")
-			return 2
-		}
-		if flags.GuestTool != "" {
-			fmt.Fprintln(stderr, "--guest-tool is only valid for build")
-			return 2
-		}
-		if len(flags.Services) != 0 {
-			fmt.Fprintln(stderr, "--service is only valid for build")
-			return 2
-		}
-		if len(positional) == 1 && flags.Family != "" {
-			fmt.Fprintln(stderr, "specify either a target or --family, not both")
-			return 2
-		}
-		if len(positional) == 0 && flags.Family == "" {
-			fmt.Fprintln(stderr, "builder requires a target or --family FAMILY")
-			return 2
-		}
-	} else if len(positional) != 1 {
-		fmt.Fprintln(stderr, "build requires a target or target file")
 		return 2
 	}
 
 	var target pipeline.Target
-	var family string
-	var familyVars string
-	var familyDir string
-	if command == "builder" && flags.Family != "" {
-		family = flags.Family
-		familyVars, familyDir, err = pipeline.FamilyBuilderVarsWithExtensions(source, family, extensions)
-	} else {
-		target, err = pipeline.ResolveTargetWithExtensions(source, positional[0], extensions)
-		if err == nil {
-			family = target.Family
-			familyVars, familyDir, err = pipeline.FamilyBuilderVarsWithExtensions(source, family, extensions)
-			if err == nil && filepath.IsAbs(target.FamilyDir) {
-				candidate := filepath.Join(target.FamilyDir, "builder.pkrvars.hcl")
-				if _, statErr := os.Stat(candidate); statErr == nil {
-					familyVars, familyDir = candidate, target.FamilyDir
-				}
-			}
-		}
+	target, err = pipeline.ResolveTargetWithExtensions(source, positional[0], extensions)
+	var builderVars, targetDir string
+	if err == nil {
+		builderVars, targetDir, err = pipeline.BuilderVarsFor(source, target.Pipeline, extensions)
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 2
+	}
+
+	// Without a payload, a build of a target that needs one prepares the
+	// builder image and stops.
+	prepare := target.PayloadRequired && !flags.PayloadSet && target.PayloadSource == ""
+	if prepare {
+		var given []string
+		for _, name := range imageBuildOptions {
+			if flags.Given[name] {
+				given = append(given, "--"+name)
+			}
+		}
+		if len(given) != 0 {
+			verb := "needs"
+			if len(given) > 1 {
+				verb = "need"
+			}
+			if _, err := fmt.Fprintf(stderr, "%s %s a payload: name a directory or a binary after the target, as in `teesta build %s ./app`; without one, the build only prepares the builder image\n", strings.Join(given, ", "), verb, target.Name); err != nil {
+				return 1
+			}
+			return 2
+		}
+	} else {
+		_, profilesSet := flags.Settings["profiles"]
+		profiles, err := pipeline.SelectProfiles(target, flags.Profiles, profilesSet)
+		if err == nil && profiles != "" && profilesSet {
+			err = errors.New("--profile cannot be combined with the setting profiles")
+		}
+		if err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
+			return 2
+		}
+		if profiles != "" {
+			if flags.Settings == nil {
+				flags.Settings = map[string]string{}
+			}
+			flags.Settings["profiles"] = profiles
+		}
+	}
+
+	flags.CacheDir, err = workdir.Locate()
+	if err != nil {
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
+		return 1
+	}
+	builder := builderRequest{
+		Pipeline:     target.Pipeline,
+		VarsFile:     builderVars,
+		BuilderImage: flags.BuilderImage,
+		Features:     flags.Features,
+		Scripts:      pipeline.BuilderExtensionScripts(extensions),
+		// The builder image that the release of this CLI published fits a
+		// pipeline whose builder files are those of the CLI: the embedded
+		// pipeline, or an exported one in which they are unchanged. The
+		// target of an extension has no published image.
+		Released:            !filepath.IsAbs(builderVars) && pipeline.BuilderFilesEqual(source, teesta.Pipeline, target.Pipeline),
+		Version:             version,
+		CacheDir:            flags.CacheDir,
+		Cosign:              flags.Cosign,
+		AllowUnpinnedCosign: flags.AllowUnpinnedCosign,
+		PackerEnv:           packerEnvironment(flags.CacheDir),
+	}
+	verifiesBuilder, err := builder.needsCosign()
+	if err != nil {
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
+		return 1
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := imageCommandPreflight(ctx, command, flags); err != nil {
-		fmt.Fprintln(stderr, err)
+	if err := imageCommandPreflight(ctx, flags, verifiesBuilder); err != nil {
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
+		return 1
+	}
+	// Nothing is created before the prerequisites are there.
+	if err := workdir.Create(flags.CacheDir); err != nil {
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	pipelineRoot := checkoutDir
 	if pipelineRoot == "" {
-		pipelineRoot, err = pipeline.Materialize(teesta.Pipeline, flags.ToolsDir)
+		pipelineRoot, err = pipeline.Materialize(teesta.Pipeline, flags.CacheDir)
 		if err == nil {
 			pipelineRoot, err = filepath.Abs(pipelineRoot)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "materialize pipeline: %v\n", err)
+			if _, writeErr := fmt.Fprintf(stderr, "materialize pipeline: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
 	}
-	familyDir = pipelineAbsolutePath(pipelineRoot, familyDir)
-	if command == "builder" {
-		packerPath, err := selectPacker(ctx, flags)
+	targetDir = pipelineAbsolutePath(pipelineRoot, targetDir)
+	builder.PipelineRoot, builder.TargetDir = pipelineRoot, targetDir
+	if prepare {
+		builder.PackerPath, err = selectPacker(ctx, flags)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
-		packerEnv := packerEnvironment(flags.ToolsDir)
-		for _, initArgs := range pipeline.InitArgs(pipelineRoot) {
-			if code := execute(ctx, packerPath, initArgs, packerEnv, stdout, stderr); code != 0 {
-				return code
-			}
+		selection, code := prepareBuilder(ctx, builder, stdout, stderr)
+		if code != 0 {
+			return code
 		}
-		builderArgs := pipeline.BuilderArgs(pipelineRoot, familyVars, familyDir, flags.Features, pipeline.BuilderExtensionScripts(extensions))
-		return execute(ctx, packerPath, builderArgs, packerEnv, stdout, stderr)
+		// The reference is the last line of standard output, for a script
+		// that takes it from there.
+		if _, err := fmt.Fprintf(stdout, "Builder image: %s\n", selection.Image); err != nil {
+			return 1
+		}
+		if _, err := fmt.Fprintf(stderr, "No payload: prepared the builder image only. Name a directory or a binary after the target to build an image, as in `teesta build %s ./app`\n", target.Name); err != nil {
+			return 1
+		}
+		return 0
 	}
 
-	if services, err := pipeline.SelectServices(target, flags.Services); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
-	} else if services != "" {
-		if _, set := flags.Settings["services"]; set {
-			fmt.Fprintln(stderr, "--service cannot be combined with --setting services=...")
-			return 2
-		}
-		if flags.Settings == nil {
-			flags.Settings = map[string]string{}
-		}
-		flags.Settings["services"] = services
-	}
 	options := pipeline.BuildOptions{
 		BuilderImage:   flags.BuilderImage,
 		Payload:        flags.Payload,
@@ -431,7 +554,7 @@ func runImageCommand(command string, args []string, stdout, stderr io.Writer) in
 		CachePath:      flags.CachePath,
 		Settings:       flags.Settings,
 		Mounts:         flags.Mounts,
-		FamilyDir:      familyDir,
+		TargetDir:      target.Dir,
 		Extensions:     pipeline.ExtensionMounts(extensions),
 		Privileged:     flags.Privileged,
 		Devices:        flags.Devices,
@@ -439,12 +562,33 @@ func runImageCommand(command string, args []string, stdout, stderr io.Writer) in
 		OutputUID:      strconv.Itoa(os.Getuid()),
 		OutputGID:      strconv.Itoa(os.Getgid()),
 	}
-	if err := selectGuestTool(target, flags.GuestTool, &options, stdout); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
+	// The kind of a payload follows from what it is, unless the caller names it.
+	if options.PayloadSet && options.Payload != "" && !options.PayloadKindSet {
+		kind, err := pipeline.DetectPayloadKind(options.Payload)
+		if err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
+			return 2
+		}
+		options.PayloadKind = kind
 	}
 	if flags.PayloadBundle != "" && !flags.VerifyPayload {
-		fmt.Fprintln(stderr, "--payload-bundle requires --verify-payload")
+		if _, err := fmt.Fprintln(stderr, "--payload-bundle requires --verify-payload"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if (flags.PayloadSigstoreInstance != "" || flags.PayloadTrustedRoot != "") && !flags.VerifyPayload {
+		if _, err := fmt.Fprintln(stderr, "--payload-sigstore-instance and --payload-trusted-root require --verify-payload"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if flags.AllowUnpinnedCosign && !flags.Sign && !flags.VerifyPayload {
+		if _, err := fmt.Fprintln(stderr, "--allow-unpinned-cosign requires --sign or --verify-payload"); err != nil {
+			return 1
+		}
 		return 2
 	}
 	var instance signing.Instance
@@ -457,12 +601,46 @@ func runImageCommand(command string, args []string, stdout, stderr io.Writer) in
 			err = fmt.Errorf("--signing-config requires --sign")
 		}
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
 			return 2
 		}
 	} else if flags.SigstoreInstance != "" || flags.TrustedRoot != "" || flags.SigningConfig != "" {
-		fmt.Fprintln(stderr, "--sigstore-instance, --trusted-root and --signing-config require --sign or --verify-payload")
+		if _, err := fmt.Fprintln(stderr, "--sigstore-instance, --trusted-root and --signing-config require --sign or --verify-payload"); err != nil {
+			return 1
+		}
 		return 2
+	}
+	payloadInstance := instance
+	if flags.VerifyPayload && (flags.PayloadSigstoreInstance != "" || flags.PayloadTrustedRoot != "") {
+		payloadInstance, err = signing.ResolveInstance(flags.PayloadSigstoreInstance, "", flags.PayloadTrustedRoot, "")
+		if err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
+			return 2
+		}
+	}
+	cosignPath, provenanceCosignVersion := "", ""
+	if flags.Sign || flags.VerifyPayload {
+		cosignPath, provenanceCosignVersion, err = selectCosign(ctx, flags.Cosign, flags.AllowUnpinnedCosign)
+		if err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
+			return 1
+		}
+		if flags.AllowUnpinnedCosign {
+			if _, err := fmt.Fprintf(stderr, "Warning: using unpinned cosign version %s from %s\n", provenanceCosignVersion, cosignPath); err != nil {
+				return 1
+			}
+		}
+		if flags.ExperimentalPQC {
+			if err := warnExperimentalPQC(stderr, signing.ExperimentalPQCFlag); err != nil {
+				return 1
+			}
+		}
 	}
 	var payloadVerification *provenance.PayloadVerification
 	if flags.VerifyPayload {
@@ -474,89 +652,125 @@ func runImageCommand(command string, args []string, stdout, stderr io.Writer) in
 		if options.PayloadKindSet || options.PayloadKind != "" {
 			kind = options.PayloadKind
 		}
-		if kind != "binary" || originalPayload == "" {
-			_, code := verifyPayload(ctx, flags, target, options, instance, stdout, stderr)
-			return code
-		}
-		options.Payload = originalPayload
-		options.PayloadSet = true
-		if flags.PayloadBundle == "" {
-			flags.PayloadBundle = originalPayload + ".sigstore.json"
-		}
-		snapshot, cleanupSnapshot, err := snapshotPayload(originalPayload, flags.ToolsDir)
-		if err != nil {
-			fmt.Fprintf(stderr, "snapshot binary payload: %v\n", err)
-			return 2
-		}
-		defer cleanupSnapshot()
-		options.Payload = snapshot
-		options.PayloadSet = true
-		if options.PayloadRef == "" {
-			options.PayloadRef = filepath.Base(originalPayload)
-		}
-		var code int
-		payloadVerification, code = verifyPayload(ctx, flags, target, options, instance, stdout, stderr)
-		if code != 0 {
+		if kind == "dir" && originalPayload != "" {
+			if flags.PayloadBundle != "" {
+				if _, writeErr := fmt.Fprintln(stderr, "--payload-bundle cannot be used with a directory payload; each signed file needs its adjacent .sigstore.json bundle"); writeErr != nil {
+					return 1
+				}
+				return 2
+			}
+			if options.PayloadRef == "" {
+				options.PayloadRef = filepath.Base(originalPayload)
+			}
+			snapshot, cleanupSnapshot, err := snapshotPayloadDirectory(originalPayload, flags.CacheDir)
+			if err != nil {
+				if _, writeErr := fmt.Fprintf(stderr, "snapshot directory payload: %v\n", err); writeErr != nil {
+					return 1
+				}
+				return 2
+			}
+			defer cleanupSnapshot()
+			options.Payload = snapshot
+			options.PayloadSet = true
+			var code int
+			payloadVerification, code = verifyPayload(ctx, flags, target, options, payloadInstance, cosignPath, stdout, stderr)
+			if code != 0 {
+				return code
+			}
+		} else if kind == "binary" && originalPayload != "" {
+			options.Payload = originalPayload
+			options.PayloadSet = true
+			if flags.PayloadBundle == "" {
+				flags.PayloadBundle = originalPayload + signing.BlobBundleSuffix
+			}
+			snapshot, cleanupSnapshot, err := snapshotPayload(originalPayload, flags.CacheDir)
+			if err != nil {
+				if _, writeErr := fmt.Fprintf(stderr, "snapshot binary payload: %v\n", err); writeErr != nil {
+					return 1
+				}
+				return 2
+			}
+			defer cleanupSnapshot()
+			options.Payload = snapshot
+			options.PayloadSet = true
+			if options.PayloadRef == "" {
+				options.PayloadRef = filepath.Base(originalPayload)
+			}
+			var code int
+			payloadVerification, code = verifyPayload(ctx, flags, target, options, payloadInstance, cosignPath, stdout, stderr)
+			if code != 0 {
+				return code
+			}
+		} else {
+			_, code := verifyPayload(ctx, flags, target, options, payloadInstance, cosignPath, stdout, stderr)
 			return code
 		}
 	}
 	packerPath, err := selectPacker(ctx, flags)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
-	packerEnv := packerEnvironment(flags.ToolsDir)
-	for _, initArgs := range pipeline.InitArgs(pipelineRoot) {
-		if code := execute(ctx, packerPath, initArgs, packerEnv, stdout, stderr); code != 0 {
-			return code
-		}
+	packerEnv := builder.PackerEnv
+	builder.PackerPath = packerPath
+	selection, code := prepareBuilder(ctx, builder, stdout, stderr)
+	if code != 0 {
+		return code
 	}
+	if _, err := fmt.Fprintf(stdout, "Builder image: %s\n", selection.Image); err != nil {
+		return 1
+	}
+	options.BuilderImage = selection.Image
+	options.BuilderImageRef, options.BuilderImageDigest = selection.Reference, selection.Digest
+	options.BuilderBaseRef, options.BuilderBaseDigest = selection.BaseRef, selection.BaseDigest
 	outputDir := filepath.Join(options.Output, target.Name)
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		fmt.Fprintf(stderr, "create output directory: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "create output directory: %v\n", err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	if err := removeStaleBuildFiles(outputDir); err != nil {
-		fmt.Fprintf(stderr, "remove previous signing files: %v\n", err)
-		return 1
-	}
-	if options.BuilderImage == "" {
-		defaultImage := "tee-builder-" + family + ":latest"
-		exists, err := ciutil.ImageExists(ctx, defaultImage)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintf(stderr, "remove previous signing files: %v\n", err); writeErr != nil {
 			return 1
 		}
-		if !exists {
-			fmt.Fprintf(stdout, "Building missing builder image %s\n", defaultImage)
-			builderArgs := pipeline.BuilderArgs(pipelineRoot, familyVars, familyDir, flags.Features, pipeline.BuilderExtensionScripts(extensions))
-			if code := execute(ctx, packerPath, builderArgs, packerEnv, stdout, stderr); code != 0 {
-				return code
-			}
-		}
+		return 1
 	}
 	buildArgs := pipeline.BuildArgs(pipelineRoot, target, options)
 	buildStarted := time.Now().UTC()
-	provenanceCosignVersion := ""
-	if flags.Sign || flags.VerifyPayload {
-		provenanceCosignVersion = flags.CosignVersion
-	}
 	if code := execute(ctx, packerPath, buildArgs, packerEnv, stdout, stderr); code != 0 {
 		return code
 	}
 	if payloadVerification != nil {
-		payload := options.Payload
-		bundle := flags.PayloadBundle
-		if bundle == "" {
-			bundle = payload + ".sigstore.json"
+		for _, component := range payloadVerification.Components {
+			destination := filepath.Join(outputDir, filepath.FromSlash(component.Bundle))
+			if err := os.MkdirAll(filepath.Dir(destination), 0755); err != nil {
+				if _, writeErr := fmt.Fprintf(stderr, "create payload bundle directory: %v\n", err); writeErr != nil {
+					return 1
+				}
+				return 1
+			}
+			if err := copyFileAtomically(component.SourceBundle, destination, 0644); err != nil {
+				if _, writeErr := fmt.Fprintf(stderr, "copy verified payload bundle: %v\n", err); writeErr != nil {
+					return 1
+				}
+				return 1
+			}
+			if err := signing.AddFileToChecksums(outputDir, filepath.ToSlash(filepath.FromSlash(component.Bundle))); err != nil {
+				if _, writeErr := fmt.Fprintf(stderr, "add verified payload bundle to SHA256SUMS: %v\n", err); writeErr != nil {
+					return 1
+				}
+				return 1
+			}
 		}
-		if err := copyFileAtomically(bundle, filepath.Join(outputDir, provenance.PayloadBundle)); err != nil {
-			fmt.Fprintf(stderr, "copy verified payload bundle: %v\n", err)
-			return 1
-		}
-		payloadVerification.Bundle = provenance.PayloadBundle
-		if err := signing.AddFileToChecksums(outputDir, provenance.PayloadBundle); err != nil {
-			fmt.Fprintf(stderr, "add verified payload bundle to SHA256SUMS: %v\n", err)
+	}
+	if flags.Checksums == "sha384" {
+		if err := prepareSHA384ChecksumList(outputDir); err != nil {
+			if _, writeErr := fmt.Fprintf(stderr, "create SHA384SUMS: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
 	}
@@ -567,76 +781,43 @@ func runImageCommand(command string, args []string, stdout, stderr io.Writer) in
 		StartedOn:     buildStarted,
 		Payload:       payloadVerification,
 	}); err != nil {
-		fmt.Fprintf(stderr, "create build provenance: %v\n", err)
-		return 1
-	}
-	fmt.Fprintf(stdout, "Wrote build provenance -> %s\n", filepath.Join(outputDir, provenance.StatementFilename))
-	if flags.Sign {
-		cosignPath, err := selectCosign(ctx, flags.Cosign, flags.CosignVersion, flags.ToolsDir)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintf(stderr, "create build provenance: %v\n", err); writeErr != nil {
 			return 1
 		}
+		return 1
+	}
+	if _, err := fmt.Fprintf(stdout, "Wrote build provenance -> %s\n", filepath.Join(outputDir, provenance.StatementFilename)); err != nil {
+		return 1
+	}
+	if flags.Sign {
 		checksumsPath := filepath.Join(outputDir, "SHA256SUMS")
 		bundlePath := filepath.Join(outputDir, signing.BundleFilename)
-		if code := runCosign(ctx, cosignPath, flags.ToolsDir, instance, signing.BuildSignArgs(checksumsPath, bundlePath, flags.IdentityToken, instance), stdout, stderr); code != 0 {
+		if code := runCosign(ctx, cosignPath, flags.CacheDir, instance, pqcArgs(signing.BuildSignArgs(checksumsPath, bundlePath, flags.IdentityToken, flags.SigningAlgorithm, instance), flags.ExperimentalPQC, signing.ExperimentalPQCFlag), stdout, stderr); code != 0 {
 			return code
 		}
-		fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Signed SHA256SUMS -> %s%s", filepath.Join(outputDir, signing.BundleFilename), instanceSuffix(instance))))
+		if _, err := fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Signed SHA256SUMS -> %s%s", filepath.Join(outputDir, signing.BundleFilename), instanceSuffix(instance)))); err != nil {
+			return 1
+		}
+		if flags.Checksums == "sha384" {
+			sha384Path := filepath.Join(outputDir, signing.SHA384SumsFilename)
+			sha384BundlePath := filepath.Join(outputDir, signing.SHA384BundleFilename)
+			if code := runCosign(ctx, cosignPath, flags.CacheDir, instance, pqcArgs(signing.BuildSignArgs(sha384Path, sha384BundlePath, flags.IdentityToken, flags.SigningAlgorithm, instance), flags.ExperimentalPQC, signing.ExperimentalPQCFlag), stdout, stderr); code != 0 {
+				return code
+			}
+			if _, err := fmt.Fprintf(stdout, "Signed SHA384SUMS -> %s%s\n", sha384BundlePath, instanceSuffix(instance)); err != nil {
+				return 1
+			}
+		}
 		attestationPath := filepath.Join(outputDir, provenance.BundleFilename)
-		attestArgs := signing.BuildAttestArgs(checksumsPath, filepath.Join(outputDir, provenance.StatementFilename), attestationPath, flags.IdentityToken, instance)
-		if code := runCosign(ctx, cosignPath, flags.ToolsDir, instance, attestArgs, stdout, stderr); code != 0 {
+		attestArgs := pqcArgs(signing.BuildAttestArgs(checksumsPath, filepath.Join(outputDir, provenance.StatementFilename), attestationPath, flags.IdentityToken, instance), flags.ExperimentalPQC, signing.ExperimentalPQCFlag)
+		if code := runCosign(ctx, cosignPath, flags.CacheDir, instance, attestArgs, stdout, stderr); code != 0 {
 			return code
 		}
-		fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Attested build provenance -> %s%s", attestationPath, instanceSuffix(instance))))
+		if _, err := fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Attested build provenance -> %s%s", attestationPath, instanceSuffix(instance)))); err != nil {
+			return 1
+		}
 	}
 	return 0
-}
-
-var (
-	executablePath = os.Executable
-	hostPlatform   = func() (string, string) { return runtime.GOOS, runtime.GOARCH }
-)
-
-// selectGuestTool decides which teesta binary a build packages as the guest
-// tool of the image: --guest-tool, or the running executable.
-func selectGuestTool(target pipeline.Target, guestTool string, options *pipeline.BuildOptions, stdout io.Writer) error {
-	if target.GuestTool == "" {
-		if guestTool != "" {
-			return fmt.Errorf("target %s packages no guest tool; --guest-tool does not apply", target.Name)
-		}
-		return nil
-	}
-	guestArch, err := pipeline.GuestToolArch(target.GuestTool)
-	if err != nil {
-		return err
-	}
-	if guestTool != "" {
-		resolved, err := filepath.Abs(guestTool)
-		if err == nil {
-			err = pipeline.CheckStaticBinary(resolved, guestArch)
-		}
-		if err != nil {
-			return fmt.Errorf("--guest-tool %s cannot run in the guest: %v", guestTool, err)
-		}
-		options.GuestTool = resolved
-	} else {
-		goos, goarch := hostPlatform()
-		executable, err := executablePath()
-		if err == nil {
-			executable, err = pipeline.SelfGuestTool(target.GuestTool, goos, goarch, executable)
-		}
-		if err != nil {
-			return fmt.Errorf("target %s packages the teesta guest tool into its image, but this executable cannot run in the guest: %v\nDownload the release asset %s from %s and pass it with --guest-tool %s",
-				target.Name, err, target.GuestTool, pipeline.ReleasesURL, target.GuestTool)
-		}
-		options.GuestTool = executable
-	}
-	fmt.Fprintf(stdout, "Guest tool: %s\n", options.GuestTool)
-	if !options.PayloadSet && target.PayloadSource == "" {
-		fmt.Fprintln(stdout, "No payload: the image only runs the guest tool")
-	}
-	return nil
 }
 
 var safeTargetName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -648,10 +829,13 @@ func runSignVerify(command string, args []string, stdout, stderr io.Writer) int 
 		args = args[1:]
 	}
 	output := "output"
-	toolsDir := ".tools"
 	cosign := ""
-	cosignVersion := ciutil.DefaultCosignVersion
 	identityToken := ""
+	signingAlgorithm := ""
+	signingAlgorithmSet := false
+	allowUnpinnedCosign := false
+	experimentalPQC := false
+	experimentalPQCOnly := false
 	certificateIdentity := ""
 	certificateIdentityRegexp := ""
 	oidcIssuer := ""
@@ -664,25 +848,38 @@ func runSignVerify(command string, args []string, stdout, stderr io.Writer) int 
 	payloadIdentityRegexp := ""
 	payloadIssuer := ""
 	payloadIssuerRegexp := ""
-	var runtimeOptions evidenceOptions
+	payloadSigstoreInstance := ""
+	payloadTrustedRoot := ""
+	checksums := ""
+	resultPath := ""
+	bundlePath := ""
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.StringVar(&output, "output", output, "output directory")
-	flags.StringVar(&toolsDir, "tools-dir", toolsDir, "directory for cosign and Sigstore trust data")
-	flags.StringVar(&cosign, "cosign", "", "use this cosign executable instead of downloading one")
-	flags.StringVar(&cosignVersion, "cosign-version", cosignVersion, "cosign version to install if needed")
+	flags.StringVar(&cosign, "cosign", "", "use this cosign executable")
 	flags.StringVar(&identityToken, "identity-token", "", "OIDC identity token for cosign blob signing")
+	flags.StringVar(&bundlePath, "bundle", "", "cosign bundle output or input for one file or image")
+	flags.BoolVar(&allowUnpinnedCosign, "allow-unpinned-cosign", false, "allow --cosign PATH to be any cosign, not only a 3.x release")
+	if command == "sign" {
+		flags.StringVar(&signingAlgorithm, "signing-algorithm", "", "cosign signing algorithm for the checksum signatures (defaults to cosign's)")
+		flags.StringVar(&checksums, "checksums", "", "write and sign SHA-384 checksums in addition to SHA256SUMS")
+		flags.BoolVar(&experimentalPQC, "experimental-pqc", false, "pass --experimental-pqc to cosign when signing; requires an unpinned cosign")
+	}
 	flags.StringVar(&certificateIdentity, "certificate-identity", "", "required signing certificate identity")
 	flags.StringVar(&certificateIdentityRegexp, "certificate-identity-regexp", "", "regular expression for the required signing certificate identity")
 	flags.StringVar(&oidcIssuer, "certificate-oidc-issuer", "", "required OIDC issuer for the signing certificate")
 	flags.StringVar(&oidcIssuerRegexp, "certificate-oidc-issuer-regexp", "", "regular expression for the required OIDC issuer")
 	if command == "verify" {
+		flags.StringVar(&checksums, "checksums", "", "require SHA384SUMS and its cosign bundle")
+		flags.BoolVar(&experimentalPQCOnly, "experimental-pqc-only", false, "pass --experimental-pqc-only to cosign for the signatures of the output; requires an unpinned cosign")
 		flags.StringVar(&payloadPath, "payload", "", "payload binary to verify again after validating the build provenance")
 		flags.StringVar(&payloadIdentity, "payload-certificate-identity", "", "required signer identity for the payload signature")
 		flags.StringVar(&payloadIdentityRegexp, "payload-certificate-identity-regexp", "", "regular expression for the required payload signer identity")
 		flags.StringVar(&payloadIssuer, "payload-certificate-oidc-issuer", "", "required OIDC issuer for the payload signature")
 		flags.StringVar(&payloadIssuerRegexp, "payload-certificate-oidc-issuer-regexp", "", "regular expression for the required payload OIDC issuer")
-		runtimeOptions.register(flags, true)
+		flags.StringVar(&payloadSigstoreInstance, "payload-sigstore-instance", "", "Sigstore instance for payload verification; defaults to the output instance")
+		flags.StringVar(&payloadTrustedRoot, "payload-trusted-root", "", "trusted root file for a private payload Sigstore instance")
+		flags.StringVar(&resultPath, "result", "", "write the build verdict to this file as JSON")
 	}
 	registerSigstoreFlags(flags, &sigstoreInstance, &trustedRoot, &signingConfig, command == "sign")
 	if err := flags.Parse(args); err != nil {
@@ -692,9 +889,117 @@ func runSignVerify(command string, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 	positional = append(positional, flags.Args()...)
-	if len(positional) != 1 {
-		fmt.Fprintf(stderr, "%s requires a target name or output directory\n", command)
+	if command == "sign" {
+		flags.Visit(func(item *flag.Flag) {
+			if item.Name == "signing-algorithm" {
+				signingAlgorithmSet = true
+			}
+		})
+		if signingAlgorithmSet {
+			if err := signing.ValidateSigningAlgorithm(signingAlgorithm); err != nil {
+				if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+					return 1
+				}
+				return 2
+			}
+		}
+	}
+	if checksums != "" && checksums != "sha384" {
+		if _, err := fmt.Fprintf(stderr, "unsupported checksum list %q; supported value is sha384\n", checksums); err != nil {
+			return 1
+		}
 		return 2
+	}
+	if allowUnpinnedCosign && cosign == "" {
+		if _, err := fmt.Fprintln(stderr, "--allow-unpinned-cosign requires --cosign PATH"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if experimentalPQC || experimentalPQCOnly {
+		name := signing.ExperimentalPQCFlag
+		if experimentalPQCOnly {
+			name = signing.ExperimentalPQCOnlyFlag
+		}
+		if message := checkExperimentalPQC(name, true, allowUnpinnedCosign, signingAlgorithmSet); message != "" {
+			if _, err := fmt.Fprintln(stderr, message); err != nil {
+				return 1
+			}
+			return 2
+		}
+	}
+	if command == "verify" && (payloadSigstoreInstance != "" || payloadTrustedRoot != "") && payloadPath == "" {
+		if _, err := fmt.Fprintln(stderr, "--payload-sigstore-instance and --payload-trusted-root require --payload FILE"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if len(positional) == 0 {
+		if _, err := fmt.Fprintf(stderr, "%s requires at least one target, output directory, file or image reference\n", command); err != nil {
+			return 1
+		}
+		return 2
+	}
+	inputs := make([]signing.Input, 0, len(positional))
+	buildOutputCount := 0
+	for _, argument := range positional {
+		input, err := signing.ClassifyInput(argument)
+		if err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
+			return 2
+		}
+		if input.Kind == signing.InputBuildOutput {
+			buildOutputCount++
+		}
+		inputs = append(inputs, input)
+	}
+	if buildOutputCount > 0 && (buildOutputCount != 1 || len(inputs) != 1) {
+		if _, err := fmt.Fprintln(stderr, "build outputs must be signed or verified one at a time"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if buildOutputCount > 0 && bundlePath != "" {
+		if _, err := fmt.Fprintln(stderr, "--bundle applies to a file or image signature, not a build output"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if bundlePath != "" && len(inputs) != 1 {
+		if _, err := fmt.Fprintln(stderr, "--bundle can be used with one file or image reference at a time"); err != nil {
+			return 1
+		}
+		return 2
+	}
+	if buildOutputCount == 0 {
+		if checksums != "" || payloadPath != "" || payloadIdentity != "" || payloadIdentityRegexp != "" || payloadIssuer != "" || payloadIssuerRegexp != "" || payloadSigstoreInstance != "" || payloadTrustedRoot != "" || resultPath != "" {
+			if _, err := fmt.Fprintln(stderr, "build-output options such as --checksums, --payload and --result require one build output"); err != nil {
+				return 1
+			}
+			return 2
+		}
+		for _, input := range inputs {
+			if command == "sign" && input.Kind == signing.InputImage && input.Tagged {
+				if _, err := fmt.Fprintln(stderr, "teesta sign requires an image digest; use NAME@sha256:DIGEST"); err != nil {
+					return 1
+				}
+				return 2
+			}
+			if command == "sign" && signingAlgorithmSet && input.Kind == signing.InputImage {
+				if _, err := fmt.Fprintln(stderr, "--signing-algorithm applies to file signatures, not container images"); err != nil {
+					return 1
+				}
+				return 2
+			}
+			if command == "verify" && bundlePath != "" && input.Kind == signing.InputImage {
+				if _, err := fmt.Fprintln(stderr, "cosign verify reads an image signature from the registry and does not accept --bundle"); err != nil {
+					return 1
+				}
+				return 2
+			}
+		}
 	}
 	identity := signing.CertificateIdentity{
 		Identity:         certificateIdentity,
@@ -707,12 +1012,26 @@ func runSignVerify(command string, args []string, stdout, stderr io.Writer) int 
 		err = instance.CheckSigning()
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 2
+	}
+	payloadInstance := instance
+	if command == "verify" && payloadPath != "" && (payloadSigstoreInstance != "" || payloadTrustedRoot != "") {
+		payloadInstance, err = signing.ResolveInstance(payloadSigstoreInstance, "", payloadTrustedRoot, "")
+		if err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
+			return 2
+		}
 	}
 	if command == "verify" {
 		if _, err := signing.BuildVerifyArgs("SHA256SUMS", signing.BundleFilename, identity, instance); err != nil {
-			fmt.Fprintf(stderr, "verify requires a certificate identity and OIDC issuer: %v\n", err)
+			if _, writeErr := fmt.Fprintf(stderr, "verify requires a certificate identity and OIDC issuer: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 2
 		}
 		payloadIdentityPolicy := signing.CertificateIdentity{
@@ -720,103 +1039,127 @@ func runSignVerify(command string, args []string, stdout, stderr io.Writer) int 
 			OIDCIssuer: payloadIssuer, OIDCIssuerRegexp: payloadIssuerRegexp,
 		}
 		if payloadIdentity != "" || payloadIdentityRegexp != "" || payloadIssuer != "" || payloadIssuerRegexp != "" {
-			if _, err := signing.BuildVerifyArgs("payload", provenance.PayloadBundle, payloadIdentityPolicy, instance); err != nil {
-				fmt.Fprintf(stderr, "payload verification options are incomplete: %v\n", err)
+			if _, err := signing.BuildVerifyArgs("payload", provenance.PayloadBundle, payloadIdentityPolicy, payloadInstance); err != nil {
+				if _, writeErr := fmt.Fprintf(stderr, "payload verification options are incomplete: %v\n", err); writeErr != nil {
+					return 1
+				}
 				return 2
 			}
 		}
 	}
-	var appraisal attest.Options
-	var nonce []byte
-	if runtimeOptions.used() {
-		if runtimeOptions.Evidence == "" {
-			fmt.Fprintln(stderr, "--service, --nonce, --key-hash, --emulation-root, --reference, --collateral, --min-tcb and --result apply to --evidence FILE")
+	var dir, checksumsPath, outputBundlePath, statementPath, attestationPath string
+	if buildOutputCount > 0 {
+		dir, err = resolveArtifactOutputDir(output, positional[0])
+		if err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
 			return 2
 		}
-		if runtimeOptions.Nonce == "" {
-			fmt.Fprintln(stderr, "--evidence requires --nonce HEX, the nonce the evidence was requested with")
-			return 2
-		}
-		if appraisal, nonce, err = runtimeOptions.resolve(toolsDir); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
-		}
+		checksumsPath = filepath.Join(dir, "SHA256SUMS")
+		outputBundlePath = filepath.Join(dir, signing.BundleFilename)
+		statementPath = filepath.Join(dir, provenance.StatementFilename)
+		attestationPath = filepath.Join(dir, provenance.BundleFilename)
 	}
-	dir, err := resolveArtifactOutputDir(output, positional[0])
+	cacheDir, err := workdir.Locate()
 	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
-	}
-	if runtimeOptions.Evidence != "" {
-		if err := checkServiceOption(dir, runtimeOptions.Service); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
 		}
+		return 1
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if cosign != "" {
-		if err := ciutil.CheckRequirements(ctx, ciutil.Requirement{
-			Name: "cosign",
-			Check: func(ctx context.Context) error {
-				return ciutil.CheckCosignExecutable(ctx, cosign, cosignVersion)
-			},
-			Fix: "install the matching cosign version or omit --cosign to use the pinned download",
-		}); err != nil {
-			fmt.Fprintln(stderr, err)
+	if err := hosttools.CheckRequirements(ctx, cosignRequirement(cosign, allowUnpinnedCosign)); err != nil {
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
 			return 1
 		}
+		return 1
 	}
-	checksumsPath := filepath.Join(dir, "SHA256SUMS")
-	bundlePath := filepath.Join(dir, signing.BundleFilename)
-	statementPath := filepath.Join(dir, provenance.StatementFilename)
-	attestationPath := filepath.Join(dir, provenance.BundleFilename)
-	if command == "verify" {
-		if _, err := os.Stat(bundlePath); err != nil {
-			fmt.Fprintf(stderr, "read cosign bundle: %v\n", err)
+	if buildOutputCount > 0 && command == "verify" {
+		if _, err := os.Stat(outputBundlePath); err != nil {
+			if _, writeErr := fmt.Fprintf(stderr, "read cosign bundle: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
 		if _, err := os.Stat(checksumsPath); err != nil {
-			fmt.Fprintf(stderr, "read SHA256SUMS: %v\n", err)
+			if _, writeErr := fmt.Fprintf(stderr, "read SHA256SUMS: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
 		if _, err := os.Stat(statementPath); err != nil {
-			fmt.Fprintf(stderr, "read provenance statement: %v\n", err)
+			if _, writeErr := fmt.Fprintf(stderr, "read provenance statement: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
 		if _, err := os.Stat(attestationPath); err != nil {
-			fmt.Fprintf(stderr, "read provenance cosign bundle: %v\n", err)
+			if _, writeErr := fmt.Fprintf(stderr, "read provenance cosign bundle: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
 	}
-	cosignPath, err := selectCosign(ctx, cosign, cosignVersion, toolsDir)
+	cosignPath, actualCosignVersion, err := selectCosign(ctx, cosign, allowUnpinnedCosign)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
+	}
+	if allowUnpinnedCosign {
+		if _, err := fmt.Fprintf(stderr, "Warning: using unpinned cosign version %s from %s\n", actualCosignVersion, cosignPath); err != nil {
+			return 1
+		}
+	}
+	if experimentalPQC {
+		if err := warnExperimentalPQC(stderr, signing.ExperimentalPQCFlag); err != nil {
+			return 1
+		}
+	}
+	if experimentalPQCOnly {
+		if err := warnExperimentalPQC(stderr, signing.ExperimentalPQCOnlyFlag); err != nil {
+			return 1
+		}
+	}
+	if buildOutputCount == 0 {
+		return runArtifactSignVerify(ctx, command, inputs, bundlePath, identityToken, signingAlgorithm, identity, instance, cacheDir, cosignPath, experimentalPQC, experimentalPQCOnly, stdout, stderr)
 	}
 	if command == "sign" {
 		if err := signing.VerifyChecksums(dir); err != nil {
-			fmt.Fprintf(stderr, "validate output checksums before signing: %v\n", err)
+			if _, writeErr := fmt.Fprintf(stderr, "validate output checksums before signing: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
 		if _, err := os.Stat(statementPath); err == nil {
 			statement, readErr := provenance.ReadStatement(statementPath)
 			if readErr != nil {
-				fmt.Fprintf(stderr, "read existing provenance: %v\n", readErr)
+				if _, writeErr := fmt.Fprintf(stderr, "read existing provenance: %v\n", readErr); writeErr != nil {
+					return 1
+				}
 				return 1
 			}
 			if _, validateErr := provenance.Validate(dir, statement, statement); validateErr != nil {
-				fmt.Fprintf(stderr, "validate existing provenance before signing: %v\n", validateErr)
+				if _, writeErr := fmt.Fprintf(stderr, "validate existing provenance before signing: %v\n", validateErr); writeErr != nil {
+					return 1
+				}
 				return 1
 			}
 			settingNames, settingsDigest, summaryErr := provenance.SettingsSummaryFromStatement(statement)
 			if summaryErr != nil {
-				fmt.Fprintf(stderr, "read build settings summary: %v\n", summaryErr)
+				if _, writeErr := fmt.Fprintf(stderr, "read build settings summary: %v\n", summaryErr); writeErr != nil {
+					return 1
+				}
 				return 1
 			}
 			payloadRecord, recordErr := provenance.PayloadRecord(statement)
 			if recordErr != nil {
-				fmt.Fprintf(stderr, "read payload verification record: %v\n", recordErr)
+				if _, writeErr := fmt.Fprintf(stderr, "read payload verification record: %v\n", recordErr); writeErr != nil {
+					return 1
+				}
 				return 1
 			}
 			buildStarted := time.Time{}
@@ -827,94 +1170,214 @@ func runSignVerify(command string, args []string, stdout, stderr io.Writer) int 
 			if buildVersion == "" {
 				buildVersion = version
 			}
+			if checksums == "sha384" {
+				if err := prepareSHA384ChecksumList(dir); err != nil {
+					if _, writeErr := fmt.Fprintf(stderr, "create SHA384SUMS: %v\n", err); writeErr != nil {
+						return 1
+					}
+					return 1
+				}
+			}
 			if _, err := provenance.Create(dir, provenance.Options{
 				TeestaVersion:  buildVersion,
-				CosignVersion:  cosignVersion,
+				CosignVersion:  actualCosignVersion,
 				SettingNames:   settingNames,
 				SettingsDigest: settingsDigest,
 				StartedOn:      buildStarted,
 				Payload:        payloadRecord,
 			}); err != nil {
-				fmt.Fprintf(stderr, "refresh build provenance before signing: %v\n", err)
+				if _, writeErr := fmt.Fprintf(stderr, "refresh build provenance before signing: %v\n", err); writeErr != nil {
+					return 1
+				}
 				return 1
 			}
 		} else if !os.IsNotExist(err) {
-			fmt.Fprintf(stderr, "inspect existing provenance: %v\n", err)
+			if _, writeErr := fmt.Fprintf(stderr, "inspect existing provenance: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
-		} else if _, err := provenance.Create(dir, provenance.Options{TeestaVersion: version, CosignVersion: cosignVersion}); err != nil {
-			fmt.Fprintf(stderr, "create build provenance: %v\n", err)
-			return 1
+		} else {
+			if checksums == "sha384" {
+				if err := prepareSHA384ChecksumList(dir); err != nil {
+					if _, writeErr := fmt.Fprintf(stderr, "create SHA384SUMS: %v\n", err); writeErr != nil {
+						return 1
+					}
+					return 1
+				}
+			}
+			if _, err := provenance.Create(dir, provenance.Options{TeestaVersion: version, CosignVersion: actualCosignVersion}); err != nil {
+				if _, writeErr := fmt.Fprintf(stderr, "create build provenance: %v\n", err); writeErr != nil {
+					return 1
+				}
+				return 1
+			}
 		}
-		if err := removeFileIfExists(bundlePath); err != nil {
-			fmt.Fprintf(stderr, "remove previous checksum signature: %v\n", err)
+		if err := removeFileIfExists(outputBundlePath); err != nil {
+			if _, writeErr := fmt.Fprintf(stderr, "remove previous checksum signature: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
 		if err := removeFileIfExists(attestationPath); err != nil {
-			fmt.Fprintf(stderr, "remove previous provenance signature: %v\n", err)
+			if _, writeErr := fmt.Fprintf(stderr, "remove previous provenance signature: %v\n", err); writeErr != nil {
+				return 1
+			}
 			return 1
 		}
-		if code := runCosign(ctx, cosignPath, toolsDir, instance, signing.BuildSignArgs(checksumsPath, bundlePath, identityToken, instance), stdout, stderr); code != 0 {
+		if code := runCosign(ctx, cosignPath, cacheDir, instance, pqcArgs(signing.BuildSignArgs(checksumsPath, outputBundlePath, identityToken, signingAlgorithm, instance), experimentalPQC, signing.ExperimentalPQCFlag), stdout, stderr); code != 0 {
 			return code
 		}
-		fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Signed SHA256SUMS -> %s%s", filepath.Join(dir, signing.BundleFilename), instanceSuffix(instance))))
-		attestArgs := signing.BuildAttestArgs(checksumsPath, statementPath, attestationPath, identityToken, instance)
-		if code := runCosign(ctx, cosignPath, toolsDir, instance, attestArgs, stdout, stderr); code != 0 {
+		if _, err := fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Signed SHA256SUMS -> %s%s", filepath.Join(dir, signing.BundleFilename), instanceSuffix(instance)))); err != nil {
+			return 1
+		}
+		if fileExists(filepath.Join(dir, signing.SHA384SumsFilename)) {
+			sha384Path := filepath.Join(dir, signing.SHA384SumsFilename)
+			sha384BundlePath := filepath.Join(dir, signing.SHA384BundleFilename)
+			if err := removeFileIfExists(sha384BundlePath); err != nil {
+				if _, writeErr := fmt.Fprintf(stderr, "remove previous SHA384SUMS signature: %v\n", err); writeErr != nil {
+					return 1
+				}
+				return 1
+			}
+			if code := runCosign(ctx, cosignPath, cacheDir, instance, pqcArgs(signing.BuildSignArgs(sha384Path, sha384BundlePath, identityToken, signingAlgorithm, instance), experimentalPQC, signing.ExperimentalPQCFlag), stdout, stderr); code != 0 {
+				return code
+			}
+			if _, err := fmt.Fprintf(stdout, "Signed SHA384SUMS -> %s%s\n", sha384BundlePath, instanceSuffix(instance)); err != nil {
+				return 1
+			}
+		} else if err := removeFileIfExists(filepath.Join(dir, signing.SHA384BundleFilename)); err != nil {
+			if _, writeErr := fmt.Fprintf(stderr, "remove orphaned SHA384SUMS signature: %v\n", err); writeErr != nil {
+				return 1
+			}
+			return 1
+		}
+		attestArgs := pqcArgs(signing.BuildAttestArgs(checksumsPath, statementPath, attestationPath, identityToken, instance), experimentalPQC, signing.ExperimentalPQCFlag)
+		if code := runCosign(ctx, cosignPath, cacheDir, instance, attestArgs, stdout, stderr); code != 0 {
 			return code
 		}
-		fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Attested build provenance -> %s%s", attestationPath, instanceSuffix(instance))))
+		if _, err := fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Attested build provenance -> %s%s", attestationPath, instanceSuffix(instance)))); err != nil {
+			return 1
+		}
 		return 0
 	}
-	if _, err := os.Stat(bundlePath); err != nil {
-		fmt.Fprintf(stderr, "read cosign bundle: %v\n", err)
+	if _, err := os.Stat(outputBundlePath); err != nil {
+		if _, writeErr := fmt.Fprintf(stderr, "read cosign bundle: %v\n", err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
-	verifyArgs, err := signing.BuildVerifyArgs(checksumsPath, bundlePath, identity, instance)
+	verifyArgs, err := signing.BuildVerifyArgs(checksumsPath, outputBundlePath, identity, instance)
 	if err != nil {
-		fmt.Fprintf(stderr, "configure cosign verification: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "configure cosign verification: %v\n", err); writeErr != nil {
+			return 1
+		}
 		return 2
 	}
-	if code := runCosign(ctx, cosignPath, toolsDir, instance, verifyArgs, stdout, stderr); code != 0 {
+	if experimentalPQCOnly {
+		verifyArgs = signing.ForExperimentalPQCOnly(verifyArgs)
+	}
+	if code := runCosign(ctx, cosignPath, cacheDir, instance, verifyArgs, stdout, stderr); code != 0 {
 		return code
 	}
 	if err := signing.VerifyChecksums(dir); err != nil {
-		fmt.Fprintf(stderr, "verify output checksums: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "verify output checksums: %v\n", err); writeErr != nil {
+			return 1
+		}
+		return 1
+	}
+	sha384Path := filepath.Join(dir, signing.SHA384SumsFilename)
+	sha384BundlePath := filepath.Join(dir, signing.SHA384BundleFilename)
+	hasSHA384 := fileExists(sha384Path)
+	if checksums == "sha384" && !hasSHA384 {
+		if _, err := fmt.Fprintln(stderr, "SHA384SUMS is required but missing"); err != nil {
+			return 1
+		}
+		return 1
+	}
+	if hasSHA384 {
+		if err := signing.VerifySHA384Checksums(dir, checksums == "sha384"); err != nil {
+			if _, writeErr := fmt.Fprintf(stderr, "verify SHA384SUMS: %v\n", err); writeErr != nil {
+				return 1
+			}
+			return 1
+		}
+		if !fileExists(sha384BundlePath) {
+			if _, err := fmt.Fprintln(stderr, "SHA384SUMS.sigstore.json is required when SHA384SUMS is present"); err != nil {
+				return 1
+			}
+			return 1
+		}
+		sha384VerifyArgs, err := signing.BuildVerifyArgs(sha384Path, sha384BundlePath, identity, instance)
+		if err != nil {
+			if _, writeErr := fmt.Fprintf(stderr, "configure SHA384SUMS verification: %v\n", err); writeErr != nil {
+				return 1
+			}
+			return 2
+		}
+		if experimentalPQCOnly {
+			sha384VerifyArgs = signing.ForExperimentalPQCOnly(sha384VerifyArgs)
+		}
+		if code := runCosign(ctx, cosignPath, cacheDir, instance, sha384VerifyArgs, stdout, stderr); code != 0 {
+			return code
+		}
+	} else if fileExists(sha384BundlePath) {
+		if _, err := fmt.Fprintln(stderr, "SHA384SUMS.sigstore.json exists without SHA384SUMS"); err != nil {
+			return 1
+		}
 		return 1
 	}
 	attestArgs, err := signing.BuildVerifyAttestationArgs(checksumsPath, attestationPath, identity, instance)
 	if err != nil {
-		fmt.Fprintf(stderr, "configure provenance verification: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "configure provenance verification: %v\n", err); writeErr != nil {
+			return 1
+		}
 		return 2
 	}
-	if code := runCosign(ctx, cosignPath, toolsDir, instance, attestArgs, stdout, stderr); code != 0 {
+	if experimentalPQCOnly {
+		attestArgs = signing.ForExperimentalPQCOnly(attestArgs)
+	}
+	if code := runCosign(ctx, cosignPath, cacheDir, instance, attestArgs, stdout, stderr); code != 0 {
 		return code
 	}
 	statement, err := provenance.ReadStatement(statementPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "read provenance statement: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "read provenance statement: %v\n", err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	signedStatement, err := provenance.ReadBundleStatement(attestationPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "read signed provenance: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "read signed provenance: %v\n", err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	payloadRecord, err := provenance.Validate(dir, statement, signedStatement)
 	if err != nil {
-		fmt.Fprintf(stderr, "verify build provenance chain: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "verify build provenance chain: %v\n", err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	if payloadPath != "" && payloadRecord == nil {
-		fmt.Fprintln(stderr, "--payload was provided, but the signed provenance has no verified payload record")
+		if _, err := fmt.Fprintln(stderr, "--payload was provided, but the signed provenance has no verified payload record"); err != nil {
+			return 1
+		}
 		return 2
 	}
 	if payloadRecord != nil {
-		if payloadRecord.Instance != instance.Name {
-			fmt.Fprintf(stderr, "payload was verified against %s, but this command selected %s\n", payloadRecord.Instance, instance.Name)
-			return 1
-		}
 		if payloadPath == "" {
-			fmt.Fprintln(stdout, "Payload signature was verified during the build; payload bytes were not re-verified (pass --payload FILE to verify them again)")
+			if _, err := fmt.Fprintf(stdout, "Payload signature was verified during the build against %s; payload bytes were not re-verified (pass --payload FILE to verify them again)\n", payloadRecord.Instance); err != nil {
+				return 1
+			}
 		} else {
+			if payloadRecord.Instance != payloadInstance.Name {
+				if _, writeErr := fmt.Fprintf(stderr, "payload was verified against %s, but --payload-sigstore-instance selected %s\n", payloadRecord.Instance, payloadInstance.Name); writeErr != nil {
+					return 1
+				}
+				return 1
+			}
 			payloadPolicy := signing.CertificateIdentity{
 				Identity: payloadRecord.RequiredIdentity, IdentityRegexp: payloadRecord.RequiredIdentityRegexp,
 				OIDCIssuer: payloadRecord.RequiredOIDCIssuer, OIDCIssuerRegexp: payloadRecord.RequiredOIDCIssuerRegexp,
@@ -926,41 +1389,280 @@ func runSignVerify(command string, args []string, stdout, stderr io.Writer) int 
 			if payloadIdentity != "" || payloadIdentityRegexp != "" || payloadIssuer != "" || payloadIssuerRegexp != "" {
 				payloadPolicy = suppliedPolicy
 			}
-			payloadDigest, err := sha256File(payloadPath)
+			payloadDigest, err := payloadPathDigest(payloadPath)
 			if err != nil {
-				fmt.Fprintf(stderr, "read payload for verification: %v\n", err)
+				if _, writeErr := fmt.Fprintf(stderr, "read payload for verification: %v\n", err); writeErr != nil {
+					return 1
+				}
 				return 1
 			}
 			if "sha256:"+payloadDigest != payloadRecord.PayloadDigest {
-				fmt.Fprintln(stderr, "payload digest does not match the build provenance")
+				if _, err := fmt.Fprintln(stderr, "payload digest does not match the build provenance"); err != nil {
+					return 1
+				}
 				return 1
 			}
-			payloadBundlePath := filepath.Join(dir, payloadRecord.Bundle)
-			payloadArgs, err := signing.BuildVerifyArgs(payloadPath, payloadBundlePath, payloadPolicy, instance)
-			if err != nil {
-				fmt.Fprintf(stderr, "configure payload verification: %v\n", err)
+			if len(payloadRecord.Components) > 0 {
+				payloadInfo, err := os.Stat(payloadPath)
+				if err != nil {
+					if _, writeErr := fmt.Fprintf(stderr, "inspect payload for component verification: %v\n", err); writeErr != nil {
+						return 1
+					}
+					return 1
+				}
+				if !payloadInfo.IsDir() && len(payloadRecord.Components) != 1 {
+					if _, err := fmt.Fprintln(stderr, "--payload must be a directory for a build with multiple verified payload components"); err != nil {
+						return 1
+					}
+					return 1
+				}
+				for _, component := range payloadRecord.Components {
+					componentPath := payloadPath
+					if payloadInfo.IsDir() {
+						componentPath = filepath.Join(payloadPath, filepath.FromSlash(component.Path))
+					}
+					componentDigest, err := sha256File(componentPath)
+					if err != nil {
+						if _, writeErr := fmt.Fprintf(stderr, "read payload component %q: %v\n", component.Path, err); writeErr != nil {
+							return 1
+						}
+						return 1
+					}
+					if "sha256:"+componentDigest != component.Digest {
+						if _, err := fmt.Fprintf(stderr, "payload component %q digest does not match the build provenance\n", component.Path); err != nil {
+							return 1
+						}
+						return 1
+					}
+					componentPolicy := signing.CertificateIdentity{
+						Identity: component.RequiredIdentity, IdentityRegexp: component.RequiredIdentityRegexp,
+						OIDCIssuer: component.RequiredOIDCIssuer, OIDCIssuerRegexp: component.RequiredOIDCIssuerRegexp,
+					}
+					if componentPolicy.Identity == "" && componentPolicy.IdentityRegexp == "" {
+						componentPolicy = payloadPolicy
+					}
+					if payloadIdentity != "" || payloadIdentityRegexp != "" || payloadIssuer != "" || payloadIssuerRegexp != "" {
+						componentPolicy = suppliedPolicy
+					}
+					payloadBundlePath := filepath.Join(dir, filepath.FromSlash(component.Bundle))
+					payloadArgs, err := signing.BuildVerifyArgs(componentPath, payloadBundlePath, componentPolicy, payloadInstance)
+					if err != nil {
+						if _, writeErr := fmt.Fprintf(stderr, "configure payload component verification for %q: %v\n", component.Path, err); writeErr != nil {
+							return 1
+						}
+						return 1
+					}
+					if code := runCosign(ctx, cosignPath, cacheDir, payloadInstance, payloadArgs, stdout, stderr); code != 0 {
+						return code
+					}
+				}
+			} else {
+				payloadBundlePath := filepath.Join(dir, payloadRecord.Bundle)
+				payloadArgs, err := signing.BuildVerifyArgs(payloadPath, payloadBundlePath, payloadPolicy, payloadInstance)
+				if err != nil {
+					if _, writeErr := fmt.Fprintf(stderr, "configure payload verification: %v\n", err); writeErr != nil {
+						return 1
+					}
+					return 1
+				}
+				if code := runCosign(ctx, cosignPath, cacheDir, payloadInstance, payloadArgs, stdout, stderr); code != 0 {
+					return code
+				}
+			}
+			if _, err := fmt.Fprintln(stdout, "Verified payload signature and digest"); err != nil {
 				return 1
 			}
-			if code := runCosign(ctx, cosignPath, toolsDir, instance, payloadArgs, stdout, stderr); code != 0 {
-				return code
-			}
-			fmt.Fprintln(stdout, "Verified payload signature and digest")
 		}
 	}
-	fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Verified %s with cosign%s", dir, instanceSuffix(instance))))
-	if runtimeOptions.Evidence != "" {
-		return verifyRuntime(ctx, dir, runtimeOptions, appraisal, nonce, stdout, stderr)
+	buildFacts, err := collectBuildFacts(dir, cacheDir, instance, payloadInstance, payloadRecord, payloadPath != "", hasSHA384)
+	if err != nil {
+		if _, writeErr := fmt.Fprintf(stderr, "read verified build facts: %v\n", err); writeErr != nil {
+			return 1
+		}
+		return 1
+	}
+	if err := writeBuildFacts(stdout, buildFacts); err != nil {
+		return 1
+	}
+	if _, err := fmt.Fprintln(stdout, ui.New(stdout).Success(fmt.Sprintf("Verified %s with cosign%s", dir, instanceSuffix(instance)))); err != nil {
+		return 1
+	}
+	if resultPath != "" {
+		verdict := signing.NewBuildVerdict(filepath.Base(dir), buildFacts)
+		if err := verdict.Write(resultPath); err != nil {
+			if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+				return 1
+			}
+			return 1
+		}
+		if _, err := fmt.Fprintf(stdout, "build: %s\n", verdict.Result); err != nil {
+			return 1
+		}
 	}
 	return 0
 }
 
-func verifyPayload(ctx context.Context, flags commandFlags, target pipeline.Target, options pipeline.BuildOptions, instance signing.Instance, stdout, stderr io.Writer) (*provenance.PayloadVerification, int) {
+func collectBuildFacts(dir, cacheDir string, instance, payloadInstance signing.Instance, payloadRecord *provenance.PayloadVerification, includePayload, includeSHA384 bool) (signing.BuildFacts, error) {
+	facts := signing.BuildFacts{ChecksumLists: []signing.ChecksumListFacts{}, Bundles: []signing.VerifiedBundleFacts{}}
+	for _, item := range []struct {
+		name, algorithm string
+		include         bool
+	}{
+		{name: signing.SHA256SumsFilename, algorithm: "SHA-256", include: true},
+		{name: signing.SHA384SumsFilename, algorithm: "SHA-384", include: includeSHA384},
+	} {
+		if !item.include {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, item.name))
+		if err != nil {
+			return signing.BuildFacts{}, fmt.Errorf("read %s: %w", item.name, err)
+		}
+		entries := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if strings.TrimSpace(line) != "" {
+				entries++
+			}
+		}
+		facts.ChecksumLists = append(facts.ChecksumLists, signing.ChecksumListFacts{Name: item.name, Algorithm: item.algorithm, Entries: entries})
+	}
+	addBundle := func(name string, selected signing.Instance) {
+		bundlePath := filepath.Join(dir, name)
+		bundleFacts, err := signing.InspectBundle(bundlePath)
+		if err != nil {
+			bundleFacts = signing.BundleFacts{Bundle: name, ContentKind: "unknown", Format: signing.BundleFormatNotReadable, LogIDs: []string{}, Notices: []string{err.Error()}}
+		}
+		verified := signing.VerifiedBundleFacts{Status: signing.StatusPass, Bundle: bundleFacts}
+		rootPath := selected.TrustedRoot
+		if rootPath == "" {
+			rootPath = signing.FindTrustedRootFor(selected.CacheDir(cacheDir), bundleFacts.LogIDs)
+		}
+		if rootPath == "" {
+			verified.Bundle.Notices = append(verified.Bundle.Notices, "trusted-root public-key algorithms were not determined from a readable cached root")
+		} else {
+			rootFacts, rootErr := signing.InspectTrustedRoot(rootPath, bundleFacts.LogIDs)
+			if rootErr != nil {
+				verified.Bundle.Notices = append(verified.Bundle.Notices, "trusted-root public-key algorithms were not determined: "+rootErr.Error())
+			} else {
+				verified.TrustedRoot = &rootFacts
+			}
+		}
+		facts.Bundles = append(facts.Bundles, verified)
+	}
+	addBundle(signing.BundleFilename, instance)
+	addBundle(provenance.BundleFilename, instance)
+	if includeSHA384 {
+		addBundle(signing.SHA384BundleFilename, instance)
+	}
+	if includePayload && payloadRecord != nil {
+		addBundle(payloadRecord.Bundle, payloadInstance)
+	}
+	return facts, nil
+}
+
+func writeBuildFacts(w io.Writer, facts signing.BuildFacts) error {
+	for _, list := range facts.ChecksumLists {
+		if _, err := fmt.Fprintf(w, "checksum-list %s: %s, %d files verified\n", list.Name, list.Algorithm, list.Entries); err != nil {
+			return err
+		}
+	}
+	for _, item := range facts.Bundles {
+		bundle := item.Bundle
+		if _, err := fmt.Fprintf(w, "build bundle %s: %s; media-type=%q content=%s digest=%s transparency-entries=%d timestamps=%d format=%s\n", bundle.Bundle, item.Status, bundle.MediaType, bundle.ContentKind, emptyFact(bundle.DigestAlgorithm), bundle.TransparencyEntries, bundle.TimestampCount, bundle.Format); err != nil {
+			return err
+		}
+		if bundle.Certificate != nil {
+			if _, err := fmt.Fprintf(w, "build certificate %s: identity=%q public key %s %s; certificate signature %s\n", bundle.Bundle, bundle.Certificate.Identity, emptyFact(bundle.Certificate.PublicKeyAlgorithm), emptyFact(bundle.Certificate.PublicKeyDetails), emptyFact(bundle.Certificate.SignatureAlgorithm)); err != nil {
+				return err
+			}
+		}
+		if item.TrustedRoot != nil {
+			for _, key := range item.TrustedRoot.Keys {
+				if _, err := fmt.Fprintf(w, "trusted-root %s %s: public key %s %s; signature %s; matches-log=%t\n", key.Purpose, emptyFact(key.ID), emptyFact(key.PublicKeyAlgorithm), emptyFact(key.PublicKeyDetails), emptyFact(key.SignatureAlgorithm), key.MatchesLog); err != nil {
+					return err
+				}
+			}
+		}
+		for _, notice := range bundle.Notices {
+			if _, err := fmt.Fprintf(w, "bundle notice %s: %s\n", bundle.Bundle, notice); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkExperimentalPQC returns why an experimental post-quantum option of
+// cosign cannot be passed through, or an empty string when it can. The pinned
+// cosign release does not have these options.
+func checkExperimentalPQC(name string, signs, allowUnpinnedCosign, signingAlgorithmSet bool) string {
+	if !signs {
+		return name + " requires --sign"
+	}
+	if !allowUnpinnedCosign {
+		return name + " requires --cosign PATH with --allow-unpinned-cosign: the pinned cosign release has no post-quantum support"
+	}
+	if signingAlgorithmSet {
+		return name + " cannot be combined with --signing-algorithm"
+	}
+	return ""
+}
+
+// pqcArgs adds an experimental post-quantum option to cosign arguments when
+// the caller asked for it.
+func pqcArgs(args []string, enabled bool, flag string) []string {
+	if !enabled {
+		return args
+	}
+	return signing.WithCosignFlag(args, flag)
+}
+
+func warnExperimentalPQC(stderr io.Writer, flag string) error {
+	_, err := fmt.Fprintf(stderr, "Warning: %s is passed to cosign. Its post-quantum support and bundle format are experimental and may change; TEESTA reads only the media type, signed statement and log origin of such a bundle\n", flag)
+	return err
+}
+
+func emptyFact(value string) string {
+	if value == "" {
+		return "not-determined"
+	}
+	return value
+}
+
+func prepareSHA384ChecksumList(dir string) error {
+	if err := signing.WriteSHA384Checksums(dir); err != nil {
+		return err
+	}
+	return signing.AddFileToChecksums(dir, signing.SHA384SumsFilename)
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func verifyPayload(ctx context.Context, flags commandFlags, target pipeline.Target, options pipeline.BuildOptions, instance signing.Instance, cosignPath string, stdout, stderr io.Writer) (*provenance.PayloadVerification, int) {
 	kind := target.PayloadKind
 	if options.PayloadKindSet || options.PayloadKind != "" {
 		kind = options.PayloadKind
 	}
+	if kind == "dir" {
+		payload := options.Payload
+		if payload == "" {
+			payload = target.PayloadSource
+		}
+		if payload == "" {
+			if _, err := fmt.Fprintln(stderr, "--verify-payload requires --payload or a target with payload_source"); err != nil {
+				return nil, 1
+			}
+			return nil, 2
+		}
+		return verifyPayloadDirectory(ctx, flags, payload, instance, cosignPath, stdout, stderr)
+	}
 	if kind != "binary" {
-		fmt.Fprintf(stderr, "--verify-payload requires a binary payload, got %q\n", kind)
+		if _, writeErr := fmt.Fprintf(stderr, "--verify-payload requires a binary payload, got %q\n", kind); writeErr != nil {
+			return nil, 1
+		}
 		return nil, 2
 	}
 	payload := options.Payload
@@ -968,20 +1670,28 @@ func verifyPayload(ctx context.Context, flags commandFlags, target pipeline.Targ
 		payload = target.PayloadSource
 	}
 	if payload == "" {
-		fmt.Fprintln(stderr, "--verify-payload requires --payload or a target with payload_source")
+		if _, err := fmt.Fprintln(stderr, "--verify-payload requires --payload or a target with payload_source"); err != nil {
+			return nil, 1
+		}
 		return nil, 2
 	}
 	info, err := os.Stat(payload)
 	if err != nil {
-		fmt.Fprintf(stderr, "inspect binary payload %q: %v\n", payload, err)
+		if _, writeErr := fmt.Fprintf(stderr, "inspect binary payload %q: %v\n", payload, err); writeErr != nil {
+			return nil, 1
+		}
 		return nil, 2
 	}
 	if !info.Mode().IsRegular() {
-		fmt.Fprintln(stderr, "--verify-payload does not support directory payloads")
+		if _, err := fmt.Fprintln(stderr, "--verify-payload does not support directory payloads"); err != nil {
+			return nil, 1
+		}
 		return nil, 2
 	}
 	if info.Mode().Perm()&0111 == 0 {
-		fmt.Fprintf(stderr, "binary payload %q is not executable\n", payload)
+		if _, writeErr := fmt.Fprintf(stderr, "binary payload %q is not executable\n", payload); writeErr != nil {
+			return nil, 1
+		}
 		return nil, 2
 	}
 	bundle := flags.PayloadBundle
@@ -995,30 +1705,33 @@ func verifyPayload(ctx context.Context, flags commandFlags, target pipeline.Targ
 		OIDCIssuerRegexp: flags.OIDCIssuerRegexp,
 	}, instance)
 	if err != nil {
-		fmt.Fprintf(stderr, "--verify-payload requires a certificate identity and OIDC issuer: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "--verify-payload requires a certificate identity and OIDC issuer: %v\n", err); writeErr != nil {
+			return nil, 1
+		}
 		return nil, 2
 	}
-	cosignPath, err := selectCosign(ctx, flags.Cosign, flags.CosignVersion, flags.ToolsDir)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return nil, 1
-	}
-	if code := runCosign(ctx, cosignPath, flags.ToolsDir, instance, verifyArgs, stdout, stderr); code != 0 {
+	if code := runCosign(ctx, cosignPath, flags.CacheDir, instance, verifyArgs, stdout, stderr); code != 0 {
 		return nil, code
 	}
 	signerIdentity, signerIssuer, err := provenance.ReadBundleCertificateIdentity(bundle)
 	if err != nil {
-		fmt.Fprintf(stderr, "read verified payload signer: %v\n", err)
+		if _, writeErr := fmt.Fprintf(stderr, "read verified payload signer: %v\n", err); writeErr != nil {
+			return nil, 1
+		}
 		return nil, 1
 	}
 	payloadDigest, err := sha256File(payload)
 	if err != nil {
-		fmt.Fprintf(stderr, "hash verified payload %q: %v\n", payload, err)
+		if _, writeErr := fmt.Fprintf(stderr, "hash verified payload %q: %v\n", payload, err); writeErr != nil {
+			return nil, 1
+		}
 		return nil, 1
 	}
 	bundleDigest, err := sha256File(bundle)
 	if err != nil {
-		fmt.Fprintf(stderr, "hash verified payload bundle %q: %v\n", bundle, err)
+		if _, writeErr := fmt.Fprintf(stderr, "hash verified payload bundle %q: %v\n", bundle, err); writeErr != nil {
+			return nil, 1
+		}
 		return nil, 1
 	}
 	return &provenance.PayloadVerification{
@@ -1033,15 +1746,23 @@ func verifyPayload(ctx context.Context, flags commandFlags, target pipeline.Targ
 		RequiredOIDCIssuerRegexp: flags.OIDCIssuerRegexp,
 		SignerIdentity:           signerIdentity,
 		SignerOIDCIssuer:         signerIssuer,
+		Components: []provenance.PayloadComponentVerification{{
+			Path: payloadComponentPath(options.PayloadRef, payload), Digest: "sha256:" + payloadDigest,
+			BundleDigest: "sha256:" + bundleDigest, Bundle: provenance.PayloadBundle,
+			Instance:         instance.Name,
+			RequiredIdentity: flags.CertificateIdentity, RequiredIdentityRegexp: flags.CertificateIdentityRegexp,
+			RequiredOIDCIssuer: flags.OIDCIssuer, RequiredOIDCIssuerRegexp: flags.OIDCIssuerRegexp,
+			SignerIdentity: signerIdentity, SignerOIDCIssuer: signerIssuer, SourceBundle: bundle,
+		}},
 	}, 0
 }
 
-func snapshotPayload(source, toolsDir string) (string, func(), error) {
+func snapshotPayload(source, cacheDir string) (string, func(), error) {
 	sourceFile, err := os.Open(source)
 	if err != nil {
 		return "", nil, err
 	}
-	defer sourceFile.Close()
+	defer func() { _ = sourceFile.Close() }()
 	info, err := sourceFile.Stat()
 	if err != nil {
 		return "", nil, err
@@ -1052,7 +1773,7 @@ func snapshotPayload(source, toolsDir string) (string, func(), error) {
 	if info.Mode().Perm()&0111 == 0 {
 		return "", nil, fmt.Errorf("%q is not executable", source)
 	}
-	directory, err := filepath.Abs(toolsDir)
+	directory, err := filepath.Abs(cacheDir)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1095,14 +1816,89 @@ func registerSigstoreFlags(flagSet *flag.FlagSet, instance, trustedRoot, signing
 	}
 }
 
-func runCosign(ctx context.Context, cosignPath, toolsDir string, instance signing.Instance, args []string, stdout, stderr io.Writer) int {
-	env := cosignEnvironment(toolsDir, instance)
+func runArtifactSignVerify(ctx context.Context, command string, inputs []signing.Input, bundlePath, identityToken, signingAlgorithm string, identity signing.CertificateIdentity, instance signing.Instance, cacheDir, cosignPath string, experimentalPQC, experimentalPQCOnly bool, stdout, stderr io.Writer) int {
+	for _, input := range inputs {
+		selectedBundle := bundlePath
+		var args []string
+		if input.Kind == signing.InputFile {
+			if selectedBundle == "" {
+				selectedBundle = input.Value + signing.BlobBundleSuffix
+			}
+			if command == "sign" {
+				args = signing.BuildSignArgs(input.Value, selectedBundle, identityToken, signingAlgorithm, instance)
+				args = pqcArgs(args, experimentalPQC, signing.ExperimentalPQCFlag)
+			} else {
+				var err error
+				args, err = signing.BuildVerifyArgs(input.Value, selectedBundle, identity, instance)
+				if err != nil {
+					if _, writeErr := fmt.Fprintf(stderr, "configure file verification: %v\n", err); writeErr != nil {
+						return 1
+					}
+					return 2
+				}
+				if experimentalPQCOnly {
+					args = signing.ForExperimentalPQCOnly(args)
+				}
+			}
+		} else {
+			if command == "sign" {
+				args = signing.BuildSignImageArgs(input.Value, selectedBundle, identityToken, instance)
+				args = pqcArgs(args, experimentalPQC, signing.ExperimentalPQCFlag)
+			} else {
+				var err error
+				args, err = signing.BuildVerifyImageArgs(input.Value, identity, instance)
+				if err != nil {
+					if _, writeErr := fmt.Fprintf(stderr, "configure image verification: %v\n", err); writeErr != nil {
+						return 1
+					}
+					return 2
+				}
+				if experimentalPQCOnly {
+					args = signing.ForExperimentalPQCOnly(args)
+				}
+			}
+		}
+		if code := runCosign(ctx, cosignPath, cacheDir, instance, args, stdout, stderr); code != 0 {
+			return code
+		}
+		action := "Verified"
+		if command == "sign" {
+			action = "Signed"
+		}
+		subjectKind := "file"
+		if input.Kind == signing.InputImage {
+			subjectKind = "image"
+		}
+		message := fmt.Sprintf("%s %s %s", action, subjectKind, input.Value)
+		if command == "sign" && selectedBundle != "" {
+			message += " -> " + selectedBundle
+		}
+		if _, err := fmt.Fprintln(stdout, ui.New(stdout).Success(message+instanceSuffix(instance))); err != nil {
+			return 1
+		}
+	}
+	return 0
+}
+
+func runCosign(ctx context.Context, cosignPath, cacheDir string, instance signing.Instance, args []string, stdout, stderr io.Writer) int {
+	// cosign makes the directory of its trust data, not the one above it.
+	if err := workdir.Create(cacheDir); err != nil {
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
+		return 1
+	}
+	env := cosignEnvironment(cacheDir, instance)
 	if !instance.IsProduction() {
-		fmt.Fprintf(stdout, "Using %s, not production\n", instance.Description())
+		if _, err := fmt.Fprintf(stdout, "Using %s, not production\n", instance.Description()); err != nil {
+			return 1
+		}
 	}
 	if initArgs := instance.InitializeArgs(); initArgs != nil {
 		if code := execute(ctx, cosignPath, initArgs, env, stdout, stderr); code != 0 {
-			fmt.Fprintf(stderr, "initialize trust data of %s: cosign exited with %d\n", instance.Description(), code)
+			if _, err := fmt.Fprintf(stderr, "initialize trust data of %s: cosign exited with %d\n", instance.Description(), code); err != nil {
+				return 1
+			}
 			return code
 		}
 	}
@@ -1138,7 +1934,7 @@ func resolveArtifactOutputDir(output, targetOrDir string) (string, error) {
 }
 
 func removeStaleBuildFiles(outputDir string) error {
-	for _, name := range []string{signing.BundleFilename, provenance.StatementFilename, provenance.BundleFilename, provenance.PayloadBundle} {
+	for _, name := range []string{signing.BundleFilename, signing.SHA384SumsFilename, signing.SHA384BundleFilename, provenance.StatementFilename, provenance.BundleFilename, provenance.PayloadBundle} {
 		if err := removeFileIfExists(filepath.Join(outputDir, name)); err != nil {
 			return err
 		}
@@ -1154,12 +1950,12 @@ func removeFileIfExists(path string) error {
 	return nil
 }
 
-func copyFileAtomically(source, destination string) error {
+func copyFileAtomically(source, destination string, mode os.FileMode) error {
 	sourceFile, err := os.Open(source)
 	if err != nil {
 		return err
 	}
-	defer sourceFile.Close()
+	defer func() { _ = sourceFile.Close() }()
 	info, err := sourceFile.Stat()
 	if err != nil {
 		return err
@@ -1167,12 +1963,12 @@ func copyFileAtomically(source, destination string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%q is not a regular file", source)
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(destination), ".payload-bundle-*")
+	temporary, err := os.CreateTemp(filepath.Dir(destination), "."+filepath.Base(destination)+"-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temporary.Name())
-	if err := temporary.Chmod(0644); err != nil {
+	defer func() { _ = os.Remove(temporary.Name()) }()
+	if err := temporary.Chmod(mode); err != nil {
 		_ = temporary.Close()
 		return err
 	}
@@ -1195,7 +1991,7 @@ func sha256File(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		return "", err
@@ -1210,80 +2006,70 @@ func pipelineAbsolutePath(pipelineRoot, path string) string {
 	return filepath.Join(pipelineRoot, filepath.FromSlash(path))
 }
 
+// lookPath finds an installed tool. Tests replace it, so that they do not
+// depend on the tools of the machine they run on.
+var lookPath = exec.LookPath
+
+// selectPacker returns the Packer that a command runs: the executable of
+// --packer, or else the packer of the PATH. TEESTA downloads no Packer.
 func selectPacker(ctx context.Context, flags commandFlags) (string, error) {
-	if flags.Packer == "" {
-		return ciutil.EnsurePacker(ctx, ciutil.PackerConfig{
-			Version:     flags.PackerVersion,
-			ToolsDir:    flags.ToolsDir,
-			ReleasesURL: os.Getenv("PACKER_RELEASES_URL"),
-			SHA256:      os.Getenv("PACKER_SHA256"),
-		})
-	}
-	return checkPackerExecutable(ctx, flags.Packer)
+	found, err := hosttools.FindPacker(ctx, lookPath, flags.Packer)
+	return found.Path, err
 }
 
-func checkPackerExecutable(ctx context.Context, name string) (string, error) {
-	path, err := exec.LookPath(name)
-	if err != nil {
-		return "", fmt.Errorf("Packer executable %q is unavailable: %w", name, err)
-	}
-	output, err := exec.CommandContext(ctx, path, "version").CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("run Packer version command: %s", strings.TrimSpace(string(output)))
-	}
-	if !strings.HasPrefix(strings.TrimSpace(string(output)), "Packer v") {
-		return "", fmt.Errorf("unexpected Packer version output: %s", strings.TrimSpace(string(output)))
-	}
-	return path, nil
-}
-
-func imageCommandPreflight(ctx context.Context, command string, flags commandFlags) error {
-	requirements := []ciutil.Requirement{ciutil.DockerRequirement()}
-	if flags.Packer != "" {
-		requirements = append(requirements, ciutil.Requirement{
+// imageCommandPreflight reports every prerequisite of a build that is missing,
+// in one pass and before any work.
+func imageCommandPreflight(ctx context.Context, flags commandFlags, verifiesBuilder bool) error {
+	requirements := []hosttools.Requirement{
+		hosttools.DockerRequirement(),
+		{
 			Name: "Packer",
 			Check: func(ctx context.Context) error {
-				_, err := checkPackerExecutable(ctx, flags.Packer)
+				_, err := selectPacker(ctx, flags)
 				return err
 			},
-			Fix: "install Packer or omit --packer to use the pinned download",
-		})
+		},
 	}
-	if command == "build" && (flags.Sign || flags.VerifyPayload) && flags.Cosign != "" {
-		requirements = append(requirements, ciutil.Requirement{
-			Name: "cosign",
-			Check: func(ctx context.Context) error {
-				return ciutil.CheckCosignExecutable(ctx, flags.Cosign, flags.CosignVersion)
-			},
-			Fix: "install the matching cosign version or omit --cosign to use the pinned download",
-		})
+	// cosign signs the output, verifies a payload, and verifies the builder
+	// image that a release of the CLI pulls.
+	if flags.Sign || flags.VerifyPayload || verifiesBuilder {
+		requirements = append(requirements, cosignRequirement(flags.Cosign, flags.AllowUnpinnedCosign))
 	}
-	return ciutil.CheckRequirements(ctx, requirements...)
+	return hosttools.CheckRequirements(ctx, requirements...)
 }
 
-func selectCosign(ctx context.Context, path, version, toolsDir string) (string, error) {
-	if path == "" {
-		return ciutil.EnsureCosign(ctx, ciutil.CosignConfig{
-			Version:     version,
-			ToolsDir:    toolsDir,
-			ReleasesURL: os.Getenv("COSIGN_RELEASES_URL"),
-			SHA256:      os.Getenv("COSIGN_SHA256"),
-		})
+func cosignRequirement(name string, allowUnpinned bool) hosttools.Requirement {
+	return hosttools.Requirement{
+		Name: "cosign",
+		Check: func(ctx context.Context) error {
+			_, _, err := selectCosign(ctx, name, allowUnpinned)
+			return err
+		},
 	}
-	resolved, err := exec.LookPath(path)
-	if err != nil {
-		return "", fmt.Errorf("cosign executable %q is unavailable: %w", path, err)
-	}
-	if err := ciutil.CheckCosignExecutable(ctx, resolved, version); err != nil {
-		return "", fmt.Errorf("validate cosign executable %q: %w", resolved, err)
-	}
-	return resolved, nil
 }
 
-func packerEnvironment(toolsDir string) []string {
+// selectCosign returns the cosign that a command runs and its version: the
+// executable of --cosign, or else the cosign of the PATH. It has to be a
+// release with the supported major version; --allow-unpinned-cosign accepts
+// any cosign that --cosign names. TEESTA downloads no cosign.
+func selectCosign(ctx context.Context, name string, allowUnpinned bool) (string, string, error) {
+	if allowUnpinned && name == "" {
+		return "", "", fmt.Errorf("--allow-unpinned-cosign requires --cosign PATH")
+	}
+	found, err := hosttools.FindCosign(ctx, lookPath, name, allowUnpinned)
+	return found.Path, found.Version, err
+}
+
+func packerEnvironment(cacheDir string) []string {
+	// Packer mounts a directory below its configuration directory into the
+	// build container, and Docker takes a relative path as the name of a
+	// volume.
+	if absolute, err := filepath.Abs(cacheDir); err == nil {
+		cacheDir = absolute
+	}
 	values := map[string]string{
-		"PACKER_CONFIG_DIR":  filepath.Join(toolsDir, "packer.d"),
-		"PACKER_PLUGIN_PATH": filepath.Join(toolsDir, "packer.d", "plugins"),
+		"PACKER_CONFIG_DIR":  filepath.Join(cacheDir, "packer.d"),
+		"PACKER_PLUGIN_PATH": filepath.Join(cacheDir, "packer.d", "plugins"),
 		"CHECKPOINT_DISABLE": "1",
 	}
 	result := make([]string, 0, len(os.Environ())+len(values))
@@ -1300,8 +2086,8 @@ func packerEnvironment(toolsDir string) []string {
 	return result
 }
 
-func cosignEnvironment(toolsDir string, instance signing.Instance) []string {
-	values := map[string]string{"TUF_ROOT": instance.CacheDir(toolsDir)}
+func cosignEnvironment(cacheDir string, instance signing.Instance) []string {
+	values := map[string]string{"TUF_ROOT": instance.CacheDir(cacheDir)}
 	result := make([]string, 0, len(os.Environ())+len(values))
 	for _, item := range os.Environ() {
 		key, _, ok := strings.Cut(item, "=")
@@ -1328,40 +2114,22 @@ func execute(ctx context.Context, executable string, args, env []string, stdout,
 		if exitError, ok := err.(*exec.ExitError); ok {
 			return exitError.ExitCode()
 		}
-		fmt.Fprintln(stderr, err)
+		if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
+			return 1
+		}
 		return 1
 	}
 	return 0
 }
 
-func printUsage(w io.Writer) {
-	printBanner(w)
-	fmt.Fprint(w, usageText(w))
+func printUsage(w io.Writer) error {
+	if err := printBanner(w); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, usageText(w))
+	return err
 }
 
 func usageText(output io.Writer) string {
-	styles := ui.New(output)
-	w := &strings.Builder{}
-	fmt.Fprintf(w, "%s %s\n", styles.Heading("Usage:"), styles.Command("teesta")+" <list|eject|builder|build|sign|verify|attest|emulate|launch|version> [arguments] [options]")
-	fmt.Fprintf(w, "  %s                                      list available targets\n", styles.Command("list"))
-	fmt.Fprintf(w, "  %s [DIR]                               export the embedded pipeline for customization\n", styles.Command("eject"))
-	fmt.Fprintf(w, "  %s <target> | %s --family F     build a family builder image\n", styles.Command("builder"), styles.Command("builder"))
-	fmt.Fprintf(w, "  %s <target> [build options]            build an image and provenance; --sign signs and attests\n", styles.Command("build"))
-	fmt.Fprintf(w, "  %s <target|dir>                         sign SHA256SUMS and attest build provenance\n", styles.Command("sign"))
-	fmt.Fprintf(w, "  %s <target|dir> [identity options]    verify signatures, provenance and output digests\n", styles.Command("verify"))
-	fmt.Fprintf(w, "  %s <evidence|request|inspect>         collect, request or appraise TEE evidence\n", styles.Command("attest"))
-	fmt.Fprintf(w, "  %s <target|dir>                      boot an image outside a TEE with a test-only signer\n", styles.Command("emulate"))
-	fmt.Fprintf(w, "  %s <target|dir>                       boot an image in the TEE of this host\n", styles.Command("launch"))
-	fmt.Fprintf(w, "  %s                                   print the TEESTA version and platform\n", styles.Command("version"))
-	fmt.Fprintln(w, "Options: --pipeline-dir DIR --tools-dir DIR --packer-version VERSION --packer PATH --cosign-version VERSION --cosign PATH")
-	fmt.Fprintln(w, "Build options: --payload PATH --payload-kind KIND --guest-tool PATH --service NAME --setting KEY=VALUE --mount KEY=PATH --extension DIR --cache-volume NAME --cache-path PATH --output DIR --builder-image IMAGE --privileged --device PATH --feature KEY=VALUE --verify-payload --payload-bundle FILE --sign --identity-token TOKEN")
-	fmt.Fprintln(w, "Pipeline options: --pipeline-dir DIR --extension DIR (repeatable)")
-	fmt.Fprintln(w, "Signing options: --output DIR --tools-dir DIR --cosign PATH --cosign-version VERSION --identity-token TOKEN")
-	fmt.Fprintln(w, "Verify options: --output DIR --tools-dir DIR --cosign PATH --certificate-identity VALUE|--certificate-identity-regexp REGEX --certificate-oidc-issuer VALUE|--certificate-oidc-issuer-regexp REGEX")
-	fmt.Fprintln(w, "Payload verification: --payload FILE --payload-certificate-identity VALUE|--payload-certificate-identity-regexp REGEX --payload-certificate-oidc-issuer VALUE|--payload-certificate-oidc-issuer-regexp REGEX")
-	fmt.Fprintln(w, "Runtime verification (verify): --evidence FILE --service NAME --nonce HEX --key-hash HEX --emulation-root FILE|--allow-unsigned --reference NAME=HEX --collateral DIR --min-tcb HEX --result FILE")
-	fmt.Fprintln(w, "Guest options (emulate, launch): --output DIR --tools-dir DIR --nonce HEX --key-hash HEX --user-data FILE --evidence-out FILE --memory MIB --timeout DURATION --qemu PATH")
-	fmt.Fprintln(w, "Host options (launch): --cbitpos N --reduced-phys-bits N --quote-generation unix:PATH|vsock:CID:PORT")
-	fmt.Fprintln(w, "Sigstore options (build --sign, build --verify-payload, sign, verify): --sigstore-instance production|staging (or "+signing.InstanceEnvVar+") --trusted-root FILE --signing-config FILE")
-	return w.String()
+	return renderHelp(newRootCommand(output, output, &cliRuntime{}), output)
 }

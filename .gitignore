@@ -1,10 +1,12 @@
+.junie
 .packer.d/
 .packer-plugin-cache/
 .tools/
+.teesta/
 output/
+/dist/
 /teesta
 *.log
 *.tmp
 .idea/
-tests/hardware/results/
 __pycache__/

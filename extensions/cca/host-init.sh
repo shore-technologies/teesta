@@ -38,25 +38,12 @@ dmesg | grep -E 'RMI|RMM|kvm' | sed 's/^/cca-host: /'
 	echo "cca-host: tap0 up"
 ) &
 
-# A request disk that the launcher attached to this host goes on to the
-# realm read-only; the guest tool of the realm answers it on the console.
-request=
-for disk in /dev/vd?; do
-	[ -b "$disk" ] || continue
-	if [ "$(head -c 16 "$disk" 2>/dev/null)" = "TEESTA-REQUEST-1" ]; then
-		request=$disk
-		break
-	fi
-done
-
-echo "cca-host: launching the realm (${mem} MiB, ${cpus} vCPU${request:+, request disk ${request}})"
+echo "cca-host: launching the realm (${mem} MiB, ${cpus} vCPU)"
 date +%s >/tmp/realm-start
-# shellcheck disable=SC2086 # the disk option is absent without a request disk
 lkvm run --realm -c "$cpus" -m "$mem" \
 	-k /realm/Image -i /realm/initrd.cpio.gz \
 	--console virtio --virtio-transport pci --irqchip=gicv3-its \
 	-n mode=tap,tapif=tap0,host_ip=10.10.0.1,guest_mac=7e:fe:c6:75:5e:56 \
-	${request:+--disk "${request},ro"} \
 	-p "$(cat /realm/cmdline)"
 echo "cca-host: realm exited with $? after $(($(date +%s) - $(cat /tmp/realm-start))) s"
 sync

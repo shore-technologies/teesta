@@ -42,7 +42,7 @@ func Eject(source fs.FS, destination string) error {
 	if err != nil {
 		return fmt.Errorf("create temporary eject directory: %w", err)
 	}
-	defer os.RemoveAll(temporary)
+	defer func() { _ = os.RemoveAll(temporary) }()
 	if err := writePipelineFiles(source, temporary); err != nil {
 		return fmt.Errorf("write pipeline files: %w", err)
 	}

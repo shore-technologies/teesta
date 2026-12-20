@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -33,8 +34,23 @@ const (
 )
 
 type PayloadVerification struct {
-	Verified                 bool   `json:"verified"`
-	PayloadDigest            string `json:"payloadDigest"`
+	Verified                 bool                           `json:"verified"`
+	PayloadDigest            string                         `json:"payloadDigest"`
+	BundleDigest             string                         `json:"bundleDigest"`
+	Bundle                   string                         `json:"bundle"`
+	Instance                 string                         `json:"instance"`
+	RequiredIdentity         string                         `json:"requiredIdentity,omitempty"`
+	RequiredIdentityRegexp   string                         `json:"requiredIdentityRegexp,omitempty"`
+	RequiredOIDCIssuer       string                         `json:"requiredOIDCIssuer,omitempty"`
+	RequiredOIDCIssuerRegexp string                         `json:"requiredOIDCIssuerRegexp,omitempty"`
+	SignerIdentity           string                         `json:"signerIdentity"`
+	SignerOIDCIssuer         string                         `json:"signerOIDCIssuer"`
+	Components               []PayloadComponentVerification `json:"components,omitempty"`
+}
+
+type PayloadComponentVerification struct {
+	Path                     string `json:"path"`
+	Digest                   string `json:"digest"`
 	BundleDigest             string `json:"bundleDigest"`
 	Bundle                   string `json:"bundle"`
 	Instance                 string `json:"instance"`
@@ -44,6 +60,7 @@ type PayloadVerification struct {
 	RequiredOIDCIssuerRegexp string `json:"requiredOIDCIssuerRegexp,omitempty"`
 	SignerIdentity           string `json:"signerIdentity"`
 	SignerOIDCIssuer         string `json:"signerOIDCIssuer"`
+	SourceBundle             string `json:"-"`
 }
 
 type Options struct {
@@ -106,7 +123,7 @@ type Resource struct {
 
 type manifest struct {
 	Target    string            `json:"target"`
-	Family    string            `json:"family"`
+	Pipeline  string            `json:"pipeline,omitempty"`
 	Payload   payload           `json:"payload"`
 	Inputs    []input           `json:"inputs"`
 	Tools     map[string]string `json:"tools"`
@@ -133,7 +150,7 @@ type artifact struct {
 
 type measurements struct {
 	Target       string         `json:"target"`
-	Family       string         `json:"family"`
+	Pipeline     string         `json:"pipeline,omitempty"`
 	Measurements map[string]any `json:"measurements"`
 }
 
@@ -149,8 +166,8 @@ func Create(dir string, options Options) (Statement, error) {
 	if err := json.Unmarshal(manifestData, &build); err != nil {
 		return Statement{}, fmt.Errorf("parse manifest.json: %w", err)
 	}
-	if build.Target == "" || build.Family == "" || build.Payload.Kind == "" {
-		return Statement{}, fmt.Errorf("manifest.json is missing target, family or payload data")
+	if build.Target == "" || build.Payload.Kind == "" {
+		return Statement{}, fmt.Errorf("manifest.json is missing target or payload data")
 	}
 	measurementData, err := os.ReadFile(filepath.Join(dir, "measurements.json"))
 	if err != nil {
@@ -160,7 +177,7 @@ func Create(dir string, options Options) (Statement, error) {
 	if err := json.Unmarshal(measurementData, &expected); err != nil {
 		return Statement{}, fmt.Errorf("parse measurements.json: %w", err)
 	}
-	if expected.Target != build.Target || expected.Family != build.Family || expected.Measurements == nil {
+	if expected.Target != build.Target || expected.Pipeline != build.Pipeline || expected.Measurements == nil {
 		return Statement{}, fmt.Errorf("measurements.json does not match manifest.json")
 	}
 	subjects, err := readSubjects(filepath.Join(dir, "SHA256SUMS"))
@@ -223,19 +240,22 @@ func Create(dir string, options Options) (Statement, error) {
 	if options.Payload != nil {
 		annotations["payloadVerification"] = options.Payload
 	}
+	externalParameters := map[string]any{
+		"target":      build.Target,
+		"payloadKind": build.Payload.Kind,
+		"settings":    map[string]any{"names": settingNames, "sha256": settingsDigest},
+	}
+	if build.Pipeline != "" {
+		externalParameters["pipeline"] = build.Pipeline
+	}
 	statement := Statement{
 		Type:          StatementType,
 		Subject:       subjects,
 		PredicateType: PredicateType,
 		Predicate: ProvenancePredicate{
 			BuildDefinition: BuildDefinition{
-				BuildType: BuildType,
-				ExternalParameters: map[string]any{
-					"target":      build.Target,
-					"family":      build.Family,
-					"payloadKind": build.Payload.Kind,
-					"settings":    map[string]any{"names": settingNames, "sha256": settingsDigest},
-				},
+				BuildType:            BuildType,
+				ExternalParameters:   externalParameters,
 				ResolvedDependencies: dependencies,
 			},
 			RunDetails: RunDetails{
@@ -292,7 +312,7 @@ func ReadBundleStatement(path string) (Statement, error) {
 	if err != nil {
 		return Statement{}, fmt.Errorf("open provenance bundle: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(io.LimitReader(file, 16<<20+1))
 	if err != nil {
 		return Statement{}, fmt.Errorf("read provenance bundle: %w", err)
@@ -301,16 +321,26 @@ func ReadBundleStatement(path string) (Statement, error) {
 		return Statement{}, fmt.Errorf("provenance bundle exceeds 16 MiB")
 	}
 	var bundle struct {
+		MediaType    string `json:"mediaType"`
 		DSSEEnvelope struct {
 			PayloadType string `json:"payloadType"`
 			Payload     string `json:"payload"`
 		} `json:"dsseEnvelope"`
+		// Payload is where the experimental v2 bundle of cosign's post-quantum
+		// signing carries the statement; it has no DSSE envelope.
+		Payload struct {
+			PayloadType string `json:"payloadType"`
+			Payload     string `json:"payload"`
+		} `json:"payload"`
 	}
 	if err := json.Unmarshal(data, &bundle); err != nil {
 		return Statement{}, fmt.Errorf("parse provenance bundle: %w", err)
 	}
+	if bundle.MediaType == signing.BundleV2MediaType && bundle.DSSEEnvelope.Payload == "" {
+		bundle.DSSEEnvelope.PayloadType, bundle.DSSEEnvelope.Payload = bundle.Payload.PayloadType, bundle.Payload.Payload
+	}
 	if bundle.DSSEEnvelope.PayloadType != "application/vnd.in-toto+json" || bundle.DSSEEnvelope.Payload == "" {
-		return Statement{}, fmt.Errorf("provenance bundle has no DSSE payload")
+		return Statement{}, fmt.Errorf("provenance bundle media type %q has no DSSE payload in a format this version can read", bundle.MediaType)
 	}
 	payload, err := base64.StdEncoding.DecodeString(bundle.DSSEEnvelope.Payload)
 	if err != nil {
@@ -328,7 +358,7 @@ func ReadBundleCertificateIdentity(path string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("open cosign bundle: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(io.LimitReader(file, 16<<20+1))
 	if err != nil {
 		return "", "", fmt.Errorf("read cosign bundle: %w", err)
@@ -337,6 +367,7 @@ func ReadBundleCertificateIdentity(path string) (string, string, error) {
 		return "", "", fmt.Errorf("cosign bundle exceeds 16 MiB")
 	}
 	var bundle struct {
+		MediaType            string `json:"mediaType"`
 		VerificationMaterial struct {
 			Certificate struct {
 				RawBytes string `json:"rawBytes"`
@@ -356,7 +387,7 @@ func ReadBundleCertificateIdentity(path string) (string, string, error) {
 		encoded = bundle.VerificationMaterial.X509CertificateChain.Certificates[0].RawBytes
 	}
 	if encoded == "" {
-		return "", "", fmt.Errorf("cosign bundle has no signing certificate")
+		return "", "", fmt.Errorf("cosign bundle media type %q has no readable signing certificate; this version cannot read its identity format", bundle.MediaType)
 	}
 	der, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
@@ -427,8 +458,15 @@ func Validate(dir string, statement, signed Statement) (*PayloadVerification, er
 		return nil, err
 	}
 	external := statement.Predicate.BuildDefinition.ExternalParameters
-	if external["target"] != build.Target || external["family"] != build.Family || external["payloadKind"] != build.Payload.Kind {
+	if external["target"] != build.Target || external["payloadKind"] != build.Payload.Kind {
 		return nil, fmt.Errorf("provenance parameters do not match manifest.json")
+	}
+	if build.Pipeline == "" {
+		if _, present := external["pipeline"]; present {
+			return nil, fmt.Errorf("provenance pipeline does not match manifest.json")
+		}
+	} else if external["pipeline"] != build.Pipeline {
+		return nil, fmt.Errorf("provenance pipeline does not match manifest.json")
 	}
 	if err := validateSettingsParameter(external["settings"]); err != nil {
 		return nil, err
@@ -491,7 +529,7 @@ func Validate(dir string, statement, signed Statement) (*PayloadVerification, er
 }
 
 func validatePayloadVerification(dir string, build manifest, subjects []Subject, verification PayloadVerification) error {
-	if !verification.Verified || verification.Bundle != PayloadBundle || verification.Instance == "" {
+	if !verification.Verified || verification.Instance == "" {
 		return fmt.Errorf("provenance payload verification record is incomplete")
 	}
 	inputDigest := ""
@@ -503,6 +541,12 @@ func validatePayloadVerification(dir string, build manifest, subjects []Subject,
 	}
 	if inputDigest == "" || inputDigest != verification.PayloadDigest {
 		return fmt.Errorf("provenance payload digest does not match the payload input in manifest.json")
+	}
+	if len(verification.Components) > 0 {
+		return validatePayloadComponents(dir, subjects, verification)
+	}
+	if verification.Bundle != PayloadBundle {
+		return fmt.Errorf("provenance payload verification record is incomplete")
 	}
 	path := filepath.Join(dir, verification.Bundle)
 	bundleDigest, err := fileSHA256(path)
@@ -525,6 +569,64 @@ func validatePayloadVerification(dir string, build manifest, subjects []Subject,
 		}
 	}
 	return fmt.Errorf("verified payload bundle is not covered by SHA256SUMS")
+}
+
+func validatePayloadComponents(dir string, subjects []Subject, verification PayloadVerification) error {
+	seenPaths := make(map[string]struct{}, len(verification.Components))
+	seenBundles := make(map[string]struct{}, len(verification.Components))
+	subjectByName := make(map[string]string, len(subjects))
+	for _, subject := range subjects {
+		subjectByName[subject.Name] = subject.Digest["sha256"]
+	}
+	for _, component := range verification.Components {
+		if !safeRelativePath(component.Path) || !safeRelativePath(component.Bundle) || component.Instance != verification.Instance {
+			return fmt.Errorf("provenance payload component has an invalid path or Sigstore instance")
+		}
+		if _, duplicate := seenPaths[component.Path]; duplicate {
+			return fmt.Errorf("provenance contains duplicate payload component %q", component.Path)
+		}
+		seenPaths[component.Path] = struct{}{}
+		if _, duplicate := seenBundles[component.Bundle]; duplicate {
+			return fmt.Errorf("provenance contains duplicate payload bundle %q", component.Bundle)
+		}
+		seenBundles[component.Bundle] = struct{}{}
+		if _, _, err := splitDigest(component.Digest); err != nil {
+			return fmt.Errorf("payload component %q: %w", component.Path, err)
+		}
+		if _, _, err := splitDigest(component.BundleDigest); err != nil {
+			return fmt.Errorf("payload component bundle %q: %w", component.Bundle, err)
+		}
+		if component.SignerIdentity == "" || component.SignerOIDCIssuer == "" {
+			return fmt.Errorf("provenance payload component %q has no signer identity or issuer", component.Path)
+		}
+		bundlePath := filepath.Join(dir, filepath.FromSlash(component.Bundle))
+		bundleDigest, err := fileSHA256(bundlePath)
+		if err != nil {
+			return fmt.Errorf("read verified payload bundle %q: %w", component.Bundle, err)
+		}
+		if component.BundleDigest != "sha256:"+bundleDigest {
+			return fmt.Errorf("provenance payload bundle digest does not match %s", component.Bundle)
+		}
+		identity, issuer, err := ReadBundleCertificateIdentity(bundlePath)
+		if err != nil {
+			return fmt.Errorf("read payload signer identity for %q: %w", component.Path, err)
+		}
+		if identity != component.SignerIdentity || issuer != component.SignerOIDCIssuer {
+			return fmt.Errorf("payload signer identity in provenance does not match the bundle for %q", component.Path)
+		}
+		if subjectByName[component.Bundle] != bundleDigest {
+			return fmt.Errorf("verified payload bundle %q is not covered by SHA256SUMS", component.Bundle)
+		}
+	}
+	return nil
+}
+
+func safeRelativePath(value string) bool {
+	if value == "" || path.IsAbs(value) || strings.Contains(value, "\\") {
+		return false
+	}
+	clean := path.Clean(value)
+	return clean == value && clean != "." && clean != ".." && !strings.HasPrefix(clean, "../")
 }
 
 func PayloadRecord(statement Statement) (*PayloadVerification, error) {
@@ -570,7 +672,7 @@ func parseMeasurements(data []byte, build manifest) (measurements, error) {
 	if err := json.Unmarshal(data, &result); err != nil {
 		return measurements{}, fmt.Errorf("parse measurements.json: %w", err)
 	}
-	if result.Target != build.Target || result.Family != build.Family || result.Measurements == nil {
+	if result.Target != build.Target || result.Pipeline != build.Pipeline || result.Measurements == nil {
 		return measurements{}, fmt.Errorf("measurements.json does not match manifest.json")
 	}
 	return result, nil
@@ -584,18 +686,19 @@ func validateSubjects(dir string, subjects []Subject) error {
 	if len(subjects) != len(want)+1 {
 		return fmt.Errorf("provenance subjects do not match SHA256SUMS")
 	}
-	byName := make(map[string]string, len(subjects))
+	byName := make(map[string]Subject, len(subjects))
 	for _, subject := range subjects {
-		if subject.Name == "" || len(subject.Digest) != 1 || subject.Digest["sha256"] == "" {
+		if subject.Name == "" || subject.Digest["sha256"] == "" {
 			return fmt.Errorf("provenance subject has an invalid name or digest")
 		}
 		if _, duplicate := byName[subject.Name]; duplicate {
 			return fmt.Errorf("provenance contains duplicate subject %q", subject.Name)
 		}
-		byName[subject.Name] = subject.Digest["sha256"]
+		byName[subject.Name] = subject
 	}
 	for _, subject := range want {
-		if byName[subject.Name] != subject.Digest["sha256"] {
+		actual, exists := byName[subject.Name]
+		if !exists || !sameJSON(actual.Digest, subject.Digest) {
 			return fmt.Errorf("provenance subject %q does not match SHA256SUMS", subject.Name)
 		}
 	}
@@ -603,7 +706,8 @@ func validateSubjects(dir string, subjects []Subject) error {
 	if err != nil {
 		return fmt.Errorf("hash SHA256SUMS: %w", err)
 	}
-	if byName["SHA256SUMS"] != checksumsDigest {
+	checksumSubject, exists := byName["SHA256SUMS"]
+	if !exists || len(checksumSubject.Digest) != 1 || checksumSubject.Digest["sha256"] != checksumsDigest {
 		return fmt.Errorf("provenance subject SHA256SUMS does not match the checksums file")
 	}
 	return nil
@@ -781,6 +885,61 @@ func readSubjects(path string) ([]Subject, error) {
 		seen[name] = struct{}{}
 		result = append(result, Subject{Name: name, Digest: map[string]string{"sha256": digest}})
 	}
+	sha384Path := filepath.Join(filepath.Dir(path), signing.SHA384SumsFilename)
+	sha384Data, err := os.ReadFile(sha384Path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return result, nil
+		}
+		return nil, fmt.Errorf("read SHA384SUMS: %w", err)
+	}
+	sha384Lines := strings.Split(strings.TrimSuffix(string(sha384Data), "\n"), "\n")
+	sha384 := make(map[string]string, len(sha384Lines))
+	for index, line := range sha384Lines {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.HasPrefix(line, `\`) || len(line) < 99 || line[96:98] != "  " {
+			return nil, fmt.Errorf("SHA384SUMS line %d is malformed", index+1)
+		}
+		digest, name := line[:96], line[98:]
+		if _, err := hex.DecodeString(digest); err != nil {
+			return nil, fmt.Errorf("SHA384SUMS line %d has an invalid digest", index+1)
+		}
+		if name == "" || !filepath.IsLocal(filepath.FromSlash(name)) || filepath.ToSlash(filepath.Clean(filepath.FromSlash(name))) != name {
+			return nil, fmt.Errorf("SHA384SUMS line %d has an unsupported file name", index+1)
+		}
+		if _, duplicate := sha384[name]; duplicate {
+			return nil, fmt.Errorf("SHA384SUMS contains duplicate path %q", name)
+		}
+		sha384[name] = digest
+	}
+	for _, subject := range result {
+		if subject.Name == signing.SHA384SumsFilename {
+			continue
+		}
+		digest, exists := sha384[subject.Name]
+		if !exists {
+			return nil, fmt.Errorf("SHA384SUMS has no digest for %q", subject.Name)
+		}
+		subject.Digest["sha384"] = digest
+	}
+	wantNames := make([]string, 0, len(result)-1)
+	for _, subject := range result {
+		if subject.Name != signing.SHA384SumsFilename {
+			wantNames = append(wantNames, subject.Name)
+		}
+	}
+	gotNames := make([]string, 0, len(sha384))
+	for name := range sha384 {
+		gotNames = append(gotNames, name)
+	}
+	if len(gotNames) != len(wantNames) {
+		return nil, fmt.Errorf("SHA384SUMS file names do not match SHA256SUMS")
+	}
+	for _, name := range wantNames {
+		if _, exists := sha384[name]; !exists {
+			return nil, fmt.Errorf("SHA384SUMS file names do not match SHA256SUMS")
+		}
+	}
 	return result, nil
 }
 
@@ -803,7 +962,7 @@ func fileSHA256(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		return "", err
@@ -855,7 +1014,7 @@ func writeJSONAtomically(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temporary.Name())
+	defer func() { _ = os.Remove(temporary.Name()) }()
 	if err := temporary.Chmod(0644); err != nil {
 		_ = temporary.Close()
 		return err

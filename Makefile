@@ -1,109 +1,90 @@
-PACKER_VERSION ?= 1.16.3
-PACKER_DEFAULT := .tools/packer-$(PACKER_VERSION)/packer
-PACKER ?= $(PACKER_DEFAULT)
-PACKER_SHA256 ?=
-PACKER_RELEASES_URL ?=
+# Packer comes from the PATH, or from PACKER=/path/to/packer. Nothing is
+# downloaded: a target that needs Packer stops when it is missing.
+PACKER ?= packer
 PACKER_CONFIG_DIR ?= $(CURDIR)/.packer.d
 PACKER_PLUGIN_PATH ?= $(PACKER_CONFIG_DIR)/plugins
 CHECKPOINT_DISABLE ?= 1
 export PACKER_CONFIG_DIR PACKER_PLUGIN_PATH CHECKPOINT_DISABLE
 TARGET ?= tdx
-TARGET_FILES := $(sort $(wildcard extensions/*/targets/*.pkrvars.hcl))
-TARGETS := $(sort $(patsubst %.pkrvars.hcl,%,$(notdir $(TARGET_FILES))))
-FAMILIES := $(sort $(patsubst extensions/%/pipeline.sh,%,$(wildcard extensions/*/pipeline.sh)))
-TARGET_FILE := $(firstword $(wildcard extensions/*/targets/$(TARGET).pkrvars.hcl))
-FAMILY ?= $(shell sed -n 's/^family *= *"\(.*\)"/\1/p' $(TARGET_FILE) 2>/dev/null)
+TARGET_FILES := $(sort $(wildcard extensions/*/target.pkrvars.hcl))
+TARGETS := $(sort $(patsubst extensions/%/target.pkrvars.hcl,%,$(TARGET_FILES)))
+TARGET_FILE := extensions/$(TARGET)/target.pkrvars.hcl
 BUILDER_IMAGE ?=
 PAYLOAD ?=
 PAYLOAD_KIND ?=
 GO ?= go
 VERSION ?= dev
-# The teesta guest tool that the images of a target carry. A target names the
-# release asset for its guest architecture in guest_tool; unless GUEST_TOOL
-# points at a binary, it is cross-built from this checkout.
-GUEST_TOOL ?=
-GUEST_TOOL_DIR ?= .tools/guest-tool
-GUEST_TOOL_ASSET := $(shell sed -n 's/^guest_tool *= *"\(.*\)"/\1/p' $(TARGET_FILE) 2>/dev/null)
-GUEST_TOOL_BUILT :=
-ifneq ($(GUEST_TOOL_ASSET),)
-ifeq ($(GUEST_TOOL),)
-GUEST_TOOL_BUILT := $(GUEST_TOOL_DIR)/$(GUEST_TOOL_ASSET)
-endif
-endif
-GUEST_TOOL_PATH := $(or $(GUEST_TOOL),$(GUEST_TOOL_BUILT))
 SETTINGS ?= {}
 MOUNTS ?= {}
 FEATURES ?= {}
 CACHE_VOLUME ?=
 CACHE_PATH ?=
 OUTPUT_DIR ?= output
+DIST_DIR ?= dist
+COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || printf unknown)
 OUTPUT_UID ?= $(shell id -u)
 OUTPUT_GID ?= $(shell id -g)
 PRIVILEGED ?= false
 DEVICES ?= []
 QEMU_ARGS ?=
-SHELLCHECK ?= shellcheck
-SCRIPTS := scripts/lib/*.sh scripts/tools/*.sh extensions/*/*.sh extensions/*/emu/*.sh examples/extensions/*/*.sh examples/extensions/*/stages/*.sh tests/*.sh tests/fixtures/bin/* deploy/sigstore/*.sh
-PYTHON_SCRIPTS := extensions/trusty/40-register-app.py extensions/tdx/mrtd.py
+# The pinned check tools of `make check-tools` are used when they are
+# installed; otherwise the tools of the same name on PATH.
+CHECK_TOOLS_DIR ?= .tools/bin
+check_tool = $(if $(wildcard $(CHECK_TOOLS_DIR)/$(1)),$(CHECK_TOOLS_DIR)/$(1),$(1))
+SHELLCHECK ?= $(call check_tool,shellcheck)
+GOLANGCI_LINT ?= $(call check_tool,golangci-lint)
+GOVULNCHECK ?= $(call check_tool,govulncheck)
+ACTIONLINT ?= $(call check_tool,actionlint)
+SCRIPTS := images/scripts/lib/*.sh images/scripts/qemu/*.sh .github/release/*.sh extensions/*/*.sh extensions/*/qemu/*.sh tests/fixtures/extensions/*/*.sh tests/fixtures/extensions/*/stages/*.sh tests/*.sh tests/fixtures/bin/* images/sigstore/*.sh docs/public/install.sh
+SHELLCHECK_SCRIPTS := $(wildcard $(SCRIPTS))
+PYTHON_SCRIPTS := extensions/trusty/40-register-app.py extensions/tdx/mrtd.py .github/release/provenance.py
+FUZZTIME ?= 3s
 
-.PHONY: tools init fmt validate builder build guest-tool list run-qemu smoke test e2e e2e-attest lint clean distclean FORCE
+.PHONY: require-packer tools init fmt validate builder build cli-reference list run-qemu smoke test e2e check-tools lint vuln fuzz release-test install-test dist clean distclean
 
-ifeq ($(PACKER),$(PACKER_DEFAULT))
-tools init fmt validate builder build: $(PACKER)
-endif
+tools init fmt validate builder build: require-packer
 
-ifeq ($(PACKER),$(PACKER_DEFAULT))
-$(PACKER): scripts/tools/fetch-packer.sh
-	PACKER_SHA256="$(PACKER_SHA256)" PACKER_RELEASES_URL="$(PACKER_RELEASES_URL)" \
-	  bash scripts/tools/fetch-packer.sh "$(PACKER_VERSION)" "$@"
-endif
+require-packer:
+	@command -v "$(PACKER)" >/dev/null 2>&1 || { \
+	  printf '%s\n' \
+	    'Packer is required and "$(PACKER)" was not found.' \
+	    'Install Packer 1.x from https://developer.hashicorp.com/packer/install, or pass PACKER=/path/to/packer.' >&2; \
+	  exit 1; \
+	}
 
 tools:
 	$(PACKER) version
 
 init:
-	$(PACKER) init packer/builder
-	$(PACKER) init packer/build
+	$(PACKER) init images/builder
+	$(PACKER) init images/build
 
 fmt:
-	$(PACKER) fmt -recursive packer extensions
+	$(PACKER) fmt -recursive images extensions
 
 validate: init
-	$(PACKER) fmt -check -recursive packer extensions
-	@for family in $(FAMILIES); do \
-	  $(PACKER) validate -var-file=extensions/$$family/builder.pkrvars.hcl -var family_dir=extensions/$$family packer/builder || exit $$?; \
-	done
-	@for target in $(TARGET_FILES); do \
-	  family=$$(sed -n 's/^family *= *"\(.*\)"/\1/p' $$target); \
-	  $(PACKER) validate -var-file=$$target -var family_dir=extensions/$$family packer/build || exit $$?; \
+	$(PACKER) fmt -check -recursive images extensions
+	@for target in $(TARGETS); do \
+	  $(PACKER) validate -var-file=extensions/$$target/builder.pkrvars.hcl images/builder || exit $$?; \
+	  $(PACKER) validate -var-file=extensions/$$target/target.pkrvars.hcl images/build || exit $$?; \
 	done
 
 builder: init
 	$(PACKER) build \
-	  -var-file=extensions/$(FAMILY)/builder.pkrvars.hcl \
-	  -var "family_dir=extensions/$(FAMILY)" \
+	  -var-file=extensions/$(TARGET)/builder.pkrvars.hcl \
 	  -var 'features=$(FEATURES)' \
-	  packer/builder
+	  images/builder
 
-$(GUEST_TOOL_DIR)/teesta-linux-%: FORCE
-	mkdir -p "$(@D)"
-	GOOS=linux GOARCH=$* CGO_ENABLED=0 $(GO) build -trimpath \
-	  -ldflags='-s -w -X main.version=$(VERSION)' -o "$@" ./cmd/teesta
+cli-reference:
+	TEESTA_UPDATE_CLI_REFERENCE=1 $(GO) test ./cmd/teesta -run '^TestCLIReferenceIsCurrent$$'
 
-FORCE:
-
-guest-tool: $(GUEST_TOOL_BUILT)
-	@test -n "$(GUEST_TOOL_BUILT)" || { echo "target $(TARGET) packages no guest tool, or GUEST_TOOL overrides it" >&2; exit 2; }
-
-build: init $(GUEST_TOOL_BUILT)
+build: init
 	mkdir -p "$(OUTPUT_DIR)/$(TARGET)"
 	$(PACKER) build \
 	  -var-file=$(TARGET_FILE) \
-	  -var "family_dir=extensions/$(FAMILY)" \
 	  $(if $(BUILDER_IMAGE),-var "builder_image=$(BUILDER_IMAGE)") \
 	  $(if $(PAYLOAD),-var "payload_source=$(PAYLOAD)") \
 	  $(if $(PAYLOAD_KIND),-var "payload_kind=$(PAYLOAD_KIND)") \
-	  $(if $(GUEST_TOOL_ASSET),-var "guest_tool_path=$(GUEST_TOOL_PATH)") \
 	  $(if $(CACHE_VOLUME),-var "cache_volume=$(CACHE_VOLUME)") \
 	  $(if $(CACHE_PATH),-var "cache_path=$(CACHE_PATH)") \
 	  -var 'settings_override=$(SETTINGS)' \
@@ -113,33 +94,50 @@ build: init $(GUEST_TOOL_BUILT)
 	  -var "output_dir=$(OUTPUT_DIR)" \
 	  -var "output_uid=$(OUTPUT_UID)" \
 	  -var "output_gid=$(OUTPUT_GID)" \
-	  packer/build
+	  images/build
 
 list:
-	@for target in $(TARGET_FILES); do \
-	  name=$$(sed -n 's/^target *= *"\(.*\)"/\1/p' $$target); \
-	  printf '%-18s %s\n' "$$name" "$$(sed -n 's/^family *= *"\(.*\)"/\1/p' $$target)"; \
-	done
+	@printf '%s\n' $(TARGETS)
 
+# Boots the output of TARGET with the runner that its qemu profile wrote.
 run-qemu:
-	bash extensions/trusty/qemu-run.sh $(QEMU_ARGS)
+	bash $(OUTPUT_DIR)/$(TARGET)/run-qemu.sh $(QEMU_ARGS)
 
 smoke:
 	bash tests/smoke.sh
 
-test: smoke
+test: smoke release-test install-test
 	go test ./...
+
+release-test:
+	bash tests/release-plan.sh
+
+install-test:
+	bash tests/install.sh
 
 e2e:
 	bash tests/e2e-sigstore.sh
 
-e2e-attest:
-	bash tests/e2e-attest.sh
+check-tools:
+	bash tests/tools.sh "$(CHECK_TOOLS_DIR)"
 
 lint:
 	bash -n $(SCRIPTS)
 	python3 -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(name).read_text()) for name in sys.argv[1:]]' $(PYTHON_SCRIPTS)
-	$(SHELLCHECK) -x $(SCRIPTS)
+	$(SHELLCHECK) -x $(SHELLCHECK_SCRIPTS)
+	$(GOLANGCI_LINT) run ./...
+	$(ACTIONLINT) -shellcheck="$(SHELLCHECK)"
+
+# govulncheck analyses with the Go toolchain that go.mod selects, also where
+# the go command on PATH is an older one that switches to it.
+vuln:
+	PATH="$$($(GO) env GOROOT)/bin:$$PATH" $(GOVULNCHECK) ./...
+
+fuzz:
+	FUZZTIME='$(FUZZTIME)' bash tests/fuzz.sh
+
+dist:
+	bash .github/release/build.sh "$(VERSION)" "$(COMMIT)" "$(DIST_DIR)"
 
 clean:
 	rm -rf -- "$(OUTPUT_DIR)"

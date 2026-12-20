@@ -8,6 +8,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 )
 
@@ -37,6 +38,7 @@ type Styles struct {
 	terminal bool
 	profile  colorprofile.Profile
 	unicode  bool
+	emoji    bool
 	width    int
 	height   int
 }
@@ -47,13 +49,28 @@ func New(w io.Writer) *Styles {
 	if file, ok := w.(*os.File); ok {
 		width, height, _ = term.GetSize(file.Fd())
 	}
-	return &Styles{
+	styles := &Styles{
 		terminal: IsTerminal(w),
 		profile:  profile,
 		unicode:  supportsUTF8Locale() && os.Getenv("TEESTA_ASCII") != "1",
 		width:    width,
 		height:   height,
 	}
+	styles.emoji = styles.drawsEmoji(os.Getenv("TERM"))
+	return styles
+}
+
+// Terminal returns the styles of a colour terminal in a UTF-8 locale,
+// whatever the process is attached to.
+func Terminal() *Styles {
+	return &Styles{terminal: true, profile: colorprofile.TrueColor, unicode: true, emoji: true}
+}
+
+// drawsEmoji reports whether the output is a colour terminal of the given
+// type in a UTF-8 locale. The Linux console and a dumb terminal have no font
+// with emoji.
+func (s *Styles) drawsEmoji(terminal string) bool {
+	return s.terminal && s.unicode && s.colorEnabled() && terminal != "" && terminal != "dumb" && terminal != "linux"
 }
 
 func IsTerminal(w io.Writer) bool {
@@ -88,6 +105,17 @@ func (s *Styles) Command(text string) string {
 	return s.style(textColor, true).Render(text)
 }
 
+// Icon returns an emoji and the space after it for a terminal that draws
+// emoji, and nothing for any other output. Together they take three columns:
+// a character that is an emoji only with a variation selector, such as the
+// keyboard, is one column wide without it and gets a second space.
+func (s *Styles) Icon(emoji string) string {
+	if !s.emoji || emoji == "" {
+		return ""
+	}
+	return emoji + strings.Repeat(" ", max(1, 3-ansi.StringWidth(emoji)))
+}
+
 func (s *Styles) Success(text string) string {
 	if !s.terminal {
 		return text
@@ -95,19 +123,19 @@ func (s *Styles) Success(text string) string {
 	return s.style(kernelColor, true).Render(s.seedBullet()) + " " + s.style(textColor, false).Render(text)
 }
 
-func (s *Styles) Target(name, family string) string {
-	return s.TargetColumn(name, family, 14)
+// Target renders a target line that has nothing after the name.
+func (s *Styles) Target(name string) string {
+	return s.TargetColumn(name, 0)
 }
 
 // TargetColumn renders a target line with the name padded to width.
-func (s *Styles) TargetColumn(name, family string, width int) string {
+func (s *Styles) TargetColumn(name string, width int) string {
 	if !s.terminal {
-		return fmt.Sprintf("%-*s %s", width, name, family)
+		return fmt.Sprintf("%-*s", width, name)
 	}
 	icon := s.style(coatLightColor, true).Render(s.seedBullet())
 	target := s.style(textColor, true).Render(fmt.Sprintf("%-*s", width, name))
-	familyName := s.style(s.muted(), false).Render(family)
-	return icon + " " + target + " " + familyName
+	return icon + " " + target
 }
 
 func (s *Styles) style(color string, bold bool) lipgloss.Style {

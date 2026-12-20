@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/lib/common.sh
-source "${script_dir}/../../scripts/lib/common.sh"
-# shellcheck source=families/cca/component.sh
-source "${script_dir}/component.sh"
+# shellcheck source=images/scripts/lib/common.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"
+# shellcheck source=images/scripts/lib/component.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/component.sh"
 
 # The configuration revision is part of the stamp: a cached kernel that was
 # built with another set of options is built again.
@@ -37,8 +36,8 @@ rm -rf -- "$build"
     --enable CONFIG_BLK_DEV_INITRD --enable CONFIG_RD_GZIP \
     --disable CONFIG_HZ_250 --enable CONFIG_HZ_100 --disable CONFIG_MODULES
   make ARCH=arm64 O="$build" olddefconfig
-  # The realm collects its attestation token through ARM_CCA_GUEST and
-  # TSM_REPORTS and reads the request disk through VIRTIO_BLK.
+  # Software in the realm reaches its attestation token through
+  # ARM_CCA_GUEST and TSM_REPORTS.
   for option in KVM ARM_CCA_GUEST TSM_REPORTS CONFIGFS_FS TUN VIRTIO_NET VIRTIO_CONSOLE VIRTIO_BLK; do
     grep -q "^CONFIG_${option}=y" "${build}/.config" || die "the kernel configuration does not enable CONFIG_${option}"
   done

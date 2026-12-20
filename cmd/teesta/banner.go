@@ -7,10 +7,11 @@ import (
 	"github.com/shore-technologies/teesta/internal/ui"
 )
 
-func printBanner(w io.Writer) {
+func printBanner(w io.Writer) error {
 	styles := ui.New(w)
 	if !styles.IsTerminal() {
-		return
+		return nil
 	}
-	fmt.Fprint(w, styles.Banner())
+	_, err := fmt.Fprint(w, styles.Banner())
+	return err
 }

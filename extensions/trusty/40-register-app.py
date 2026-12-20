@@ -90,19 +90,23 @@ def main() -> None:
         return
 
     if mode == "loadable":
-        keys_dir = os.environ.get("BUILD_SIGNING_KEYS_DIR", "")
-        if not keys_dir:
-            fail("signing keys were not prepared for loadable app registration")
         if APP_PATH in text:
             fail(f"{APP_PATH} is already present in {registration_path} after restoring the tracked file")
-        key_path = pathlib.Path(keys_dir).resolve()
-        text += (
-            "\n# Added by the image pipeline\n"
-            f"TRUSTY_LOADABLE_USER_TASKS += {APP_PATH}\n"
-            f"APPLOADER_SIGN_PRIVATE_KEY_0_FILE := {key_path / 'privateKey0.der'}\n"
-            f"APPLOADER_SIGN_PUBLIC_KEY_0_FILE := {key_path / 'publicKey0.der'}\n"
-            "APPLOADER_SIGN_KEY_ID := 0\n"
-        )
+        text += f"\n# Added by the image pipeline\nTRUSTY_LOADABLE_USER_TASKS += {APP_PATH}\n"
+        if os.environ.get("TRUSTY_SIGNING_KIND", "") == "none":
+            # Without a key ID, Trusty's build leaves the package unsigned.
+            text += "APPLOADER_SIGN_KEY_ID :=\n"
+        else:
+            keys_dir = os.environ.get("BUILD_SIGNING_KEYS_DIR", "")
+            key_id = os.environ.get("TRUSTY_SIGNING_KEY_ID", "")
+            if not keys_dir or not key_id.isdigit():
+                fail("signing keys were not prepared for loadable app registration")
+            key_path = pathlib.Path(keys_dir).resolve()
+            text += (
+                f"APPLOADER_SIGN_PRIVATE_KEY_{key_id}_FILE := {key_path / f'privateKey{key_id}.der'}\n"
+                f"APPLOADER_SIGN_PUBLIC_KEY_{key_id}_FILE := {key_path / f'publicKey{key_id}.der'}\n"
+                f"APPLOADER_SIGN_KEY_ID := {key_id}\n"
+            )
         registration_path.write_text(text)
         return
 

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/lib/common.sh
-source "${script_dir}/../../scripts/lib/common.sh"
+# shellcheck source=images/scripts/lib/common.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"
 
 mkdir -p "$TRUSTY_SOURCE_DIR"
 marker="${TRUSTY_SOURCE_DIR}/.images-manifest-source"

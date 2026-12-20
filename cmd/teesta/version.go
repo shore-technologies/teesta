@@ -13,15 +13,23 @@ var version = "dev"
 
 func runVersion(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(stdout, "Usage: teesta version")
-		fmt.Fprintln(stdout, "  print the TEESTA version, platform, Go version and source revision")
+		if _, err := fmt.Fprintln(stdout, "Usage: teesta version"); err != nil {
+			return 1
+		}
+		if _, err := fmt.Fprintln(stdout, "  print the TEESTA version, platform, Go version and source revision"); err != nil {
+			return 1
+		}
 		return 0
 	}
 	if len(args) != 0 {
-		fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(args, " "))
+		if _, err := fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(args, " ")); err != nil {
+			return 1
+		}
 		return 2
 	}
-	fmt.Fprintln(stdout, versionLine())
+	if _, err := fmt.Fprintln(stdout, versionLine()); err != nil {
+		return 1
+	}
 	return 0
 }
 

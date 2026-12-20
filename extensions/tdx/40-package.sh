@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/lib/common.sh
-source "${script_dir}/../../scripts/lib/common.sh"
+# shellcheck source=images/scripts/lib/common.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"
+# shellcheck source=images/scripts/lib/guest.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/guest.sh"
 
 artifact_declared() {
   [[ ",${ARTIFACT_NAMES}," == *",$1,"* ]]
@@ -45,4 +46,11 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps(launch, indent=2, sort_keys=True
 PYEOF
 fi
 
-exec bash "${script_dir}/../../scripts/lib/package.sh"
+# The runner of the qemu profile boots the kernel and the initramfs outside a
+# TEE, with the vCPUs and the memory of the launch parameters. The firmware
+# of the output belongs to the measured launch and is not booted there.
+if [[ "$QEMU_RUNNER" == "true" ]]; then
+  install_qemu_runner kernel "$TDX_MIN_MEMORY_MIB" "$TDX_VCPUS"
+fi
+
+exec bash "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/package.sh"

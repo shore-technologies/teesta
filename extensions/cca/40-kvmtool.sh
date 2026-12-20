@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/lib/common.sh
-source "${script_dir}/../../scripts/lib/common.sh"
-# shellcheck source=families/cca/component.sh
-source "${script_dir}/component.sh"
+# shellcheck source=images/scripts/lib/common.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"
+# shellcheck source=images/scripts/lib/component.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/component.sh"
 
 stamp="$(printf 'dtc=%s@%s\nkvmtool=%s@%s' "$DTC_REPO" "$DTC_COMMIT" "$KVMTOOL_REPO" "$KVMTOOL_COMMIT")"
 record_input dtc git "$DTC_REPO" "git:${DTC_COMMIT}"

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/lib/common.sh
-source "${script_dir}/../../scripts/lib/common.sh"
-# shellcheck source=scripts/lib/guest.sh
-source "${script_dir}/../../scripts/lib/guest.sh"
+# shellcheck source=images/scripts/lib/common.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"
+# shellcheck source=images/scripts/lib/guest.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/guest.sh"
 
 out="${CACHE_DIR}/out"
 for file in flash.bin Image lkvm; do
@@ -33,4 +33,3 @@ record_tool cpio "$(cpio --version | head -n 1)"
 
 install -m 0644 "${out}/flash.bin" "${OUTPUT_DIR}/flash.bin"
 install -m 0644 "${out}/Image" "${OUTPUT_DIR}/Image"
-install -m 0755 "${script_dir}/emu/run-emu.sh" "${OUTPUT_DIR}/run-emu.sh"

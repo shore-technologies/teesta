@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/lib/common.sh
-source "${script_dir}/../../scripts/lib/common.sh"
-# shellcheck source=scripts/lib/guest.sh
-source "${script_dir}/../../scripts/lib/guest.sh"
+# shellcheck source=images/scripts/lib/common.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"
+# shellcheck source=images/scripts/lib/guest.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/guest.sh"
 
 rootfs="${PIPELINE_TMP}/rootfs"
 stage_payload "$rootfs"

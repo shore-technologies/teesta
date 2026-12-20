@@ -1,6 +1,8 @@
 package signing
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +22,9 @@ type Instance struct {
 	Name          string
 	TrustedRoot   string
 	SigningConfig string
+	// TrustedRootDigest is the SHA-256 of the trusted root file of a private
+	// instance, in hex. ResolveInstance sets it.
+	TrustedRootDigest string
 }
 
 // ResolveInstance combines --sigstore-instance, TEESTA_SIGSTORE_INSTANCE and
@@ -53,7 +58,20 @@ func ResolveInstance(flagValue, envValue, trustedRoot, signingConfig string) (In
 			return Instance{}, fmt.Errorf("%s %q is not a readable file", item[0], item[1])
 		}
 	}
-	return Instance{Name: InstancePrivate, TrustedRoot: trustedRoot, SigningConfig: signingConfig}, nil
+	digest, err := fileDigest(trustedRoot)
+	if err != nil {
+		return Instance{}, fmt.Errorf("--trusted-root %q is not a readable file", trustedRoot)
+	}
+	return Instance{Name: InstancePrivate, TrustedRoot: trustedRoot, SigningConfig: signingConfig, TrustedRootDigest: digest}, nil
+}
+
+func fileDigest(path string) (string, error) {
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(contents)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func (instance Instance) IsProduction() bool {
@@ -68,18 +86,34 @@ func (instance Instance) CheckSigning() error {
 	return nil
 }
 
-// CacheDir is the TUF_ROOT of the instance. Every instance has its own
-// directory so that trust material of one is never read for another.
-func (instance Instance) CacheDir(toolsDir string) string {
+// CacheDir is the TUF_ROOT of the instance, a directory of the cache
+// directory of TEESTA. Every instance has its own directory so that trust
+// material of one is never read for another. The directory of a private
+// instance is named after the digest of its trusted root: every project of a
+// machine shares the cache directory, and two private instances are told
+// apart by their trusted roots.
+func (instance Instance) CacheDir(cacheDir string) string {
 	switch instance.Name {
 	case InstanceStaging:
-		return filepath.Join(toolsDir, "sigstore-staging")
+		return filepath.Join(cacheDir, "sigstore-staging")
 	case InstancePrivate:
-		return filepath.Join(toolsDir, "sigstore-private")
+		digest := instance.TrustedRootDigest
+		if digest == "" {
+			digest, _ = fileDigest(instance.TrustedRoot)
+		}
+		if len(digest) < privateCacheDigits {
+			// cosign stops on the same file.
+			return filepath.Join(cacheDir, "sigstore-private-unreadable")
+		}
+		return filepath.Join(cacheDir, "sigstore-private-"+digest[:privateCacheDigits])
 	default:
-		return filepath.Join(toolsDir, "sigstore")
+		return filepath.Join(cacheDir, "sigstore")
 	}
 }
+
+// privateCacheDigits is how many hex digits of the digest of a trusted root
+// name the trust data directory of a private instance.
+const privateCacheDigits = 16
 
 // InitializeArgs is the cosign command that points the instance's TUF cache
 // at its repository, or nil when cosign needs no such step.

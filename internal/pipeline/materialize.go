@@ -10,7 +10,13 @@ import (
 	"strings"
 )
 
-func Materialize(source fs.FS, toolsDir string) (string, error) {
+// Materialize writes the pipeline into a directory of the cache directory
+// that is named after the content of the pipeline, and returns it. A
+// directory that exists is used as it is. The files are written under a
+// temporary name and renamed, so that builds that start together, or CLIs of
+// different versions, share the cache directory: each sees a complete
+// pipeline or none.
+func Materialize(source fs.FS, cacheDir string) (string, error) {
 	hash := sha256.New()
 	if err := fs.WalkDir(source, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -30,20 +36,20 @@ func Materialize(source fs.FS, toolsDir string) (string, error) {
 		return "", fmt.Errorf("hash embedded pipeline: %w", err)
 	}
 
-	destination := filepath.Join(toolsDir, "pipeline-"+hex.EncodeToString(hash.Sum(nil)))
+	destination := filepath.Join(cacheDir, "pipeline-"+hex.EncodeToString(hash.Sum(nil)))
 	if info, err := os.Stat(destination); err == nil && info.IsDir() {
 		return destination, nil
 	} else if err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("inspect pipeline directory: %w", err)
 	}
-	if err := os.MkdirAll(toolsDir, 0755); err != nil {
-		return "", fmt.Errorf("create tools directory: %w", err)
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		return "", fmt.Errorf("create cache directory: %w", err)
 	}
-	temporary, err := os.MkdirTemp(toolsDir, ".pipeline-*")
+	temporary, err := os.MkdirTemp(cacheDir, ".pipeline-*")
 	if err != nil {
 		return "", fmt.Errorf("create temporary pipeline directory: %w", err)
 	}
-	defer os.RemoveAll(temporary)
+	defer func() { _ = os.RemoveAll(temporary) }()
 	if err := fs.WalkDir(source, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -72,6 +78,7 @@ func Materialize(source fs.FS, toolsDir string) (string, error) {
 		return "", fmt.Errorf("materialize pipeline files: %w", err)
 	}
 	if err := os.Rename(temporary, destination); err != nil {
+		// Another build installed the same pipeline in the meantime.
 		if info, statErr := os.Stat(destination); statErr == nil && info.IsDir() {
 			return destination, nil
 		}

@@ -1,0 +1,9 @@
+# The normal world of OP-TEE: tee-supplicant serves what the secure world
+# asks of it. It loads the trusted applications from /lib/optee_armtz and
+# keeps the secure storage under /var/lib/tee, which lives in memory here.
+mkdir -p /var/lib/tee
+if [ -e /dev/teepriv0 ]; then
+	tee-supplicant -d && echo "tee-guest: tee-supplicant started"
+else
+	echo "tee-guest: no OP-TEE device (/dev/teepriv0): the kernel found no OP-TEE"
+fi

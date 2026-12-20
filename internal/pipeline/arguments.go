@@ -8,18 +8,25 @@ import (
 )
 
 type BuildOptions struct {
-	BuilderImage   string
+	BuilderImage string
+	// What the record states about the builder image: its reference and
+	// digest, and those of the image it was derived from by the builder
+	// scripts of add-on extensions.
+	BuilderImageRef    string
+	BuilderImageDigest string
+	BuilderBaseRef     string
+	BuilderBaseDigest  string
+
 	Payload        string
 	PayloadSet     bool
 	PayloadRef     string
 	PayloadKind    string
 	PayloadKindSet bool
-	GuestTool      string
 	CacheVolume    string
 	CachePath      string
 	Settings       map[string]string
 	Mounts         map[string]string
-	FamilyDir      string
+	TargetDir      string
 	Extensions     map[string]string
 	Privileged     bool
 	Devices        []string
@@ -30,25 +37,8 @@ type BuildOptions struct {
 
 func InitArgs(pipelineDir string) [][]string {
 	return [][]string{
-		{"init", filepath.Join(pipelineDir, "packer", "builder")},
-		{"init", filepath.Join(pipelineDir, "packer", "build")},
-	}
-}
-
-func BuilderArgs(pipelineDir, familyVars, familyDir string, features map[string]string, builderExtensions []string) []string {
-	if !filepath.IsAbs(familyVars) {
-		familyVars = filepath.Join(pipelineDir, filepath.FromSlash(familyVars))
-	}
-	if !filepath.IsAbs(familyDir) {
-		familyDir = filepath.Join(pipelineDir, filepath.FromSlash(familyDir))
-	}
-	return []string{
-		"build",
-		"-var-file=" + familyVars,
-		"-var", "family_dir=" + familyDir,
-		"-var", "features=" + HCLMap(features),
-		"-var", "builder_extensions=" + HCLList(builderExtensions),
-		filepath.Join(pipelineDir, "packer", "builder"),
+		{"init", filepath.Join(pipelineDir, "images", "builder")},
+		{"init", filepath.Join(pipelineDir, "images", "build")},
 	}
 }
 
@@ -58,13 +48,19 @@ func BuildArgs(pipelineDir string, target Target, options BuildOptions) []string
 		varFile = filepath.Join(pipelineDir, filepath.FromSlash(varFile))
 	}
 	args := []string{"build", "-var-file=" + varFile}
-	familyDir := options.FamilyDir
-	if !filepath.IsAbs(familyDir) {
-		familyDir = filepath.Join(pipelineDir, filepath.FromSlash(familyDir))
+	targetDir := options.TargetDir
+	if !filepath.IsAbs(targetDir) {
+		targetDir = filepath.Join(pipelineDir, filepath.FromSlash(targetDir))
 	}
-	args = append(args, "-var", "family_dir="+familyDir)
+	args = append(args, "-var", "pipeline="+target.Pipeline, "-var", "target_dir="+targetDir)
 	if options.BuilderImage != "" {
 		args = append(args, "-var", "builder_image="+options.BuilderImage)
+	}
+	if options.BuilderImageRef != "" {
+		args = append(args, "-var", "builder_image_ref="+options.BuilderImageRef, "-var", "builder_image_digest="+options.BuilderImageDigest)
+		if options.BuilderBaseRef != "" {
+			args = append(args, "-var", "builder_base_ref="+options.BuilderBaseRef, "-var", "builder_base_digest="+options.BuilderBaseDigest)
+		}
 	}
 	if options.PayloadSet || options.Payload != "" {
 		args = append(args, "-var", "payload_source="+options.Payload)
@@ -74,9 +70,6 @@ func BuildArgs(pipelineDir string, target Target, options BuildOptions) []string
 	}
 	if options.PayloadKindSet || options.PayloadKind != "" {
 		args = append(args, "-var", "payload_kind="+options.PayloadKind)
-	}
-	if options.GuestTool != "" {
-		args = append(args, "-var", "guest_tool_path="+options.GuestTool)
 	}
 	if options.CacheVolume != "" {
 		args = append(args, "-var", "cache_volume="+options.CacheVolume)
@@ -93,7 +86,7 @@ func BuildArgs(pipelineDir string, target Target, options BuildOptions) []string
 		"-var", "output_dir="+options.Output,
 		"-var", "output_uid="+options.OutputUID,
 		"-var", "output_gid="+options.OutputGID,
-		filepath.Join(pipelineDir, "packer", "build"),
+		filepath.Join(pipelineDir, "images", "build"),
 	)
 	return args
 }

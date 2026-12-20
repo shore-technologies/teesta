@@ -2,20 +2,28 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/lib/common.sh
-source "${script_dir}/../../scripts/lib/common.sh"
+# shellcheck source=images/scripts/lib/common.sh
+source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"
 
 require_value TARGET
+require_value PIPELINE
 require_value PAYLOAD_KIND
 require_value ARTIFACT_NAMES
 require_value MEASUREMENT_NAMES
 require_value OUTPUT_DIR
 require_value CACHE_DIR
 
+# The qemu profile is the only one, and every build makes it: the stack boots
+# under QEMU's emulation of Arm CCA, with the runner of the output.
+case "${PROFILES:-}" in
+  qemu) ;;
+  "") die "no profile is selected; the cca target builds its profile qemu" ;;
+  *) die "the cca target has the profile qemu, got: ${PROFILES}" ;;
+esac
+
 # The stack follows Linaro's CCA-on-QEMU reference (cca-public
 # build-instructions, upstream-v5) on QEMU's virt machine; every component
 # is pinned to a commit.
-FAMILY=cca
 GUEST_ARCH=aarch64
 GUEST_BUSYBOX="${GUEST_BUSYBOX:-/opt/tee/arm64/bin/busybox}"
 PAYLOAD_ENTRYPOINT="${PAYLOAD_ENTRYPOINT:-/payload/run}"
@@ -32,15 +40,10 @@ DTC_REPO="${DTC_REPO:-https://git.kernel.org/pub/scm/utils/dtc/dtc.git}"
 DTC_COMMIT="${DTC_COMMIT:-b6910bec11614980a21e46fbccc35934b671bd81}"
 KVMTOOL_REPO="${KVMTOOL_REPO:-https://gitlab.arm.com/linux-arm/kvmtool-cca.git}"
 KVMTOOL_COMMIT="${KVMTOOL_COMMIT:-5bcb733a4c5d24449d56ed692751dd88549510d1}"
-GUEST_TOOL="${GUEST_TOOL:-}"
 GUEST_MODULES="${GUEST_MODULES-}"
-if [[ -z "${PAYLOAD_SOURCE:-}" && -n "$GUEST_TOOL" ]]; then
-  PAYLOAD_KIND=none
-  PAYLOAD_REF=none
-fi
 PIPELINE_TMP="$(mktemp -d)"
-export TARGET FAMILY GUEST_ARCH GUEST_BUSYBOX PAYLOAD_KIND PAYLOAD_SOURCE="${PAYLOAD_SOURCE:-}" PAYLOAD_REF="${PAYLOAD_REF:-}"
-export GUEST_TOOL GUEST_TOOL_REF="${GUEST_TOOL_REF:-}" GUEST_MODULES GUEST_MODULES_DIR="${GUEST_MODULES_DIR:-}"
+export TARGET PIPELINE GUEST_ARCH GUEST_BUSYBOX PAYLOAD_KIND PAYLOAD_SOURCE="${PAYLOAD_SOURCE:-}" PAYLOAD_REF="${PAYLOAD_REF:-}"
+export GUEST_MODULES GUEST_MODULES_DIR="${GUEST_MODULES_DIR:-}"
 export PAYLOAD_ENTRYPOINT PAYLOAD_ARGS="${PAYLOAD_ARGS:-}" REALM_CMDLINE CACHE_DIR
 export RMM_REPO RMM_COMMIT EDK2_REPO EDK2_COMMIT TFA_REPO TFA_COMMIT
 export LINUX_REPO LINUX_COMMIT DTC_REPO DTC_COMMIT KVMTOOL_REPO KVMTOOL_COMMIT
