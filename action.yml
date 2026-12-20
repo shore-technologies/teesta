@@ -37,7 +37,7 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Check the runner
+    - name: 📋 Check the runner
       id: runner
       shell: bash
       run: |
@@ -58,19 +58,19 @@ runs:
           echo "packer=missing" >> "$GITHUB_OUTPUT"
         fi
 
-    - name: Install cosign
+    - name: 🧰 Install cosign
       if: steps.runner.outputs.cosign == 'missing' && inputs.install-cosign == 'true'
       uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       with:
         cosign-release: "v3.1.7"
 
-    - name: Install Packer
+    - name: 🧰 Install Packer
       if: steps.runner.outputs.packer == 'missing' && inputs.install-packer == 'true'
       uses: hashicorp/setup-packer@ce93c3c08a6c2ff2275bf4b54ff0d9a75f6c9789 # v3.4.0
       with:
         version: "1.16.3"
 
-    - name: Install teesta
+    - name: 💾 Install teesta
       id: install
       shell: bash
       env:

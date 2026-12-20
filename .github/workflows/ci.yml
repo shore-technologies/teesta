@@ -22,11 +22,11 @@ concurrency:
 
 jobs:
   checks:
-    name: checks
+    name: 🧪 checks
     uses: ./.github/workflows/checks.yml
 
   publish:
-    name: publish
+    name: 🚀 publish
     needs: checks
     if: github.event_name == 'push'
     permissions:

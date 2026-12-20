@@ -1,21 +1,21 @@
-## Summary
+## 📝 Summary
 
 Describe what changed and why.
 
-## Affected targets
+## 🎯 Affected targets
 
 List the targets, scripts, or documentation affected, or write `N/A`.
 
-## Validation
+## 🧪 Validation
 
 - [ ] `make validate`
 - [ ] `make lint`
-- [ ] `make smoke`
+- [ ] `make test`
 - [ ] Relevant build or manual checks (describe below)
 
 Checks run and results:
 
-## Review checklist
+## ✅ Review checklist
 
 - [ ] Documentation and tests are updated where needed.
 - [ ] No secrets, private keys, or sensitive payloads are included.

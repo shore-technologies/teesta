@@ -27,14 +27,14 @@ jobs:
   # Refuses a branch that is not a release branch, and a version that is not in
   # its line, before the checks spend an hour.
   plan:
-    name: Check the release
+    name: 🗺️ Check the release
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check out source
+      - name: 📥 Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Plan the release
+      - name: 🗺️ Plan the release
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
@@ -49,12 +49,12 @@ jobs:
           bash .github/release/plan.sh "$GITHUB_REF_NAME" release "$VERSION" "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
 
   checks:
-    name: checks
+    name: 🧪 checks
     needs: plan
     uses: ./.github/workflows/checks.yml
 
   publish:
-    name: publish
+    name: 🚀 publish
     needs: checks
     permissions:
       contents: write

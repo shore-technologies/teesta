@@ -1,0 +1,174 @@
+# Lays the documentation of every version out as one site, the image of
+# teesta.io:
+#
+#   /                the default version, which docs/site.json on main pins
+#   /v/<version>/    every other version: the canary and every release
+#   /v/<default>/    a redirect to /
+#
+# publish.yml builds and signs one documentation image per version: docs:canary
+# on main, docs:<version> for a release. This workflow verifies those images
+# with `teesta verify`, takes their pages, writes the list of versions that
+# the selector in the header of every page reads, and pushes the site as
+# ghcr.io/<repository>/site.
+#
+# It always runs on main: after a canary or a release was published, and by
+# hand. So a release shows up in the selector without a change to main, and a
+# change of the default version is a change of docs/site.json on main.
+name: Site
+
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One layout at a time; a later run carries what an earlier one would.
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  PUBLISHER: https://github.com/${{ github.repository }}/.github/workflows/publish.yml
+  SIGNER: https://github.com/${{ github.repository }}/.github/workflows/site.yml@${{ github.ref }}
+  ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  site:
+    name: 🌐 Site image
+    # Only after a run that published a canary or a release: CI on main, or
+    # Release on its branch. A pull request and a release candidate change no
+    # documentation image of the site.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event != 'pull_request' &&
+        (github.event.workflow_run.name == 'Release' || github.event.workflow_run.head_branch == 'main')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      # main signs on the Sigstore staging instance, as its canary does.
+      TEESTA_SIGSTORE_INSTANCE: staging
+    steps:
+      - name: 📥 Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 🧰 Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      # The canary of teesta, with the cosign that it runs. Nothing is built
+      # with Packer here.
+      - name: 💾 Install teesta
+        uses: ./
+        with:
+          version: canary
+          install-packer: "false"
+
+      - name: 🗺️ Name the versions of the site
+        id: versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' |
+            node docs/scripts/versions.mjs docs/site.json | tee "${RUNNER_TEMP}/versions.tsv"
+          echo "default=$(head -n 1 "${RUNNER_TEMP}/versions.tsv" | cut -f 1)" >> "$GITHUB_OUTPUT"
+
+      # Each image is taken by its digest and only after its signature is
+      # verified: the canary was signed on main on the staging instance, a
+      # release on the branch of its line on the production instance.
+      - name: ✅ Verify the documentation image of every version and take its pages
+        shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export TEESTA_CACHE_DIR="${RUNNER_TEMP}/teesta-cache"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          mkdir -p "${RUNNER_TEMP}/pages"
+          while IFS=$'\t' read -r version branch; do
+            repository="${IMAGE}/docs"
+            if ! docker pull --quiet "${repository}:${version}"; then
+              echo "::error::${repository}:${version} cannot be pulled. Every release has a documentation image; list a release without one under \"hidden\" in docs/site.json"
+              exit 1
+            fi
+            digest="$(docker image inspect --format '{{json .RepoDigests}}' "${repository}:${version}" |
+              jq -er --arg repository "$repository" '[.[] | select(startswith($repository + "@"))][0] | sub("^.*@"; "")')"
+            instance=production
+            if [[ "$version" == canary ]]; then instance=staging; fi
+            teesta verify "${repository}@${digest}" --sigstore-instance "$instance" \
+              --certificate-identity "${PUBLISHER}@refs/heads/${branch}" --certificate-oidc-issuer "$ISSUER"
+            container="$(docker create "${repository}@${digest}")"
+            docker cp --quiet "${container}:/usr/share/nginx/html" "${RUNNER_TEMP}/pages/${version}"
+            docker rm "$container" > /dev/null
+            printf '%s\t%s@%s\n' "$version" "$repository" "$digest" >> "${RUNNER_TEMP}/sources.tsv"
+          done < "${RUNNER_TEMP}/versions.tsv"
+
+      # The image is asked what a browser asks before it is pushed: every
+      # version where the list says, the default at / and its redirect.
+      - name: 🌐 Lay out the site and check what it serves
+        shell: bash
+        env:
+          DEFAULT: ${{ steps.versions.outputs.default }}
+        run: |
+          set -euo pipefail
+          node docs/scripts/site.mjs --default "$DEFAULT" --out "${RUNNER_TEMP}/layout" "${RUNNER_TEMP}"/pages/*
+          docker buildx create --name teesta-site --use
+          docker buildx build --target site --build-context "layout=${RUNNER_TEMP}/layout" \
+            --tag teesta-site:check --load docs
+          docker run --detach --name teesta-site-check --read-only --tmpfs /tmp --publish 127.0.0.1:8080:8080 teesta-site:check
+          for _ in $(seq 1 30); do
+            if curl --fail --silent --output /dev/null http://127.0.0.1:8080/versions.json; then break; fi
+            sleep 1
+          done
+          node docs/scripts/check-site.mjs http://127.0.0.1:8080
+          served="$(curl --fail --silent http://127.0.0.1:8080/versions.json | jq -r '.versions[].version' | sort)"
+          if [[ "$served" != "$(cut -f 1 "${RUNNER_TEMP}/versions.tsv" | sort)" ]]; then
+            echo "the site serves other versions than the ones that were named" >&2
+            exit 1
+          fi
+          docker rm --force teesta-site-check
+
+      - name: 🚚 Push the image for amd64 and arm64
+        id: push
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx build --target site --build-context "layout=${RUNNER_TEMP}/layout" \
+            --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+            --push --metadata-file "${RUNNER_TEMP}/site.json" \
+            --tag "${IMAGE}/site:latest" --tag "${IMAGE}/site:${GITHUB_RUN_NUMBER}" docs
+          digest="$(jq -er '."containerimage.digest"' "${RUNNER_TEMP}/site.json")"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: 🔏 Sign the image with teesta and verify the signature as a user would
+        shell: bash
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DEFAULT: ${{ steps.versions.outputs.default }}
+        run: |
+          set -euo pipefail
+          export TEESTA_CACHE_DIR="${RUNNER_TEMP}/teesta-cache"
+          teesta sign "${IMAGE}/site@${DIGEST}"
+          teesta verify "${IMAGE}/site@${DIGEST}" \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER"
+          {
+            echo "Site: \`${IMAGE}/site:${GITHUB_RUN_NUMBER}@${DIGEST}\`"
+            echo
+            echo "| Version | Address | Documentation image |"
+            echo "| --- | --- | --- |"
+            while IFS=$'\t' read -r version source; do
+              address="/v/${version}/"
+              if [[ "$version" == "$DEFAULT" ]]; then address="/"; fi
+              echo "| ${version} | \`${address}\` | \`${source}\` |"
+            done < "${RUNNER_TEMP}/sources.tsv"
+          } >> "$GITHUB_STEP_SUMMARY"
