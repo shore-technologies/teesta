@@ -1,0 +1,112 @@
+---
+title: AMD SEV-SNP
+description: The sev-snp target builds a guest image for AMD SEV-SNP. Covers its output files, the expected launch digest, the settings, the launch and a boot test in QEMU.
+---
+
+The `sev-snp` target builds a direct-boot guest together with the firmware and launch parameters that its expected `LAUNCH_DIGEST` was computed with.
+
+## 🏗️ Build
+
+```sh
+teesta build sev-snp ./payload --sign
+teesta build sev-snp ./payload --profile qemu
+```
+
+The guest runs the payload and powers off when it exits; see [Boot Sequence](/targets/#boot-sequence). An ELF binary in the payload must be built for `amd64`. The [profile](/targets/#profiles) `qemu` adds a script for a boot test under QEMU to the output; the image and its `LAUNCH_DIGEST` are the same with and without it.
+
+## 📦 Output
+
+`output/sev-snp/` holds five artifacts, one more with the `qemu` profile, and the [build records](/reference/artifacts/):
+
+| Artifact | Content |
+| --- | --- |
+| `vmlinuz` | The guest kernel. |
+| `initrd.cpio.gz` | The initramfs with busybox, the kernel modules, `/init` and the payload. |
+| `cmdline.txt` | The kernel command line. |
+| `firmware.fd` | The firmware binary that `LAUNCH_DIGEST` was computed with. |
+| `launch.json` | The launch parameters that define the measurement. |
+| `run-qemu.sh` | With `--profile qemu` only: the runner that boots the kernel and the initramfs under QEMU, outside a TEE. |
+
+```json title="output/sev-snp/launch.json"
+{
+  "cmdline": "cmdline.txt",
+  "cpuModel": "EPYC-v4",
+  "firmware": "firmware.fd",
+  "initrd": "initrd.cpio.gz",
+  "kernel": "vmlinuz",
+  "kernelHashes": true,
+  "tee": "sev-snp",
+  "vcpus": 1,
+  "version": 1
+}
+```
+
+`firmware.fd` and `launch.json` are for whoever launches the image: they are the firmware and the launch parameters that the expected measurement was computed with. Both are listed in `SHA256SUMS`.
+
+`manifest.json` records the input `payload` first, then these inputs, in this order:
+
+| Name | Kind | Reference |
+| --- | --- | --- |
+| `busybox` | `binary` | `busybox` |
+| `module-tsm` | `file` | `6.8.0-155-generic/kernel/drivers/virt/coco/tsm.ko.zst` |
+| `module-sev-guest` | `file` | The path of `sev-guest.ko.zst` in the same module tree. |
+| `kernel` | `file` | `vmlinuz-6.8.0-155-generic` |
+| `firmware` | `file` | `OVMF.amdsev.fd` |
+
+The kernel version is that of the builder image.
+
+## 📏 Measurements
+
+| Measurement | How it is recorded |
+| --- | --- |
+| `LAUNCH_DIGEST` | Computed with `sev-snp-measure` for `firmware.fd`, the kernel, the initramfs and the command line, with the vCPU count and CPU model of `launch.json` and kernel hashes enabled. |
+
+`LAUNCH_DIGEST` is the expected value only for a guest that is launched with exactly these files and parameters. The payload and the kernel modules are part of the initramfs, so a change to either gives another digest.
+
+## ⚙️ Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `kernel_cmdline` | `console=ttyS0 rdinit=/init` | The kernel command line. |
+| `firmware` | `/usr/share/ovmf/OVMF.amdsev.fd` | The firmware in the builder image that becomes `firmware.fd`. |
+| `sev_vcpus` | `1` | The vCPU count, `vcpus` in `launch.json`. |
+| `sev_vcpu_type` | `EPYC-v4` | The CPU model, `cpuModel` in `launch.json`. |
+| `guest_modules` | `tsm,sev-guest` | The kernel modules that the guest loads. |
+
+Pass a setting with `--setting NAME=VALUE`. The settings shared by all guest images are listed under [Guest Image Settings](/reference/target/#guest-image-settings).
+
+## 🚀 Booting
+
+TEESTA does not launch the image. Whoever operates an AMD SEV-SNP host launches it there as an SEV-SNP guest, with these files and parameters:
+
+| What | From |
+| --- | --- |
+| Firmware | `firmware.fd` |
+| Kernel, initramfs and kernel command line | `vmlinuz`, `initrd.cpio.gz` and the content of `cmdline.txt`, as a direct kernel boot with kernel hashes |
+| vCPU count and CPU model | `vcpus` and `cpuModel` of `launch.json` |
+
+A guest that is launched with another file or parameter reports another launch digest. To compare the digest in the attestation report of a guest with `LAUNCH_DIGEST`, use AMD's attestation tooling or another verifier; see [Validation](/targets/#validation).
+
+The runner of the `qemu` profile is a boot test outside the TEE. It shows that the image boots and that the payload starts:
+
+```sh
+teesta build sev-snp ./payload --profile qemu
+output/sev-snp/run-qemu.sh
+```
+
+The script needs `bash` and `qemu-system-x86_64` 2.9 or later; [Local Boot](/targets/#local-boot) describes its options and its exit status.
+
+| The boot | Value |
+| --- | --- |
+| Files | `vmlinuz` and `initrd.cpio.gz` with the command line of `cmdline.txt`, on QEMU's `q35` machine. `firmware.fd` is not booted. |
+| Memory and vCPUs | 1024 MiB, which `--memory` changes, and the vCPU count of the setting `sev_vcpus`. |
+| Acceleration | KVM when `/dev/kvm` is usable, otherwise software emulation. The runner says which on its standard error. |
+| Devices | The console of the guest on the standard output. No network device. |
+
+The console shows the boot of the image, the output of the payload and its exit status. It shows nothing about memory encryption, the launch digest or attestation. The guest is no SEV-SNP guest, so the console has one line for each kernel module whose device the machine does not have, for example `tee-guest: sev-guest.ko not loaded: No such device`.
+
+## 🧪 Validation
+
+The recorded `LAUNCH_DIGEST` is computed offline and has not been confirmed on SEV-SNP hardware. No image of this target has been launched on an SEV-SNP host.
+
+The runner has booted an image to power-off under QEMU 8.2.2 with KVM, in under two seconds for a payload that prints one line. The other artifacts of a build with the `qemu` profile were byte-identical to those of a build without it.

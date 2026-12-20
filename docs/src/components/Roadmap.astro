@@ -1,0 +1,240 @@
+---
+// One track of the roadmap: its stages in order, as a column on a phone and
+// as a row on a wider screen. Without styles it reads as an ordered list of
+// stages, each with its state, its gate and its items.
+interface Stage {
+	title: string;
+	state: 'now' | 'next' | 'later' | 'tracking';
+	gate: string;
+	items: string[];
+}
+
+interface Props {
+	track: keyof typeof tracks;
+}
+
+const stateLabels = {
+	now: 'Now',
+	next: 'Next',
+	later: 'Later',
+	tracking: 'Tracking',
+};
+
+const tracks = {
+	signing: {
+		label: 'The signing track of the TEESTA roadmap',
+		stages: [
+			{
+				title: 'Canary',
+				state: 'now',
+				gate: 'Published from the main branch.',
+				items: [
+					"Signatures use cosign's default key, ECDSA P-256 today.",
+					'P-384 signatures on request.',
+					"Release files are signed on Sigstore's staging instance.",
+				],
+			},
+			{
+				title: '0.1.0',
+				state: 'next',
+				gate: "Sigstore's public Rekor log signs its checkpoints with P-384.",
+				items: ['The first release outside canary.', "Release files are signed on Sigstore's production instance."],
+			},
+			{
+				title: '1.0.0',
+				state: 'later',
+				gate: "A cosign release with ML-DSA and Sigstore's post-quantum public instance.",
+				items: ['A P-384 signature and an ML-DSA signature side by side.', 'Verification can require either signature or both.'],
+			},
+		],
+	},
+	targets: {
+		label: 'The targets and emulation track of the TEESTA roadmap',
+		stages: [
+			{
+				title: 'Local boot',
+				state: 'now',
+				gate: 'In canary.',
+				items: ['A qemu profile on every target.', 'One script, run-qemu.sh, boots an image under QEMU.', 'OP-TEE as the seventh target.'],
+			},
+			{
+				title: 'Arm CCA on KVM',
+				state: 'tracking',
+				gate: 'QEMU and Linux merge realm support for KVM.',
+				items: ['Launch parameters for hosts with RME.', 'A computed realm initial measurement.'],
+			},
+			{
+				title: 'RISC-V CoVE',
+				state: 'tracking',
+				gate: 'A QEMU release with CoVE guests and KVM support in mainline Linux.',
+				items: ['A target for CoVE guests is evaluated.'],
+			},
+			{
+				title: 'IGVM',
+				state: 'tracking',
+				gate: 'QEMU reads IGVM files for Intel TDX as it does for AMD SEV-SNP.',
+				items: ['IGVM as an output of the sev-snp and tdx targets is evaluated.'],
+			},
+		],
+	},
+} satisfies Record<string, { label: string; stages: Stage[] }>;
+
+const { track } = Astro.props;
+const { label, stages } = tracks[track];
+---
+
+<ol class="roadmap not-content" aria-label={label} style={`--stages: ${stages.length}`}>
+	{stages.map((stage) => (
+		<li class={`stage ${stage.state}`}>
+			<span class="marker" aria-hidden="true" />
+			<p class="state">{stateLabels[stage.state]}</p>
+			<p class="title">{stage.title}</p>
+			<p class="gate">
+				<span class="gate-label">Gate:</span> {stage.gate}
+			</p>
+			<ul>
+				{stage.items.map((item) => (
+					<li>{item}</li>
+				))}
+			</ul>
+		</li>
+	))}
+</ol>
+
+<style>
+	.roadmap {
+		--rail: var(--sl-color-gray-5);
+		--marker: 0.9rem;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 0;
+		margin: 1.5rem 0 2rem;
+		padding: 0;
+		list-style: none;
+	}
+
+	/* A column: the rail runs down the left side, through the markers. */
+	.stage {
+		position: relative;
+		margin: 0;
+		padding: 0 0 1.75rem 2rem;
+	}
+
+	.stage::before {
+		position: absolute;
+		top: 0.35rem;
+		bottom: -0.35rem;
+		left: calc(var(--marker) / 2 - 1px);
+		width: 2px;
+		background: var(--rail);
+		content: '';
+	}
+
+	.stage:last-child {
+		padding-bottom: 0;
+	}
+
+	.stage:last-child::before {
+		display: none;
+	}
+
+	.marker {
+		position: absolute;
+		top: 0.35rem;
+		left: 0;
+		box-sizing: border-box;
+		width: var(--marker);
+		height: var(--marker);
+		border: 2px solid var(--sl-color-gray-3);
+		border-radius: 50%;
+		background: var(--sl-color-bg);
+	}
+
+	.now .marker {
+		border-color: var(--sl-color-text-accent);
+		background: var(--sl-color-text-accent);
+	}
+
+	.next .marker {
+		border-color: var(--sl-color-text-accent);
+	}
+
+	.tracking .marker {
+		border-style: dashed;
+		border-color: var(--teesta-gold-deep);
+	}
+
+	.stage p {
+		margin: 0;
+	}
+
+	.state {
+		font-size: var(--sl-text-xs);
+		font-weight: 600;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+		color: var(--sl-color-gray-3);
+	}
+
+	.now .state,
+	.next .state {
+		color: var(--sl-color-text-accent);
+	}
+
+	.title {
+		margin-top: 0.15rem;
+		font-size: var(--sl-text-xl);
+		font-weight: 600;
+		line-height: 1.3;
+		color: var(--sl-color-white);
+	}
+
+	.stage .gate {
+		margin-top: 0.5rem;
+		font-size: var(--sl-text-sm);
+		line-height: 1.55;
+		color: var(--sl-color-gray-2);
+	}
+
+	.gate-label {
+		font-weight: 600;
+		color: var(--sl-color-white);
+	}
+
+	.stage ul {
+		margin: 0.6rem 0 0;
+		padding: 0 0 0 1.1rem;
+		font-size: var(--sl-text-sm);
+		line-height: 1.55;
+		color: var(--sl-color-gray-2);
+	}
+
+	.stage ul li {
+		margin: 0.25rem 0 0;
+	}
+
+	/* A row: the rail runs along the top, and each stage hangs below it. */
+	@media (min-width: 50rem) {
+		.roadmap {
+			grid-template-columns: repeat(var(--stages), minmax(0, 1fr));
+			gap: 1.5rem;
+		}
+
+		.stage {
+			padding: 1.75rem 0 0;
+		}
+
+		.stage::before {
+			top: calc(var(--marker) / 2 - 1px);
+			right: -1.5rem;
+			bottom: auto;
+			left: 0.35rem;
+			width: auto;
+			height: 2px;
+		}
+
+		.marker {
+			top: 0;
+		}
+	}
+</style>

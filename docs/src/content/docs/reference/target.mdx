@@ -1,0 +1,176 @@
+---
+title: Targets Reference
+description: "Reference for TEESTA targets: the target directory and its variables, guest image settings, profiles, and how to write a custom target file."
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+A target is its pipeline. In the pipeline that the binary embeds, each target has one directory, `extensions/<target>/`, that is named like the target and holds the target file and the pipeline that builds the image. Built-in targets use the same structure as [target extensions](/reference/extension/#target-extensions), so a project can add a target or replace an entire build pipeline without changing TEESTA itself. This page is for authors of targets; the settings of each built-in target are in its [target guide](/targets/).
+
+## 📂 Target Directory
+
+| File | Content |
+| --- | --- |
+| `target.pkrvars.hcl` | The target file: a Packer variable file with the [target variables](#target-variables). |
+| `builder.pkrvars.hcl` | The variables of the builder image: `target`, `base_image` and `builder_version`. |
+| `builder.sh` | The shell provisioner that sets up the builder image. |
+| `pipeline.sh` and the stage scripts | The pipeline. `pipeline.sh` runs the numbered stages in order. |
+
+The built-in directories are `extensions/sev-snp`, `extensions/tdx`, `extensions/cvm`, `extensions/nitro`, `extensions/cca`, `extensions/trusty` and `extensions/optee`. A build runs in the [builder image](/build/#builder-image) of its target, which `teesta build` pulls or builds itself.
+
+## 🏷️ Target Variables
+
+Each target file defines these variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `target` | The stable name of the target and of its output directory. In a target directory, it must match the name of the directory. |
+| `pipeline` | Optional. The target whose pipeline builds the image; see [Custom Target File](#custom-target-file). A target file in its own target directory needs none, and a built-in target must not set one. |
+| `payload_kind`, `payload_source` | The application source. `dir` and `binary` inputs are mounted read-only into the builder. `image` refers to an image in the Docker daemon of the host. An empty `payload_source` names no payload; the caller passes one as the second argument of `teesta build`. |
+| `artifacts` | The exact names that the pipeline must produce in `output/<target>/`. A missing artifact fails the build. |
+| `measurements` | The names that must appear in `measurements.json`. Each one is computed, or explicitly not computed with a reason. |
+| `settings` | Values for the pipeline. They are exported as upper-case environment variables. |
+| `cache_volume`, `docker_socket`, `builder_image` | Optional overrides. |
+| `profiles` | Optional. Comma-separated names of the [profiles](#profiles) that the target offers. |
+| `profile_selection` | Optional. What a build makes of the profiles: `all`, `any` or `one`; see [Profiles](#profiles). |
+
+## ⚙️ Guest Image Settings
+
+The pipelines of `tdx`, `sev-snp`, `cvm` and `cca` build a guest image. They read these settings in addition to their own:
+
+| Setting | Meaning |
+| --- | --- |
+| `payload_entrypoint` | The absolute path of the payload command in the guest. The default is `/payload/run`. |
+| `payload_args` | The arguments of the payload command; see [Payload Arguments](#payload-arguments). |
+| `guest_modules` | The names of the kernel modules that the guest loads, separated by commas, in load order. The `sev-snp` target sets `tsm,sev-guest`, the `tdx` target sets `tsm,tdx-guest`, and the `cvm` target sets `tsm,sev-guest,tdx-guest,nvme,hv_storvsc`. An empty value installs none. |
+| `guest_modules_dir` | The module tree from which the modules are taken. The default is `/lib/modules/<version>` of the kernel in the builder image. |
+
+The following rules apply to the kernel modules:
+
+- The modules that a named module depends on are installed and loaded before it, in load order. The build reads the dependencies from the `modules.dep` file of the module tree.
+- Each installed module, named or added as a dependency, is recorded in `manifest.json` as an input named `module-<name>`.
+- A module that the guest cannot load does not stop the boot. The console has one line for it, such as `tee-guest: tdx-guest.ko not loaded: No such device`. This is the normal result on a machine that does not have the device of the module.
+
+The generated `/init` of these images loads the modules, runs the `init.sh` snippets of add-on extensions and starts the payload; see [Boot Sequence](/targets/#boot-sequence).
+
+The settings of one target, such as the launch parameters of `tdx`, are listed in its [target guide](/targets/).
+
+## ⌨️ Payload Arguments
+
+The setting `payload_args` holds arguments for the payload, separated by spaces.
+
+- The pipelines of `tdx`, `sev-snp`, `cvm` and `cca` append the arguments to the payload entrypoint in the generated guest `/init`.
+- The pipeline of `nitro` applies the arguments to a `binary` payload. It wraps the binary in an image whose `CMD` is the binary followed by the arguments.
+
+## 🎛️ Profiles
+
+A target can offer profiles. A profile is a variant of the target that a build selects with `--profile NAME`. [Profiles](/targets/#profiles) lists those of the built-in targets. Each of them has the profile `qemu`, which writes the script `run-qemu.sh` to the output; see [Local Boot](/targets/#local-boot).
+
+```hcl title="extensions/nitro/target.pkrvars.hcl"
+profiles          = "qemu"
+profile_selection = "any"
+```
+
+| Element | Contract |
+| --- | --- |
+| The variable `profiles` | The names of the profiles of the target, separated by commas. A name consists of letters, digits, `_` and `-`. A target without this variable has no profiles. |
+| The variable `profile_selection` | `all`, the default: every profile is built unless `--profile` selects some. `any`: no profile is built unless `--profile` selects some. `one`: exactly one profile must be selected. |
+| `teesta list` | Prints the profiles of a target after its name, as `profiles: NAME NAME ...`. |
+| `teesta build --profile NAME` | Selects a profile; the option may be repeated. The pipeline of the target receives the selected profiles in the environment variable `PROFILES`, separated by commas, in the order of the target file. |
+| The setting `profiles` | Sets the same value as `--profile`, for example with `--setting profiles=aws-ec2`. It cannot be combined with `--profile`. |
+| `artifacts`, `measurements` | The target declares the artifacts and the measurements of every profile. The pipeline reduces both lists to those of the selected profiles before it packages the output. |
+
+### ☁️ Services
+
+Each profile of the built-in `cvm` target is a cloud service: one way to run the image of the target, with measurements of its own. See [Cloud Confidential VMs](/targets/cvm/).
+
+| Element | Contract |
+| --- | --- |
+| `measurements` | Name a measurement of a service `<service>.<register>`. |
+| `services.json` | The pipeline writes this artifact with one entry for each selected service. |
+
+`services.json` has these fields. They describe a service for whoever runs and attests an instance; TEESTA reads no evidence and checks none of them against a machine.
+
+| Field | Content |
+| --- | --- |
+| `version` | `1`. |
+| `services` | An object with one entry for each service, by service name. |
+| `evidence` | In an entry: the type of evidence that the service itself issues, such as `nitrotpm` or `azure-vtpm`. |
+| `hardware` | In an entry with the evidence type `azure-vtpm`: the TEE whose hardware report the evidence contains, `sev-snp` or `tdx`. |
+| `imageLink` | In an entry: whether the evidence of the service covers the image. `measured`: the evidence reports measurements of the image. `via-vtpm`: a virtual TPM reports them, and the hardware report binds the key of that TPM. `none`: the evidence covers the provider's firmware only. |
+| `measurements` | In an entry: the names of the measurements of the service in `measurements.json`, each of the form `<service>.<register>`. The register is the name under which the evidence reports the value, such as `PCR11` or `PARAVISOR` for the evidence type `azure-vtpm`. |
+| `dependsOn` | In an entry: the parties that the evidence of the service rests on. |
+
+An entry can hold other fields. The pipeline of `cvm` adds the provider, the disk file to register and the registration parameters.
+
+## 📥 Payload Expectations
+
+- `trusty` expects an applet source checkout whose file `teesta-trusty.toml` describes the app and its crates; see the [Trusty target guide](/targets/trusty/#settings).
+- `optee` expects a project directory whose file `teesta-optee.toml` describes its trusted applications and how they are signed; see the [OP-TEE target guide](/targets/optee/#project-file).
+- `nitro` expects a Docker build context, a container image or a binary. It wraps a binary in a scratch image.
+- `tdx`, `sev-snp`, `cvm` and `cca` package a guest filesystem into an initramfs.
+
+For the guest images, the payload entrypoint must be executable, and any ELF binary must match the guest architecture.
+
+The built-in targets name no payload, and each of them needs one. Without a payload, a build only prepares the builder image of the target; see [Prepare Only](/build/#prepare-only).
+
+## 🎯 Add a Target
+
+A new target is a new [target directory](#target-directory) with a pipeline of its own. When an existing pipeline fits, a [custom target file](#custom-target-file) that names this pipeline is enough.
+
+<Steps>
+
+1. Create the directory `<target>/` with `target.pkrvars.hcl`, `builder.pkrvars.hcl`, `builder.sh`, `pipeline.sh` and its stages. The directory is a [target extension](/reference/extension/#target-extensions), or `extensions/<target>/` in an [ejected pipeline](/build/ejecting/).
+
+2. Declare only the exact artifacts and measurements that are needed, and document how to deploy or boot them.
+
+3. Check that the target is listed, then build it. The first build also builds its builder image:
+
+   ```sh
+   teesta list --extension ./custom-target
+   teesta build custom-target ./payload --extension ./custom-target
+   ```
+
+</Steps>
+
+## 📝 Custom Target File
+
+`teesta build` accepts the path of a target file in place of a target name. A target file outside a target directory names the pipeline that it builds with:
+
+```hcl title="my-target.pkrvars.hcl"
+target         = "my-sev"
+pipeline       = "sev-snp"
+payload_kind   = "dir"
+payload_source = ""
+artifacts      = ["vmlinuz", "initrd.cpio.gz", "cmdline.txt", "firmware.fd", "launch.json"]
+measurements   = ["LAUNCH_DIGEST"]
+settings = {
+  kernel_cmdline = "console=ttyS0 rdinit=/init quiet"
+}
+```
+
+```sh
+teesta build ./my-target.pkrvars.hcl ./app
+```
+
+| Variable | Contract |
+| --- | --- |
+| `pipeline` | The name of a built-in target, or of a target that is supplied with `--extension`. The build uses the `pipeline.sh`, the stages and the builder image of that target. |
+| `target` | A name that differs from every built-in target and from every target of an extension. The build writes to `output/<target>/`, here `output/my-sev/`. |
+
+These are usage errors with exit status `2`:
+
+| Cause | Message |
+| --- | --- |
+| The file names no pipeline | `target file <path> names no pipeline: add pipeline = "TARGET" with the target whose pipeline it builds with (cca, cvm, nitro, optee, sev-snp, tdx, trusty)` |
+| The pipeline is not the name of a target | `unknown pipeline "<name>"` |
+| The file has the name of a built-in target | `target file <path> is named like the built-in target <name>; give it another target name` |
+
+The records of such a build hold the name of the target and the name of the pipeline; see [Manifest](/reference/artifacts/#manifest).
+
+For the pipeline of `trusty`, the settings `trusty_project`, `app_mode`, `registration_file` and `registration_anchor` have a default for each profile, and a target file or `--setting` overrides them: use the actual project and registration file from the manifest of the board. Do not assume that the generic manifest has the vendor tree or the key layout. The applet says in its own file how a loadable app is signed; see [Signing](/targets/trusty/#signing).
+
+## 🧭 Related Pages
+
+- [Extensions Reference](/reference/extension/) describes the hooks of an add-on extension and the layout of a target extension.
+- [Artifacts Reference](/reference/artifacts/) describes `manifest.json`, `measurements.json` and `SHA256SUMS`.

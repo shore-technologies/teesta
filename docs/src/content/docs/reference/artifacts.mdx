@@ -1,0 +1,126 @@
+---
+title: Artifacts Reference
+description: "Reference for the files that every TEESTA build writes: checksum lists, the manifest, expected measurements, the provenance statement and cosign bundles."
+---
+
+A `teesta build` writes its results to `output/<target>/`; `--output DIR` replaces `output`. This page describes the files that every target has in common. The artifacts, measurements and settings of one target are in its [target guide](/targets/).
+
+## 📦 Files
+
+| File | Written | Content |
+| --- | --- | --- |
+| The target's artifacts | Always | The files that the target declares. A missing artifact fails the build. |
+| `SHA256SUMS` | Always | The SHA-256 checksums of the artifacts, `manifest.json` and `measurements.json`. |
+| `manifest.json` | Always | The target, payload, inputs with digests, tool versions and artifact digests. |
+| `measurements.json` | Always | The expected measurements of the image, computed offline. |
+| `provenance.json` | Always | An in-toto Statement v1 with the SLSA provenance v1 predicate. |
+| `payload.sigstore.json` | With `--verify-payload` and a binary payload | A copy of the verified cosign bundle of the payload. It is listed in `SHA256SUMS`. |
+| `payload-bundles/<path>.sigstore.json` | With `--verify-payload` and a directory payload | A copy of the verified cosign bundle of each signed file of the directory, under the path of the file. Each is listed in `SHA256SUMS`. |
+| `SHA384SUMS` | With `--checksums sha384` | SHA-384 checksums of the files in `SHA256SUMS`. It is listed in `SHA256SUMS`. |
+| `SHA256SUMS.sigstore.json` | With `--sign` or `teesta sign` | The cosign signature bundle for `SHA256SUMS`. |
+| `SHA384SUMS.sigstore.json` | With `--checksums sha384` and signing | The cosign signature bundle for `SHA384SUMS`. |
+| `provenance.sigstore.json` | With `--sign` or `teesta sign` | The cosign bundle with the SLSA provenance attestation. |
+
+Two properties hold for every build:
+
+- Signing keys that a pipeline uses stay in the temporary build workspace. They are never copied to the output directory.
+- The files are owned by the user who invoked the build.
+
+## 🔢 Checksum Lists
+
+`SHA256SUMS` is in the format of `sha256sum`. It covers the declared artifacts, extra files that extension stages record, `measurements.json` and `manifest.json`, plus `payload.sigstore.json` and `SHA384SUMS` when they exist. It does not list itself, `provenance.json` or any cosign bundle.
+
+```text title="output/sev-snp/SHA256SUMS"
+83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd  vmlinuz
+8bd69373b15c1b1cf6ef91e0fdb51e7f5979aac7bcd4a3b0091311c8ab92e312  initrd.cpio.gz
+ddb6e6278468ce9a0da0de754a3991c5ea042fd9495f021c9b5156939712c653  cmdline.txt
+a50b4bca32ad9c040702d11b9b1dab221324eda84281e853ed6a013ee84bee9d  firmware.fd
+e8804e679626ae656120db39a5b949645a5a863967b1640524bb6d917fd85d58  launch.json
+a54a9b5c200e6ef22cc84764cc01020bf02da80a7d656182683e9d2b6c4aabfa  measurements.json
+06c04a92832201eeacf33d09e8766e62f3721d8e74cfaa2ba3ed80e593e19b73  manifest.json
+```
+
+The digests of an image depend on its inputs, so expect other values in your build.
+
+`SHA384SUMS` covers the files in `SHA256SUMS`, except the two checksum lists themselves. TEESTA signs `SHA256SUMS` and, when present, `SHA384SUMS`; verification checks both lists and their bundles. `--checksums sha384` requires the SHA-384 list. See [Sign a Build](/sign/) and [Verify a Build](/verify/build/).
+
+## 🧾 Manifest
+
+| Key | Content |
+| --- | --- |
+| `target` | The name of the target. |
+| `pipeline` | The name of the pipeline. The key is present only when the build came from a [custom target file](/reference/target/#custom-target-file). |
+| `payload` | The `kind` and the `reference` of the payload. |
+| `inputs` | The inputs of the build. Each has a `name`, a `kind`, a `reference` and a `digest`. |
+| `tools` | The versions of the tools that the pipeline recorded, by tool name. |
+| `artifacts` | The declared artifacts. Each has a `name`, a `sha256` digest and a `size` in bytes. |
+| `measurements` | The name of the measurements file, `measurements.json`. |
+
+A pipeline can add an object with data of its own. The key of the object is the name of the pipeline: a `trusty` build records its `project`, `profile`, `variant`, `signing_key` and `crates` under `trusty`, and an `optee` build its `config`, `platform`, `signing_key`, `start` and `trusted_applications` under `optee`.
+
+The record of a build from a target file `my-sev` that names the pipeline `sev-snp` holds both names:
+
+```json title="output/my-sev/manifest.json"
+"pipeline": "sev-snp",
+"target": "my-sev",
+```
+
+The inputs include:
+
+| Input | Kind | Meaning |
+| --- | --- | --- |
+| `payload` | The payload kind | The payload. It comes first. A `dir` payload has one digest for the whole directory, not one per file. |
+| `module-<name>` | `file` | One kernel module that the guest loads, including modules installed as dependencies. |
+| Sources of the pipeline | | The kernel, firmware and other sources that the pipeline fetches or takes from its builder image. |
+| An add-on extension | `extension` | The digest of the directory tree of the extension. |
+| `builder-image` | `image` | The [builder image](/build/#builder-image) that the build ran in. For a published image, the reference is its name with the version tag and the digest is its registry digest. For an image of the machine, the reference is its local name and the digest is its image ID. It comes last. |
+| `builder-base` | `image` | Present when add-on builder scripts ran: the image that they ran on top of, stated like `builder-image`. `builder-image` is then the derived image of the machine. |
+
+The record of a `sev-snp` build whose payload is a directory named `hello` begins its inputs with that directory:
+
+```json title="output/sev-snp/manifest.json"
+"inputs": [
+  {
+    "digest": "sha256:c97ba8508d41cd3def15250b0a8b74c3c0200c1a9eb3ecfb87065e0da61c897a",
+    "kind": "dir",
+    "name": "payload",
+    "reference": "hello"
+  },
+  {
+    "digest": "sha256:dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14",
+    "kind": "binary",
+    "name": "busybox",
+    "reference": "busybox"
+  },
+```
+
+and states the payload as:
+
+```json title="output/sev-snp/manifest.json"
+"payload": {
+  "kind": "dir",
+  "reference": "hello"
+},
+```
+
+## 📏 Measurements
+
+`measurements.json` holds the target and one entry for each measurement. It holds the key `pipeline` under the same rule as `manifest.json`. An entry is either `computed`, with an algorithm, a value and a method, or `not-computed`, with a reason. The pipeline never substitutes a placeholder for a value that it cannot compute.
+
+The values are computed offline. They are expectations, not evidence that a machine runs the image. TEESTA does not collect or appraise attestation evidence: to compare the values with what a TEE reports, use the attestation tooling of the vendor or the cloud provider, or another verifier, with the signed record as the reference. `teesta verify` checks that the file is the one that the signed provenance names; see [Verify a Build](/verify/build/). For the state of each target, see [Validation](/targets/#validation).
+
+## 📜 Provenance
+
+The statement binds the parts of a build to each other:
+
+- Its subjects are the files of `SHA256SUMS` and the digest of `SHA256SUMS` itself. With a SHA-384 list, the subjects of the files that both lists cover carry both digests.
+- Its resolved dependencies are the inputs of `manifest.json`, by name and digest.
+- Its byproducts are the manifest and the expected measurements.
+- Its parameters, `externalParameters`, are the target as `target`, the payload kind as `payloadKind` and, under `settings`, the names of the settings and a SHA-256 digest of the settings. They hold `pipeline` under the same rule as `manifest.json`. Raw setting values and local paths are not recorded.
+- It records the tool versions of the manifest, the cosign version when cosign verified a payload or signed, and the payload verification record when one was produced. That record lists each verified file with its path, its digest, the digest of its bundle and the identity of its signer; see [Verify a Payload](/verify/payload/).
+
+When cosign signs the attestation, the statement is recorded in Rekor. On Sigstore's public instances that record is public and permanent; use a private instance when those details must not be public.
+
+## 🧩 Extension Stage Files
+
+A stage of an [add-on extension](/build/customizing/#add-on-extensions) can write an extra file to the output directory. Such a file is covered by `SHA256SUMS`. It does not appear in the `artifacts` list of `manifest.json`.

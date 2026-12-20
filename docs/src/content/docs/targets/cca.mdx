@@ -1,0 +1,81 @@
+---
+title: Arm CCA
+description: The cca target builds an Arm CCA development stack for QEMU, so that a payload boots in a realm without CCA hardware. Covers its output, settings and booting.
+---
+
+The `cca` target builds an Arm CCA stack for QEMU: TF-A, TF-RMM, a host kernel and kvmtool. The payload runs in a realm. The target is a development path; its keys are public test values.
+
+## 🏗️ Build
+
+```sh
+teesta build cca ./realm-payload --sign
+```
+
+The build is long and uses the `tee-cca-cache` Docker volume for its sources. The realm runs the payload and powers off when it exits; see [Boot Sequence](/targets/#boot-sequence). The guest architecture is `arm64`, so an ELF binary in the payload must be built for it.
+
+The target has one [profile](/targets/#profiles), `qemu`, and every build makes it. `--profile qemu` is accepted and changes nothing.
+
+## 📦 Output
+
+`output/cca/` holds six artifacts and the [build records](/reference/artifacts/):
+
+| Artifact | Content |
+| --- | --- |
+| `flash.bin` | The firmware image with TF-A and TF-RMM. |
+| `Image` | The kernel, used by the CCA host and by the realm. |
+| `host-initrd.cpio.gz` | The initramfs of the CCA host. It holds kvmtool and the realm's kernel, initramfs and command line. |
+| `realm-initrd.cpio.gz` | The initramfs of the realm, with the payload. |
+| `realm-cmdline.txt` | The kernel command line of the realm. |
+| `run-qemu.sh` | The runner, which every build writes. It boots the stack under QEMU and, inside it, the realm. |
+
+## 📏 Measurements
+
+| Measurement | How it is recorded |
+| --- | --- |
+| `RIM` | Not computed. The realm initial measurement depends on the memory layout, device tree and realm parameters that kvmtool generates at launch. |
+| `realm_kernel_sha256`, `realm_initrd_sha256`, `realm_cmdline_sha256` | SHA-256 digests of the realm's kernel, initramfs and command line. A realm token does not report them. |
+
+## ⚙️ Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `realm_cmdline` | `console=hvc0 quiet loglevel=4` | The kernel command line of the realm. |
+| `payload_entrypoint` | `/payload/run` | The absolute path of the payload command in the realm. |
+
+## 🚀 Booting
+
+The runner of the output boots the stack under QEMU's emulation of Arm CCA:
+
+```sh
+teesta build cca ./realm-payload
+output/cca/run-qemu.sh
+```
+
+The script needs `bash` and `qemu-system-aarch64` 9.0 or later, for its emulation of the Realm Management Extension (FEAT_RME); [Local Boot](/targets/#local-boot) describes its options and its exit status.
+
+| The boot | Value |
+| --- | --- |
+| Files | TF-A and TF-RMM from `flash.bin`, and the CCA host from `Image` and `host-initrd.cpio.gz`. The host starts the realm with the payload. |
+| Memory and vCPUs | 3072 MiB and four vCPUs for the CCA host; 512 MiB and one vCPU for the realm. |
+| Acceleration | None. The whole stack is emulated in software, and a boot takes minutes. |
+| Devices | A random-number device for the CCA host. No network device. |
+| Console | Written to `console.log` beside the script. |
+
+The runner also reads these environment variables. The options `--memory` and `--qemu` come before `MEMORY` and `QEMU`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MEMORY` | `3G` | The memory of the CCA host, as QEMU takes it. |
+| `CPU_COUNT` | `4` | The vCPU count of the CCA host. |
+| `REALM_MEM_MIB` | `512` | The memory of the realm in MiB. |
+| `REALM_CPUS` | `1` | The vCPU count of the realm. |
+| `CONSOLE_LOG` | `console.log` beside the script | The file that receives the console. `-` writes it to the standard output. |
+| `QEMU` | `qemu-system-aarch64` | The QEMU binary to run. |
+
+The boot shows that the stack starts and that the realm runs the payload. It is not rooted in hardware: a realm token of this stack is signed with public test keys of TF-A. The runner produces no TEESTA verdict.
+
+## 🧪 Validation
+
+The stack runs under QEMU only. Its platform token and realm attestation key are public test values, so anyone can forge a token of this stack, and `RIM` is not computed. The recorded digests describe the files of the realm; they are not values that a realm reports.
+
+The runner has been checked with stand-ins only. No `cca` image has been built or booted with it.

@@ -2,9 +2,9 @@
 
 Describe what changed and why.
 
-## Affected targets or families
+## Affected targets
 
-List the targets, families, scripts, or documentation affected, or write `N/A`.
+List the targets, scripts, or documentation affected, or write `N/A`.
 
 ## Validation
 

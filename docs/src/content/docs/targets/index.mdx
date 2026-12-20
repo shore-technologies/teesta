@@ -1,0 +1,181 @@
+---
+title: Targets
+description: The TEESTA targets for AMD SEV-SNP, Intel TDX, AWS Nitro Enclaves, Arm CCA, Trusty, OP-TEE and cloud confidential VMs, with profiles, local boot and validation.
+---
+
+import Terminal from '../../../components/Terminal.astro';
+import list from '../../../../assets/renders/list.png';
+
+A target selects a build pipeline and its settings. Run `teesta list` to see the targets of your binary and of any [target extension](/build/customizing/#target-extensions) that you pass.
+
+| Target | Environment | Guide |
+| --- | --- | --- |
+| `sev-snp` | AMD SEV-SNP guest | [AMD SEV-SNP](/targets/sev-snp/) |
+| `tdx` | Intel TDX guest | [Intel TDX](/targets/tdx/) |
+| `nitro` | AWS Nitro Enclaves | [AWS Nitro Enclaves](/targets/nitro/) |
+| `cca` | Arm CCA stack under QEMU | [Arm CCA](/targets/cca/) |
+| `trusty` | Trusty firmware and loadable app | [Trusty](/targets/trusty/) |
+| `cvm` | Confidential VMs on AWS, Google Cloud and Azure | [Cloud Confidential VMs](/targets/cvm/) |
+| `optee` | OP-TEE stack with trusted applications under QEMU | [OP-TEE](/targets/optee/) |
+
+Each guide has the same outline: build, output, measurements, settings, how to boot the image, and what has been validated.
+
+## 🎛️ Profiles
+
+A profile is a variant of a target. The option `--profile NAME` of `teesta build` selects it:
+
+```sh
+teesta build sev-snp ./payload --profile qemu
+teesta build cvm ./service --profile aws-ec2 --profile azure-snp
+teesta build trusty ./applet --profile qemu
+```
+
+| Target | Profiles | Without `--profile` |
+| --- | --- | --- |
+| `sev-snp`, `tdx`, `nitro` | `qemu` | No profile is built: the output holds the image alone. `--profile qemu` adds `run-qemu.sh`, and for `nitro` also `emulator.Dockerfile`. |
+| `cca`, `optee` | `qemu` | The `qemu` profile is built: it is the only one. |
+| `trusty` | `qemu`, `imx95` | The build stops with exit status `2`. A build takes exactly one profile. |
+| `cvm` | `aws-ec2`, `aws-snp`, `gcp-tdx`, `gcp-snp`, `azure-snp`, `azure-tdx`, `qemu` | Every profile is built: the six cloud services and `qemu`. Repeat `--profile` to build some of them; a build that names services only writes no `run-qemu.sh`. |
+
+Every target has the profile `qemu`, which writes the script `run-qemu.sh` to the output; see [Local Boot](#local-boot). Where the profile is optional, it adds files and does not change the image: the other artifacts and the measurements of a build are the same with and without it. The script is an artifact of the build, so it is listed in `SHA256SUMS`, in the manifest and in the signed record.
+
+`teesta list` prints one line for each target: its name and, for a target with profiles, the profiles after it.
+
+<Terminal
+	title="teesta list"
+	image={list}
+	wide
+	alt="Terminal with the output of teesta list: the seven targets cca, cvm, nitro, optee, sev-snp, tdx and trusty, each followed by its profiles as in the table above."
+/>
+
+A selection that the target does not allow is a usage error with exit status `2`:
+
+| Cause | Message |
+| --- | --- |
+| `--profile` for a target without profiles, which only the target of an extension can be | `target <name> has no profiles` |
+| A profile that the target does not have | `target <name> has no profile "<x>"; its profiles are: a, b` |
+| A profile that is given twice | `profile <x> is given more than once` |
+| No profile for `trusty` | `target trusty needs a profile: pass --profile qemu or --profile imx95` |
+| More than one profile for `trusty` | `target trusty builds one profile at a time` |
+| `--profile` together with `--setting profiles=...` | `--profile cannot be combined with the setting profiles` |
+
+The `qemu` profiles of `nitro`, `cca`, `trusty` and `optee` boot under QEMU's emulation of the TEE, which is not rooted in hardware, and the stacks of `cca` and `optee` are built for QEMU only. The `qemu` profiles of `sev-snp`, `tdx` and `cvm` boot outside a TEE.
+
+Two signing keys are public, and a signature with one of them shows nothing about who built the app: the NXP development key, which the `imx95` profile of `trusty` can [sign with](/targets/trusty/#signing), and the development key of OP-TEE, which `optee` can [sign with](/targets/optee/#signing).
+
+## 📦 Build Artifacts
+
+A build writes the artifacts of its target to `output/<target>/`, next to the records that describe them:
+
+| File | Purpose |
+| --- | --- |
+| `manifest.json` | The target, the payload, the inputs with their digests, tool versions and artifact digests. |
+| `measurements.json` | The expected measurements, each computed or marked not computed with a reason. |
+| `SHA256SUMS` | The checksums of the artifacts and the two records. |
+| `provenance.json` | A statement that connects the output with its inputs and measurements. |
+
+With `--sign`, cosign bundles for the checksum list and the provenance are added. [Artifacts Reference](/reference/artifacts/) describes the formats; each target guide lists the artifacts and measurements of its target.
+
+## 🚀 Boot Sequence
+
+The images of `sev-snp`, `tdx`, `cvm`, `cca` and `optee` boot a Linux kernel with an initramfs. The generated `/init` of the initramfs does this, in order:
+
+1. It mounts the pseudo filesystems.
+2. It loads the kernel modules of the TEE guest interface, which the setting `guest_modules` names.
+3. It runs the `init.sh` snippets of [add-on extensions](/build/customizing/#add-on-extensions).
+4. It starts the payload.
+5. It powers off when the payload exits.
+
+The modules are in the image so that software in the payload can use the kernel's TEE interface, for example the TSM report interface in configfs, `/dev/sev-guest` or `/dev/tdx_guest`. Each module is recorded in `manifest.json` as an input named `module-<name>`. TEESTA puts nothing else of its own into an image.
+
+The guest has a BusyBox shell and no service manager. The payload command is the only process that `/init` starts, so a payload that runs services starts and supervises them itself. The console has the line `tee-guest: starting <command>` before the payload and `tee-guest: payload exited with <status>` after it.
+
+In an `optee` image, the Linux of the normal world boots this way: `/init` starts `tee-supplicant` before step 3, and the payload command is the start command of the project; see [OP-TEE](/targets/optee/).
+
+The enclave image of `nitro` is built from the payload alone. The `trusty` target builds the payload into firmware or into a loadable app.
+
+Every built-in target needs a payload. Without one, `teesta build` prepares the builder image of the target and stops; see [Prepare Only](/build/#prepare-only).
+
+## 🖥️ Local Boot
+
+The `qemu` profile of a target writes one script to the output, the runner `run-qemu.sh`. It boots the image of the build under QEMU on the machine:
+
+```sh
+teesta build sev-snp ./payload --profile qemu
+output/sev-snp/run-qemu.sh
+```
+
+The runner is a boot test. It never starts a real SEV-SNP, TDX or Nitro Enclave guest, also on a host that could: it does not use QEMU's `sev-snp-guest` or `tdx-guest` objects or the `nitro` accelerator. Launching an image in its TEE stays with the tooling of whoever operates the host, and for `sev-snp` and `tdx` with the files `firmware.fd` and `launch.json`.
+
+Every runner takes these options, and the runner of `trusty` [one more](/targets/trusty/#booting):
+
+```text
+output/<target>/run-qemu.sh [--memory MIB] [--timeout SECONDS] [--qemu PATH] [-- QEMU arguments]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--memory MIB` | The memory of the guest. The guide of the target states the default. |
+| `--timeout SECONDS` | Stops the boot when the guest has not powered off in time. The default, `0`, sets no limit. |
+| `--qemu PATH` | The QEMU binary to run. The default is the one on the `PATH`. |
+| `-- ARGUMENTS` | Further arguments for QEMU. |
+| `--help` | Prints the options of the runner. |
+
+The values of the build, such as the file names, the memory, the vCPU count and the kernel command line, are written into the script, and it reads no other file for them. Where `sha256sum` is installed, the runner checks the files that it boots against the `SHA256SUMS` beside it and boots nothing that does not match.
+
+The first line that a runner prints states what the boot is:
+
+| Targets | First line |
+| --- | --- |
+| `sev-snp`, `tdx`, `cvm` | `Booting <target> under QEMU, outside a TEE: nothing is measured` |
+| `nitro`, `cca`, `trusty`, `optee` | `Booting <target> under QEMU's emulation of <TEE>: not rooted in hardware`, where the TEE is AWS Nitro Enclaves, Arm CCA or Arm TrustZone |
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The guest powered off. |
+| `1` | A file does not match `SHA256SUMS`, QEMU is missing or too old, or the timeout passed. |
+| `2` | Usage error. |
+
+Exit status `0` says that the guest powered off, not that the payload succeeded. The status of the payload is on the console, in the line `tee-guest: payload exited with <status>` of the generated `/init`; see [Boot Sequence](#boot-sequence).
+
+Every runner needs `bash`, and a QEMU of at least this version:
+
+| Target | QEMU | Also needed |
+| --- | --- | --- |
+| `sev-snp`, `tdx` | `qemu-system-x86_64` 2.9 or later | |
+| `cvm` | `qemu-system-x86_64` 2.9 or later | For a software TPM: `swtpm` and QEMU 2.11 or later. |
+| `nitro` | QEMU 9.2 or later with the `nitro-enclave` machine. The image of `emulator.Dockerfile` holds QEMU 11.1.2. | Docker, KVM and the vsock device of the host. |
+| `cca` | `qemu-system-aarch64` 9.0 or later | |
+| `optee` | `qemu-system-aarch64` 6.0 or later | |
+| `trusty` | The QEMU of the Trusty source tree | Docker, the builder image and the source volume of the build. |
+
+Of these versions, only QEMU 8.2.2 and 11.1.2 have been run. The other numbers come from the release history of QEMU.
+
+## 🧪 Validation
+
+`measurements.json` holds expected values that the build computes offline. None of these values has been confirmed on TEE hardware or on a cloud service.
+
+TEESTA does not collect or appraise attestation evidence. To compare the recorded values with what a TEE reports, use the attestation tooling of the vendor or the cloud provider, or another verifier, with the signed record as the reference.
+
+| Target | What the record holds | Limits |
+| --- | --- | --- |
+| `sev-snp` | `LAUNCH_DIGEST`, computed. | No image has been launched on SEV-SNP hardware. |
+| `tdx` | `MRTD`, `RTMR1` and `RTMR2`, computed. `RTMR0` is not computed. | No image has been launched on a TDX host. |
+| `nitro` | `PCR0`, `PCR1` and `PCR2`, computed by `nitro-cli`. The `qemu` profile does not change them. | No enclave has been run on AWS. The `qemu` profile runs the image under QEMU's emulation, which is not AWS's isolation. |
+| `cca` | Digests of the realm's kernel, initramfs and command line. `RIM` is not computed. | The stack runs under QEMU, and its keys are public test values. |
+| `cvm` | Values for `aws-ec2`, `azure-snp` and `azure-tdx`. The values that describe a provider's firmware are not computed. | No disk has been registered or run on AWS, Google Cloud or Azure. |
+| `trusty` | The digests of the artifacts. | TEESTA's checks load no app on a board. |
+| `optee` | Digests of the firmware, the kernel, the initramfs, the command line and each trusted application. None is a launch measurement. | The stack has run under QEMU's emulation only, not on hardware. The attestation features of OP-TEE are not used or recorded. |
+
+A [local boot](#local-boot) shows that the image starts. It produces no TEESTA verdict, and outside a TEE it measures nothing. These boots have been run with the runners:
+
+| Target | What has been run |
+| --- | --- |
+| `sev-snp`, `tdx` | A boot to power-off with KVM under QEMU 8.2.2, with a payload that prints one line. |
+| `cvm` | A boot to power-off with KVM under QEMU 8.2.2 and `swtpm` 0.7.3. PCR 11 of the software TPM equalled the recorded `azure-snp.PCR11`, which confirms the computed value against a software TPM and the firmware of the output, not against Azure. |
+| `optee` | A build and a boot to power-off under QEMU 8.2.2, with the `hello_world` example of `optee_examples` 4.11.0 and with each of the two signing choices. |
+| `nitro` | The image of `emulator.Dockerfile` builds, and the refusals of the runner have been run in it. No enclave has been booted with the runner: the machine of the checks has no vsock device. |
+| `cca` | The runner has been checked with stand-ins only. No `cca` image has been built or booted with it. |
+| `trusty` | The runner has been checked with stand-ins only. No Trusty firmware has been built or booted with it. |
+
+The "Validation" section of each target guide states the limits of that target.

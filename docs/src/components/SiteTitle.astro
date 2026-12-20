@@ -3,16 +3,23 @@
 // astro.config.mjs. It renders the logo and the name with its first three
 // letters, TEE, in the accent colour.
 //
-// The image is the same file that the `logo` option in astro.config.mjs names.
-import logo from '../../assets/logo.svg';
+// The mark is the same file that the `logo` option in astro.config.mjs names.
+// It is inlined so that its seedling can sway: on every page the mark is the
+// finished logo, and the sprout moves in a breeze from time to time.
+import logoSvg from '../../assets/logo.svg?raw';
 
 const { siteTitle, siteTitleHref } = Astro.locals.starlightRoute;
 const emphasis = siteTitle.slice(0, 3);
 const rest = siteTitle.slice(3);
+// The link carries the name, so the mark needs no title of its own.
+const markSvg = logoSvg
+	.replace('fill-rule="evenodd" role="img" aria-labelledby="title description"', 'fill-rule="evenodd" class="site-mark" aria-hidden="true" focusable="false"')
+	.replace(/\s*<title[^>]*>[^<]*<\/title>/, '')
+	.replace(/\s*<desc[^>]*>[^<]*<\/desc>/, '');
 ---
 
 <a href={siteTitleHref} class="site-title sl-flex" aria-label={siteTitle}>
-	<img src={logo.src} width={logo.width} height={logo.height} alt="" />
+	<span class="mark" set:html={markSvg} />
 	<span class="name" translate="no"><span class="emphasis">{emphasis}</span>{rest}</span>
 </a>
 
@@ -33,11 +40,55 @@ const rest = siteTitle.slice(3);
 	.emphasis {
 		color: var(--teesta-title-accent, var(--sl-color-text-accent));
 	}
-	img {
+	.mark {
+		flex: 0 0 auto;
+		display: block;
 		height: calc(var(--sl-nav-height) - 2 * var(--sl-nav-pad-y));
-		width: auto;
-		max-width: 100%;
-		object-fit: contain;
-		object-position: 0 50%;
+		aspect-ratio: 1;
+		line-height: 0;
+	}
+	.mark :global(svg.site-mark) {
+		display: block;
+		width: 100%;
+		height: 100%;
+		overflow: visible;
+	}
+
+	/*
+	 * Two gusts in a cycle, with rest in between. The mark is small here, so
+	 * the sway is wider than that of the large mark on the landing page.
+	 */
+	@keyframes site-mark-breeze {
+		0%, 34%, 46%, 78%, 100% { transform: rotate(0deg) skewX(0deg); }
+		36% { transform: rotate(-7deg) skewX(-2deg); }
+		38.5% { transform: rotate(5deg) skewX(1.5deg); }
+		41% { transform: rotate(-3deg) skewX(-0.8deg); }
+		43.5% { transform: rotate(1.5deg) skewX(0.4deg); }
+		80% { transform: rotate(-4deg) skewX(-1deg); }
+		82.5% { transform: rotate(2.5deg) skewX(0.6deg); }
+		85% { transform: rotate(0deg) skewX(0deg); }
+	}
+
+	/* One gust, for a pointer or the keyboard focus on the title. */
+	@keyframes site-mark-gust {
+		0%, 100% { transform: rotate(0deg) skewX(0deg); }
+		18% { transform: rotate(-7deg) skewX(-2deg); }
+		42% { transform: rotate(5deg) skewX(1.5deg); }
+		66% { transform: rotate(-3deg) skewX(-0.8deg); }
+		86% { transform: rotate(1.5deg) skewX(0.4deg); }
+	}
+
+	@media (prefers-reduced-motion: no-preference) {
+		.mark :global(.sprout) {
+			transform-box: fill-box;
+			transform-origin: 49% 100%;
+			animation: site-mark-breeze 14s ease-in-out 1.5s infinite;
+		}
+
+		/* The gust starts at once; the breeze goes on after it. */
+		.site-title:hover .mark :global(.sprout),
+		.site-title:focus-visible .mark :global(.sprout) {
+			animation: site-mark-gust 1.4s ease-in-out, site-mark-breeze 14s ease-in-out 1.4s infinite;
+		}
 	}
 </style>

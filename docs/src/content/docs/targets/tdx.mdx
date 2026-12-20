@@ -1,0 +1,105 @@
+---
+title: Intel TDX
+description: The tdx target builds a guest image for Intel TDX. Covers its output files, the expected measurements, the settings, the launch and a boot test in QEMU.
+---
+
+The `tdx` target builds a guest kernel image together with the TDVF firmware and launch parameters that its expected `MRTD`, `RTMR1` and `RTMR2` were computed with.
+
+## 🏗️ Build
+
+```sh
+teesta build tdx ./payload --sign
+teesta build tdx ./payload --profile qemu
+```
+
+The guest runs the payload and powers off when it exits; see [Boot Sequence](/targets/#boot-sequence). An ELF binary in the payload must be built for `amd64`. The [profile](/targets/#profiles) `qemu` adds a script for a boot test under QEMU to the output; the image and its measurements are the same with and without it.
+
+## 📦 Output
+
+`output/tdx/` holds six artifacts, one more with the `qemu` profile, and the [build records](/reference/artifacts/):
+
+| Artifact | Content |
+| --- | --- |
+| `guest.efi` | The unified kernel image. |
+| `vmlinuz` | The guest kernel. |
+| `initrd.cpio.gz` | The initramfs with busybox, the kernel modules, `/init` and the payload. |
+| `cmdline.txt` | The kernel command line. |
+| `firmware.fd` | The TDVF firmware binary that `MRTD` was computed from. |
+| `launch.json` | The launch parameters of a direct kernel boot. |
+| `run-qemu.sh` | With `--profile qemu` only: the runner that boots the kernel and the initramfs under QEMU, outside a TEE. |
+
+```json title="output/tdx/launch.json"
+{
+  "cmdline": "cmdline.txt",
+  "firmware": "firmware.fd",
+  "initrd": "initrd.cpio.gz",
+  "kernel": "vmlinuz",
+  "minMemoryMiB": 2817,
+  "tee": "tdx",
+  "vcpus": 1,
+  "version": 1
+}
+```
+
+`minMemoryMiB` is the least guest memory for which `RTMR1` and `RTMR2` hold. A TD runs on the CPU model of the host, so the file names no CPU model. `firmware.fd` and `launch.json` are for whoever launches the image: they are the firmware and the launch parameters that the expected measurements were computed with. Both are listed in `SHA256SUMS`.
+
+`manifest.json` records the inputs `payload`, `busybox`, `module-tsm`, `module-tdx-guest`, `kernel` and `firmware` (`OVMF.fd`).
+
+## 📏 Measurements
+
+| Measurement | How it is recorded |
+| --- | --- |
+| `MRTD` | Computed from the TDVF metadata of `firmware.fd`. |
+| `RTMR1`, `RTMR2` | Computed for a direct kernel boot of the kernel, the initramfs and the command line, with more than 2.75 GiB of memory. |
+| `RTMR0` | Not computed. It depends on the TD configuration that the host supplies. |
+
+The values are the expected ones only for a TD that is launched with this firmware, kernel, initramfs and command line, and with the parameters of `launch.json`. They do not describe booting `guest.efi` from a cloud disk; see [Cloud Confidential VMs](/targets/cvm/) for that. The payload and the kernel modules are part of the initramfs, so a change to either gives other `RTMR` values.
+
+## ⚙️ Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `kernel_cmdline` | `console=ttyS0 rdinit=/init` | The kernel command line. |
+| `firmware` | `/usr/share/ovmf/OVMF.fd` | The TDVF firmware in the builder image. `MRTD` is computed from it, and it becomes `firmware.fd`. |
+| `tdx_vcpus` | `1` | The number of vCPUs of the TD, `vcpus` in `launch.json`. |
+| `tdx_min_memory_mib` | `2817` | The least guest memory in MiB for which `RTMR1` and `RTMR2` hold, `minMemoryMiB` in `launch.json`. At least 256. |
+| `guest_modules` | `tsm,tdx-guest` | The kernel modules that the guest loads. |
+
+Pass a setting with `--setting NAME=VALUE`. The settings shared by all guest images are listed under [Guest Image Settings](/reference/target/#guest-image-settings).
+
+## 🚀 Booting
+
+TEESTA does not launch the image. Whoever operates an Intel TDX host launches it there as a TD, with these files and parameters:
+
+| What | From |
+| --- | --- |
+| Firmware | `firmware.fd` |
+| Kernel, initramfs and kernel command line | `vmlinuz`, `initrd.cpio.gz` and the content of `cmdline.txt`, as a direct kernel boot |
+| vCPU count | `vcpus` of `launch.json` |
+| Guest memory | At least `minMemoryMiB` of `launch.json` |
+
+A TD that is launched with another file or parameter reports other values. To compare the values in the quote of a TD with `MRTD`, `RTMR1` and `RTMR2`, use Intel's attestation tooling or another verifier; see [Validation](/targets/#validation). The record has no value for `RTMR0`.
+
+The runner of the `qemu` profile is a boot test outside the TEE. It shows that the image boots and that the payload starts:
+
+```sh
+teesta build tdx ./payload --profile qemu
+output/tdx/run-qemu.sh
+```
+
+The script needs `bash` and `qemu-system-x86_64` 2.9 or later; [Local Boot](/targets/#local-boot) describes its options and its exit status.
+
+| The boot | Value |
+| --- | --- |
+| Files | `vmlinuz` and `initrd.cpio.gz` with the command line of `cmdline.txt`, on QEMU's `q35` machine. `firmware.fd` and `guest.efi` are not booted. |
+| Memory and vCPUs | 2817 MiB, the value of the setting `tdx_min_memory_mib`, which `--memory` changes, and the vCPU count of the setting `tdx_vcpus`. |
+| Acceleration | KVM when `/dev/kvm` is usable, otherwise software emulation. The runner says which on its standard error. |
+| Devices | The console of the guest on the standard output. No network device. |
+
+The console shows the boot of the image, the output of the payload and its exit status. It shows nothing about memory encryption, the measurements or attestation. The guest is no TD, so the console has one line for each kernel module whose device the machine does not have, for example `tee-guest: tdx-guest.ko not loaded: No such device`.
+
+## 🧪 Validation
+
+The recorded `MRTD`, `RTMR1` and `RTMR2` are computed offline and have not been confirmed on a TDX host. No image of this target has been launched as a TD.
+
+The runner has booted an image to power-off under QEMU 8.2.2 with KVM, in under two seconds for a payload that prints one line. The other artifacts of a build with the `qemu` profile were byte-identical to those of a build without it.

@@ -39,13 +39,22 @@
  * that has a hero. The page is wider than a text column, so running text is
  * limited to a readable measure and the sections are set further apart.
  */
-[data-has-hero] .sl-markdown-content > :is(p, ul, ol):not(.sl-steps),
-[data-has-hero] .sl-markdown-content > .sl-steps > li > p {
-	max-width: 46rem;
-}
 [data-has-hero] .sl-markdown-content > .sl-heading-wrapper.level-h2 {
-	margin-top: 4rem;
+	margin-top: 0;
 }
+
+[data-has-hero] .sl-markdown-content {
+	max-width: 90rem;
+}
+
+[data-has-hero] .sl-markdown-content > .landing-section {
+	margin-block: clamp(4rem, 8vw, 6.5rem);
+}
+
+[data-has-hero] .sl-markdown-content > .callout {
+	margin-block: clamp(3rem, 7vw, 5.5rem) 1rem;
+}
+
 
 /* Card icons alternate between the teal of the seed coat and the gold of the kernel. */
 article.card {
@@ -55,4 +64,21 @@ article.card {
 article.card:nth-child(even) {
 	--sl-card-border: var(--teesta-gold-deep);
 	--sl-card-bg: var(--sl-color-orange-low);
+}
+
+/*
+ * Tables of options. Where the page is wide enough, an option in the first
+ * column stays on one line. A row with nothing in its last cell names the
+ * group of the rows below it.
+ */
+@media (min-width: 50rem) {
+	.sl-markdown-content td:first-child > code:only-child {
+		white-space: nowrap;
+	}
+}
+
+.sl-markdown-content tbody tr:has(> td:last-child:empty) > td {
+	padding-top: 1.5rem;
+	border-bottom-color: var(--sl-color-gray-4);
+	color: var(--sl-color-white);
 }

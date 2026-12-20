@@ -3,10 +3,13 @@
 //
 // A static scene passes its screenshot as `image`. An animated scene also
 // passes `mp4` and `webm`; `image` is then the poster, which is the last frame
-// of the recording. The video has no `autoplay` attribute. The script below
-// starts it once when it scrolls into view, and only for visitors who have not
-// asked for reduced motion. Everyone else sees the poster and can start the
-// video with the button in the title bar.
+// of the recording. The video has no `autoplay` attribute. For visitors who
+// have not asked for reduced motion, the frame is an empty terminal with a
+// blinking cursor from the first paint. The script below fades to the
+// recording and plays it on repeat once the visitor has scrolled it into view,
+// and fades back to the empty terminal when it leaves the view or the visitor
+// is back at the top of the page. Everyone else sees the poster and can start
+// the video with the button in the title bar.
 //
 // The renders have twice the pixel density of the page, so the frame is at
 // most half as wide as the image. A `wide` screenshot is not scaled below 70%
@@ -24,14 +27,31 @@ interface Props {
 	/** The URLs of the recording of an animated scene. */
 	mp4?: string;
 	webm?: string;
+	/** The first frame of the recording: the empty terminal before it plays. */
+	start?: ImageMetadata;
 	/** Centres the frame in its container. */
 	center?: boolean;
 	/** Lets a static screenshot scroll sideways on a narrow screen. */
 	wide?: boolean;
 }
 
-const { title, image, alt, mp4, webm, center = false, wide = false } = Astro.props;
+const { title, image, alt, mp4, webm, start, center = false, wide = false } = Astro.props;
 const animated = Boolean(mp4 || webm);
+// The empty terminal that stands in for a recording before it plays is
+// `start`, the first frame of that recording, so nothing moves when the
+// recording takes over. Its cursor blinks: a patch in the background colour
+// covers it at intervals. The patch is the cursor of the first frame, at
+// (105, 55) and 20 by 40 render pixels with docs/tapes/lib/settings.tape, and
+// two pixels around it.
+const cursor = { x: 103, y: 53, width: 24, height: 44 };
+const frame = start ?? image;
+const percent = (value: number, of: number) => `${(value / of) * 100}%`;
+const blank = [
+	`--cursor-x: ${percent(cursor.x, frame.width)}`,
+	`--cursor-y: ${percent(cursor.y, frame.height)}`,
+	`--cursor-width: ${percent(cursor.width, frame.width)}`,
+	`--cursor-height: ${percent(cursor.height, frame.height)}`,
+].join('; ');
 ---
 
 <figure
@@ -53,20 +73,30 @@ const animated = Boolean(mp4 || webm);
 		</div>
 		{
 			animated ? (
-				<video
-					width={image.width}
-					height={image.height}
-					poster={image.src}
-					preload="none"
-					controls
-					muted
-					playsinline
-					aria-label={alt}
-				>
-					{mp4 && <source src={mp4} type="video/mp4" />}
-					{webm && <source src={webm} type="video/webm" />}
-					<img src={image.src} width={image.width} height={image.height} alt={alt} />
-				</video>
+				<div class="recording" style={blank}>
+					<div class="blank" aria-hidden="true">
+						{start && (
+							<>
+								<img src={start.src} width={start.width} height={start.height} alt="" />
+								<span class="blank-cursor" />
+							</>
+						)}
+					</div>
+					<img class="poster" src={image.src} width={image.width} height={image.height} alt="" aria-hidden="true" />
+					<video
+						width={image.width}
+						height={image.height}
+						poster={image.src}
+						preload="none"
+						controls
+						muted
+						playsinline
+						aria-label={alt}
+					>
+						{mp4 && <source src={mp4} type="video/mp4" />}
+						{webm && <source src={webm} type="video/webm" />}
+					</video>
+				</div>
 			) : wide ? (
 				<div class="scroll" tabindex="0" role="group" aria-label={`Screenshot of ${title}. It can scroll sideways.`}>
 					<img
@@ -74,8 +104,7 @@ const animated = Boolean(mp4 || webm);
 						width={image.width}
 						height={image.height}
 						alt={alt}
-						loading="lazy"
-						decoding="async"
+						loading="eager"
 					/>
 				</div>
 			) : (
@@ -84,8 +113,7 @@ const animated = Boolean(mp4 || webm);
 					width={image.width}
 					height={image.height}
 					alt={alt}
-					loading="lazy"
-					decoding="async"
+					loading="eager"
 				/>
 			)
 		}
@@ -105,36 +133,112 @@ const animated = Boolean(mp4 || webm);
 	for (const figure of document.querySelectorAll('[data-terminal-video]')) {
 		const video = figure.querySelector('video');
 		const toggle = figure.querySelector('button');
-		if (!video || !toggle) continue;
+		const recording = figure.querySelector('.recording');
+		if (!video || !toggle || !recording) continue;
 
 		// The button in the title bar replaces the native controls.
 		video.controls = false;
 		toggle.hidden = false;
+
+		// With motion, an empty terminal covers the recording until `active`
+		// (it is in view and plays by itself) or `manual` (the visitor started
+		// it) says otherwise.
+		const covers = !reducedMotion.matches;
+		let active = false;
+		let manual = false;
+		// The recording plays by itself until the visitor pauses it.
+		let plays = covers;
+		let startTimer = 0;
+		let resetTimer = 0;
 
 		const update = () => {
 			const action = video.ended ? 'Replay' : video.paused ? 'Play' : 'Pause';
 			toggle.textContent = action;
 			toggle.setAttribute('aria-label', `${action} the recording`);
 		};
+		// Uncovers the recording once it has a frame of the playback to show.
+		const reveal = () => {
+			if (covers && !active && !manual) return;
+			if (!video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+				recording.setAttribute('data-started', '');
+			}
+		};
 		toggle.addEventListener('click', () => {
-			if (video.paused) void video.play();
-			else video.pause();
+			window.clearTimeout(resetTimer);
+			if (video.paused) {
+				manual = true;
+				plays = covers;
+				void video.play();
+			} else {
+				plays = false;
+				video.pause();
+			}
 		});
 		for (const event of ['play', 'pause', 'ended']) video.addEventListener(event, update);
+		video.addEventListener('loadeddata', reveal);
+		video.addEventListener('playing', reveal);
 		update();
 
-		if (reducedMotion.matches) continue;
+		if (!covers) continue;
 
-		// Play the recording once when a good part of it is in view.
+		recording.setAttribute('data-blank', '');
+		video.loop = true;
+
+		// The recording plays while it is in view: most of it is on screen
+		// or, when it is taller than the window, it fills most of the window,
+		// and the visitor has scrolled away from the top of the page. It
+		// counts as gone only when little of it is left or the visitor is back
+		// at the top, so that a small scroll does not flip it back and forth.
+		const enterShare = 0.6;
+		const leaveShare = 0.25;
+		const enterScroll = 64;
+		const leaveScroll = 16;
+		// A recording that came into view starts after the scroll has settled.
+		const settle = 250;
+		// The duration of the fade in the style sheet below.
+		const fade = 450;
+		let share = 0;
+
+		const start = () => {
+			window.clearTimeout(resetTimer);
+			if (!plays) return;
+			if (video.paused) video.play().catch(() => {});
+			else reveal();
+		};
+		// Fades to the empty terminal, then rewinds the recording under it.
+		const stop = () => {
+			window.clearTimeout(startTimer);
+			window.clearTimeout(resetTimer);
+			manual = false;
+			plays = true;
+			recording.removeAttribute('data-started');
+			resetTimer = window.setTimeout(() => {
+				video.pause();
+				video.currentTime = 0;
+			}, fade);
+		};
+		const evaluate = () => {
+			const wanted = active
+				? share >= leaveShare && window.scrollY > leaveScroll
+				: share >= enterShare && window.scrollY > enterScroll;
+			if (wanted === active) return;
+			active = wanted;
+			if (active) startTimer = window.setTimeout(start, settle);
+			else stop();
+		};
 		const observer = new IntersectionObserver(
 			(entries) => {
-				if (!entries.some((entry) => entry.isIntersecting)) return;
-				observer.disconnect();
-				video.play().catch(() => {});
+				const entry = entries[entries.length - 1];
+				const visible = entry.isIntersecting ? entry.intersectionRect.height : 0;
+				const height = entry.boundingClientRect.height || 1;
+				const windowHeight = entry.rootBounds?.height ?? window.innerHeight;
+				share = Math.max(visible / height, visible / windowHeight);
+				evaluate();
 			},
-			{ threshold: 0.3 }
+			{ threshold: Array.from({ length: 21 }, (_, step) => step / 20) }
 		);
 		observer.observe(video);
+		window.addEventListener('scroll', evaluate, { passive: true });
 	}
 </script>
 
@@ -147,6 +251,8 @@ const animated = Boolean(mp4 || webm);
 		--terminal-text: #dde6e3;
 		--terminal-muted: #a9bcb7;
 
+		width: 100%;
+		min-width: 0;
 		max-width: calc(var(--terminal-width) + 2px);
 		margin: 2rem 0;
 	}
@@ -234,6 +340,79 @@ const animated = Boolean(mp4 || webm);
 		display: block;
 		width: 100%;
 		height: auto;
+	}
+
+	.recording {
+		position: relative;
+		line-height: 0;
+	}
+
+	/*
+	 * The empty terminal lies over the recording and fades in and out, so the
+	 * frame never jumps between the two.
+	 */
+	.blank {
+		position: absolute;
+		z-index: 2;
+		inset: 0;
+		background: var(--terminal-bg);
+		pointer-events: none;
+		opacity: 0;
+		visibility: hidden;
+		transition: opacity 450ms ease, visibility 0s linear 450ms;
+	}
+
+	.recording[data-blank]:not([data-started]) .blank {
+		opacity: 1;
+		visibility: visible;
+		transition: opacity 450ms ease, visibility 0s;
+	}
+
+	/* It is there from the first paint, before the script has run. */
+	@media (prefers-reduced-motion: no-preference) and (scripting: enabled) {
+		.recording:not([data-started]) .blank {
+			opacity: 1;
+			visibility: visible;
+			transition: opacity 450ms ease, visibility 0s;
+		}
+	}
+
+	.blank img {
+		width: 100%;
+		height: 100%;
+	}
+
+	/* The patch that hides the cursor of the first frame while it is "off". */
+	.blank-cursor {
+		position: absolute;
+		top: var(--cursor-y);
+		left: var(--cursor-x);
+		width: var(--cursor-width);
+		height: var(--cursor-height);
+		background: var(--terminal-bg);
+		opacity: 0;
+		animation: terminal-cursor 1.1s steps(1, end) infinite;
+	}
+
+	@keyframes terminal-cursor {
+		0%, 55% { opacity: 0; }
+		56%, 100% { opacity: 1; }
+	}
+
+	.recording .poster {
+		position: absolute;
+		z-index: 1;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: contain;
+		pointer-events: none;
+	}
+
+	/* The poster is for a frame without the empty terminal. */
+	.recording[data-started] .poster,
+	.recording[data-blank] .poster {
+		display: none;
 	}
 
 	.scroll {

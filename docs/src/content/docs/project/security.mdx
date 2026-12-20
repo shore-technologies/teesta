@@ -1,11 +1,11 @@
 ---
-title: Security policy
-description: How to report a suspected vulnerability in TEESTA privately, which reports are in scope, and the security limitations of specific targets.
+title: Security Policy
+description: "The security policy of TEESTA: how to report a vulnerability privately, which reports are in scope, and which security limits apply to specific targets."
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-## Reporting a vulnerability
+## 🚨 Report a Vulnerability
 
 Report a suspected vulnerability privately through GitHub's **Report a vulnerability** option on the **Security** tab of the [TEESTA repository](https://github.com/shore-technologies/teesta), if private vulnerability reporting is enabled. Do not disclose a suspected vulnerability in a public issue or pull request.
 
@@ -20,28 +20,34 @@ A report is most useful when it includes:
 
 Do not include secrets, private signing keys or sensitive payloads in a report.
 
-## Scope
+## 🔭 Scope
 
 A report is in scope when it affects the build pipeline, the scripts, the packaging, the target configuration or the documented security properties of the repository.
 
 The project also uses upstream tools, images and source projects. Identify the affected upstream component when it is known.
 
-## Security notes
+## 🛡️ Security Notes
 
 <Aside type="caution" title="The NXP key is a public development key">
 
-The public NXP development key that `trusty-imx95` uses is not suitable for production signing.
+The `imx95` profile of `trusty` signs as the description of the app says. With `key = "nxp-development"` it signs with NXP's public development key, which is not suitable for production signing.
 
 </Aside>
 
-<Aside type="caution" title="The -emu targets are development tooling">
+<Aside type="caution" title="The OP-TEE key is a public development key">
 
-Targets whose names end in `-emu` are development tooling. They do not provide attestation that is rooted in real hardware.
+The `optee` target signs the trusted applications as the project file says. With `key = "optee-development"` it signs with OP-TEE's public development key, which is not suitable for production signing.
 
 </Aside>
 
-The [targets reference](/reference/targets/#limitations) describes these limitations and the details of each target.
+<Aside type="caution" title="Emulated builds are development tooling">
 
-## Response
+The `qemu` profile of `nitro`, the `qemu` profile of `trusty`, the `cca` target and the `optee` target are development tooling. Their images run under QEMU's emulation and are not protected by TEE hardware. The `qemu` profile of `sev-snp`, `tdx` and `cvm` boots an image under QEMU outside a TEE, as a boot test.
+
+</Aside>
+
+The [target guides](/targets/) describe the limitations for each environment.
+
+## ⏱️ Response
 
 There is no stated response-time commitment and no bug-bounty programme. Maintainers should acknowledge reports and coordinate disclosure with the reporter where possible.

@@ -1,0 +1,98 @@
+---
+title: Build an Image
+description: "Running teesta build in a project or CI job: choosing a target and a payload kind, selecting a profile, and the options that customize a build."
+---
+
+The release binary embeds the built-in pipelines and shared scripts. A consuming project needs Docker and the `teesta` binary; it does not need the TEESTA repository.
+
+## 🏗️ Running
+
+Run the CLI where the payload and build configuration live. Relative payload, mount, cache and output paths resolve from that directory.
+
+```sh
+teesta list
+teesta build sev-snp ./payload
+```
+
+An image build needs Docker and Packer, and stops before any work when one is missing; see [Requirements](/install/#requirements). The output is written to `output/<target>/` unless `--output DIR` is set. See the [target guides](/targets/) for the artifacts of each target and [Artifacts Reference](/reference/artifacts/) for the record files.
+
+## 📥 Choose a Payload
+
+| Kind | Input | Typical use |
+| --- | --- | --- |
+| `dir` | Local directory | Guest filesystem or Docker build context, depending on target. |
+| `image` | Docker image | Container payload, especially for Nitro Enclaves. |
+| `binary` | Prebuilt executable | Single executable payload. |
+
+```sh
+teesta build tdx ./payload
+teesta build nitro registry.example/app:1.0
+teesta build tdx ./app
+teesta build trusty ./applet --profile qemu
+```
+
+The `trusty` target requires applet source with a [description of its app](/targets/trusty/#settings), and a profile. The `optee` target requires a project directory with a [project file](/targets/optee/#project-file). Nitro accepts a Docker build context, container image or binary; binary payloads are wrapped in a scratch image. Guest payloads for `tdx`, `sev-snp`, `cvm` and `cca` must run on the target architecture.
+
+Without a payload, a build only prepares the builder image of the target; see [Prepare Only](#prepare-only). In a `tdx`, `sev-snp`, `cvm` or `cca` image, the payload command is the only process that the guest starts, and the guest powers off when it exits. See [Boot Sequence](/targets/#boot-sequence).
+
+The `payload_args` setting passes arguments to the payload. On Nitro binary payloads, the arguments become the image `CMD` arguments.
+
+## 🎛️ Select a Profile
+
+A profile is a variant of a target, which `--profile NAME` selects. Every built-in target has the profile `qemu`, which adds a script to the output that boots the image under QEMU on the machine; see [Local Boot](/targets/#local-boot).
+
+```sh
+teesta build sev-snp ./payload --profile qemu
+```
+
+The `cvm` target builds one disk for several cloud services, and each service is a profile. Repeat `--profile NAME` to select the services to include. Omitting it selects every profile: all of the services, and `qemu`.
+
+```sh
+teesta build cvm ./service --profile aws-ec2 --profile azure-snp
+```
+
+The output contains the disk formats, measurements and `services.json` for those services. See [Cloud Confidential VMs](/targets/cvm/) for the formats, the services and the limitations, and [Profiles](/targets/#profiles) for the profiles of the other targets and for what a build without `--profile` makes.
+
+## 🐳 Builder Image
+
+A build runs in the builder image of its target: a Docker image with the tools of the pipeline. `teesta build` obtains the image itself and prints the one it uses as `Builder image: REF`. The first rule that applies decides:
+
+| Rule | Image | Verified |
+| --- | --- | --- |
+| `--builder-image IMAGE` is given | That image, pulled when the Docker daemon does not have it. | No. |
+| The CLI is a release, a release candidate or a canary | `ghcr.io/shore-technologies/teesta/builder-<target>:<version>`, the image that the release of the CLI published. It is pulled and used by its digest. | Yes, with cosign, against the workflow that published the release. |
+| Otherwise | `tee-builder-<target>:<tag>`, built on the machine from `builder.sh` of the target. The tag follows the inputs of the image. | Built here. |
+
+The published image fits a build without `--feature`, in a pipeline that has the builder files of the CLI: the embedded pipeline, or an [exported one](/build/ejecting/) whose `builder.sh` and `builder.pkrvars.hcl` are unchanged. A target of an extension has no published image.
+
+- **Verification.** The signer is the publishing workflow on the branch of the release line, or on `main` for a canary, whose signature is on the Sigstore staging instance. A signature that is not verified stops the build with exit status `1`, and the pulled image is removed. The first build with a released CLI therefore needs cosign.
+- **No registry.** When the image cannot be pulled, the build prints a notice and builds the image on the machine. A verified digest is remembered in `builders/` of the directory that [Working Files](/install/#working-files) describes, so later builds need neither the registry nor cosign.
+- **Changed inputs.** An image that is built on the machine is named after its base image, its builder version, `builder.sh` and the features of the build. A changed input gives another image without a further command. Earlier images stay until you remove them with Docker.
+- **Add-on scripts.** The `builder.sh` of an [add-on extension](/build/customizing/#add-on-extensions) runs on top of the builder image and gives a derived image on the machine, which is reused while the base and the scripts stay the same.
+
+The build record names the image; see [Manifest](/reference/artifacts/#manifest).
+
+### ⏱️ Prepare Only
+
+Without a payload, `teesta build` prepares the builder image and stops:
+
+```sh
+teesta build sev-snp
+```
+
+The command pulls and verifies the image, or builds it, prints `Builder image: REF` as the last line of its standard output and exits with status `0`. It writes nothing to the output directory. A CI job can run it to have the image in place before its builds.
+
+An empty payload, as in `teesta build sev-snp ""`, is a usage error with exit status `2`, and so is an option that only an image build takes, such as `--sign`, `--profile` or `--output`. A script that leaves the payload out by mistake, for example through an unquoted empty variable, gets exit status `0` and no output: quote the variable.
+
+## 🔧 Customize a Build
+
+- `--setting KEY=VALUE` overrides a target setting; repeat it for more values.
+- `--mount KEY=PATH` mounts a read-only host path into the builder.
+- `--extension DIR` adds an image customization, or a target with a pipeline of its own.
+- `--cache-volume NAME` or `--cache-path PATH` selects a source cache.
+- `--builder-image IMAGE` runs the build in an image of your choice, and `--feature KEY=VALUE` changes what `builder.sh` of the target installs; see [Builder Image](#builder-image).
+- `--privileged` and `--device PATH` explicitly grant Docker build-container host access.
+- `--pipeline-dir DIR` or `TEESTA_PIPELINE_DIR` uses an exported pipeline instead of the embedded one.
+- The path of a target file in place of the target name builds a target of your own with the pipeline that the file names; see [Custom Target File](/reference/target/#custom-target-file).
+
+See [Customizing Images](/build/customizing/), [Ejecting the Pipeline](/build/ejecting/) and the [CLI Reference](/reference/cli/) for the complete option set.

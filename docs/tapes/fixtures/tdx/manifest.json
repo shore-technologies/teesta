@@ -2,8 +2,8 @@
   "artifacts": [
     {
       "name": "guest.efi",
-      "sha256": "0396a2044f99128b709e62584887f043390fad73a7a168b41c021a007e12b4e6",
-      "size": 27012608
+      "sha256": "a361888a2e728134e7b1e768b4c50ca1bf7d3352dfb334588008c36682e9c901",
+      "size": 17017856
     },
     {
       "name": "vmlinuz",
@@ -12,8 +12,8 @@
     },
     {
       "name": "initrd.cpio.gz",
-      "sha256": "922c6c7c18432b0fb961e61aa146f76e391240049b7b78ec609de09871c5069c",
-      "size": 11817191
+      "sha256": "e542f18ee4a40c7780ded11598f5d8b817b3905b2dd0163fcf470382a6308a97",
+      "size": 1822514
     },
     {
       "name": "cmdline.txt",
@@ -31,19 +31,18 @@
       "size": 183
     }
   ],
-  "family": "tdx",
   "inputs": [
+    {
+      "digest": "sha256:daad2be39498f62e19769bf95784a10f8d6d897b5330dab2dbde48bbfc2ddf69",
+      "kind": "binary",
+      "name": "payload",
+      "reference": "app"
+    },
     {
       "digest": "sha256:dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14",
       "kind": "binary",
       "name": "busybox",
       "reference": "busybox"
-    },
-    {
-      "digest": "sha256:6b8b23c04a3ecfadaeaec670e0d38ebde94a525e4a8da3ea1a67c9e263dc2f14",
-      "kind": "binary",
-      "name": "guest-tool",
-      "reference": "teesta"
     },
     {
       "digest": "sha256:f22f50e22de0744ddd480963f0f1ea841820382f3bf3fd51ef8d5a8849d67b4f",
@@ -72,8 +71,8 @@
   ],
   "measurements": "measurements.json",
   "payload": {
-    "kind": "none",
-    "reference": "none"
+    "kind": "binary",
+    "reference": "app"
   },
   "target": "tdx",
   "tools": {

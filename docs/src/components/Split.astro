@@ -1,16 +1,22 @@
 ---
 // Lays out its children side by side on wide screens and in one column on
 // narrow screens. Each direct child is one column.
+interface Props {
+	/** Reverses the columns on wide screens while preserving reading order. */
+	reverse?: boolean;
+}
+
+const { reverse = false } = Astro.props;
 ---
 
-<div class="split"><slot /></div>
+<div class:list={['split', { reverse }]}><slot /></div>
 
 <style>
 	.split {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
 		gap: 1.5rem 2.5rem;
-		align-items: start;
+		align-items: center;
 	}
 
 	.split > :global(*) {
@@ -26,6 +32,14 @@
 	@media (min-width: 60rem) {
 		.split {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+
+		.split.reverse > :global(:first-child) {
+			order: 2;
+		}
+
+		.split.reverse > :global(:last-child) {
+			order: 1;
 		}
 	}
 </style>

@@ -1,0 +1,99 @@
+---
+title: Customizing Images
+description: "Customizing a TEESTA image with extensions: an add-on adds files, start-up steps, build tools or a build stage, and a target extension brings its own pipeline."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+An extension is a directory that you pass to the CLI with `--extension DIR`. The option may be repeated. There are two kinds of extension, and a third way to change a build:
+
+| Need | Mechanism |
+| --- | --- |
+| The pipeline of a shipped target is suitable, but the guest needs extra files, initialisation, build tools or a stage. | [Add-on Extensions](#add-on-extensions) |
+| A new target with a build pipeline of its own. | [Target Extensions](#target-extensions) |
+| A change to a built-in pipeline itself. | [Ejecting the Pipeline](/build/ejecting/) |
+
+<Aside type="caution">
+
+Extension code runs as part of your build. Only use extension directories that you trust.
+
+</Aside>
+
+## 🧩 Add-on Extensions
+
+An add-on extension contains one or more of these hooks:
+
+| Hook | Effect | Targets |
+| --- | --- | --- |
+| `builder.sh` | A shell script that runs on top of the builder image of the target and adds build tools to it. | All |
+| `rootfs/` | Files that are copied over the guest root filesystem. | `tdx`, `sev-snp`, `cvm`, `cca`, `optee` |
+| `init.sh` | Shell commands that are inserted into the generated guest `/init`, after the standard mounts and the kernel modules, and before the payload starts. | `tdx`, `sev-snp`, `cvm`, `cca`, `optee` |
+| `stages/NN-name.sh` | A numbered stage hook that runs before the next higher-numbered stage of the pipeline. | All |
+
+Pass the directory to a build:
+
+```sh
+teesta build tdx ./payload --extension ./my-image-customization
+```
+
+### 🪝 Hook Rules
+
+- The `builder.sh` hooks run in the order of the `--extension` options, on top of the [builder image](/build/#builder-image) of the build. The result is a derived image on the machine, named after the base image and the scripts: a changed script takes effect in the next build, and an unchanged one costs nothing. The published image stays the verified base, and the build record names both.
+- A stage name uses a two-digit prefix, such as `25-customize.sh`. A stage that does not run before the final stage of the pipeline fails the build with `extension stage <name> did not run before the target pipeline's final stage; choose a lower stage number`.
+- The pipelines of `nitro` and `trusty` build no guest root filesystem and do not use `rootfs/` or `init.sh`. When those hooks are present, the build log has the line `target pipeline <name> does not use rootfs/ or init.sh hooks from extension <ext>`.
+- The name of the extension directory may contain only letters, digits, underscores and hyphens, and the directory must contain at least one hook.
+
+### 🚧 Add-on Behavior
+
+- The extension is mounted read-only in the build container.
+- The digest of the extension tree is recorded as an input in `manifest.json`.
+- An extension cannot enable Docker privileges or devices. Grant those separately with `--privileged` and `--device` on `teesta build`; see [Customize a Build](/build/#customize-a-build).
+
+### 💡 Example
+
+An add-on extension can use all four hooks:
+
+```text
+guest-banner/
+├── builder.sh
+├── init.sh
+├── rootfs/
+│   └── etc/
+│       └── teesta-banner
+└── stages/
+    └── 25-guest-banner.sh
+```
+
+The stage can write an extra output file, which is covered by `SHA256SUMS` and listed as a non-artifact output.
+
+## 🎯 Target Extensions
+
+A target extension supplies one target with a build pipeline of its own. It is a directory that is named like its target and contains:
+
+| File | Content |
+| --- | --- |
+| `pipeline.sh` | The pipeline. This file tells a target extension from an add-on extension. |
+| `builder.sh` | The shell provisioner that sets up the builder image of the target. |
+| `builder.pkrvars.hcl` | `target = "<name>"`, `base_image` and `builder_version` of the builder image. |
+| `target.pkrvars.hcl` | The target file, with the same `target` value. |
+| Numbered stages | The stages that `pipeline.sh` runs. |
+
+`teesta list --extension DIR` shows the target and `teesta build` builds it, in a builder image that it builds from the `builder.sh` of the extension:
+
+```sh
+teesta list --extension ./custom-target
+teesta build custom-target ./payload --extension ./custom-target
+```
+
+A name that a built-in target has is an error: `target extension "<name>" conflicts with an existing target`.
+
+A target extension can replace the pipeline completely. It does not need to use the scripts of the built-in targets, but it must preserve the pipeline contract:
+
+- The Packer build template mounts the pipeline read-only at `/opt/images/targets/<pipeline>` and the shared scripts at `/opt/images/scripts`, and sets `TEESTA_SCRIPTS_DIR` to that directory. A stage finds the shared scripts through the variable, as in `source "${TEESTA_SCRIPTS_DIR:-/opt/images/scripts}/lib/common.sh"`.
+- The pipeline receives the environment variables `TARGET`, the name of the target, and `PIPELINE`, the name of the pipeline that it runs.
+- Numbered stages run in order.
+- Environment variables carry the target settings.
+- The final stage calls `lib/package.sh` of the shared scripts to validate and checksum the outputs.
+- A target extension must call the shared `install_guest_base` helper to apply the `rootfs/` and `init.sh` hooks of add-on extensions. A target extension that builds no guest root filesystem sets `GUEST_HOOKS=unused` before it calls `run_stages`; the build log then states that it does not use those hooks of an add-on.
+
+[Targets Reference](/reference/target/) describes the target file and the files of a target directory, and [Extensions Reference](/reference/extension/) the rules for a target extension. The built-in targets in an [ejected pipeline](/build/ejecting/) have the same layout. When the pipeline of an existing target fits, a [target file of your own](/reference/target/#custom-target-file) that names this pipeline needs no extension. The Armored Witness target is not part of TEESTA: it lives in the separate repository [teesta-witness](https://github.com/shore-technologies/teesta-witness) as the target extension `extensions/armored-witness`, which is used with `--extension`.

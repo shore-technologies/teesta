@@ -1,0 +1,33 @@
+---
+title: Verification
+description: "An overview of verification in TEESTA: the checks for a teesta release, a signed build and a signed payload, and what each one does and does not cover."
+---
+
+TEESTA checks signatures at these points. Each check runs cosign, and each one requires you to name the signer that you expect.
+
+| Check | The question it answers | Command |
+| --- | --- | --- |
+| [Release](/validation/) | Does this `teesta` download come from the publishing workflow of the TEESTA repository? | The install script, or cosign on the signed checksum list. |
+| [Build](/verify/build/) | Does this output directory match its signed build record, and who signed it? | `teesta verify` |
+| [Payload](/verify/payload/) | Were the binaries that go into the image signed by whom I expect? | `teesta build --verify-payload` |
+| [Builder Image](/build/#builder-image) | Is the image that the build runs in the one that the release of the CLI published? | `teesta build`, on its own |
+| [Files and Images](/sign/#files-and-images) | Was this file or container image signed by whom I expect? | `teesta verify FILE`, `teesta verify IMAGE` |
+
+## 🔗 Build Links
+
+`teesta verify` follows the record from the signature to the files:
+
+1. The signature bundles name the signer of the checksum lists and of the provenance statement.
+2. The provenance statement names the inputs, the artifacts and the expected measurements of the build.
+3. The checksum lists name the digest of every file of the output.
+
+A payload that was verified before the build is part of that record: the build keeps its bundle and the identity of its signer. See [Artifacts Reference](/reference/artifacts/) for the files.
+
+## 📋 Requirements
+
+- **The identity of the signer.** A certificate identity and an OIDC issuer, exact or as a regular expression. See [Signing Identity](/sign/identity/).
+- **The Sigstore instance that signed.** A signature made on one instance does not verify on another. See [Sigstore Instances](/sign/sigstore/).
+
+## 🔭 Scope
+
+The checks cover the build and its record. They do not look at a running machine; see [Limits](/verify/build/#limits).

@@ -1,0 +1,89 @@
+---
+title: Installation
+description: The teesta CLI installs on Linux and macOS with one command. Homebrew, deb and rpm packages, a container image, a GitHub Action and Go are alternatives.
+---
+
+The `teesta` CLI is a single binary that embeds the build pipeline.
+
+## 📋 Requirements
+
+- Linux or macOS on `amd64` or `arm64`.
+- [Docker](https://docs.docker.com/get-docker/) with a working daemon, for image builds.
+- [Packer](https://developer.hashicorp.com/packer/install) 1.x on the `PATH`, for image builds.
+- [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.x on the `PATH`, for signing and verifying, and for the [builder image](/build/#builder-image) that a first build pulls.
+
+TEESTA runs these tools and downloads none of them. A command that needs a tool that is missing stops before it does any work and names the tool; see [Tool Options](/reference/cli/#tool-options).
+
+Trusty, CCA and OP-TEE builds need substantial disk space and build time. Their source caches are stored in the `tee-trusty-source`, `tee-cca-cache` and `tee-optee-cache` Docker volumes.
+
+## 💾 Install
+
+```sh
+curl -fsSL https://teesta.io/install.sh | sh
+```
+
+The script downloads the binary for your machine, checks it against the signed checksum list of the release, and installs it as `teesta`. To check a download yourself, see [Verify a Release](/validation/).
+
+| Variable | Meaning |
+| --- | --- |
+| `TEESTA_VERSION` | `latest` (default), `canary`, or a version such as `0.1.0` or `0.1.0-rc.1`. See [Release Channels](/validation/#release-channels). |
+| `TEESTA_INSTALL_DIR` | Where the binary goes. Default: `/usr/local/bin` when you can write there, otherwise `$HOME/.local/bin`. |
+
+## 📦 Other Ways to Install
+
+| Form | Install |
+| --- | --- |
+| Homebrew | `brew install shore-technologies/tap/teesta` |
+| Debian, Ubuntu | Download `teesta-amd64.deb` or `teesta-arm64.deb` from the [release](https://github.com/shore-technologies/teesta/releases/latest), then `sudo dpkg -i teesta-amd64.deb`. |
+| Fedora, RHEL | Download `teesta-amd64.rpm` or `teesta-arm64.rpm` from the [release](https://github.com/shore-technologies/teesta/releases/latest), then `sudo rpm -i teesta-amd64.rpm`. |
+| GitHub Actions | The [setup action](/build/github-actions/#install-the-cli). |
+| Go 1.26 or later | `CGO_ENABLED=0 go install github.com/shore-technologies/teesta/cmd/teesta@latest` |
+| Container | `ghcr.io/shore-technologies/teesta`, tagged `latest`, a version such as `0.1.0`, or `canary`. |
+
+### 🐳 Use the Container
+
+The image holds `teesta`, the Docker CLI, Packer and cosign; [Legal](/project/legal/) states the licenses of what it contains. It builds through the Docker daemon of the host, so mount the Docker socket and the project directory at the path it has on the host:
+
+```sh
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$PWD:$PWD" -w "$PWD" \
+  ghcr.io/shore-technologies/teesta build sev-snp ./payload
+```
+
+Access to the Docker socket gives the container control of the Docker daemon. The container writes `output/` and `.teesta/` into the project directory; `.teesta/` holds the [Working Files](#working-files) of the CLI. Add `--user "$(id -u):$(stat -c %g /var/run/docker.sock)"` to have both owned by your user.
+
+## 🗂️ Working Files
+
+The CLI keeps the files that it works with in one directory, in the cache directory of the user:
+
+| System | Directory |
+| --- | --- |
+| Linux | `$XDG_CACHE_HOME/teesta`, or `~/.cache/teesta` when the variable is not set. |
+| macOS | `~/Library/Caches/teesta` |
+
+| Entry | Contents |
+| --- | --- |
+| `pipeline-<hash>/` | The build pipeline, unpacked from the binary. |
+| `packer.d/`, `packer.lock` | The configuration and the plugins of Packer, and the lock under which one build at a time lets Packer fetch a plugin. |
+| `sigstore/`, `sigstore-staging/`, `sigstore-private-<digest>/` | The trust data of cosign, one directory for each instance; see [Sigstore Instances](/sign/sigstore/). |
+| `builders/` | The digests of the published builder images whose signature was verified; see [Builder Image](/build/#builder-image). |
+| `.payload-*` | The copy of a payload that `--verify-payload` checks, for the time of the build. |
+
+No tool is installed there, and a project directory holds only the payload and the output.
+
+Every project on the machine shares the directory, and builds can run at the same time:
+
+- The pipeline is stored under the hash of its content, so the pipelines of different versions of the CLI lie side by side.
+- The trust data is kept for each Sigstore instance, and for each private instance by its trusted root.
+- The pipeline and the digests of the builder images are written under a temporary name and then renamed, so no build reads a file that another is still writing.
+- Packer fetches a missing plugin in one build at a time; a build that has to wait says so.
+
+The directory can be deleted whenever no build is running. The next command creates what it needs: Packer fetches its plugin again, cosign fetches the trust data again, and a build verifies the signature of its published builder image again.
+
+`TEESTA_CACHE_DIR` names another directory, such as one that a CI job caches. A relative path is taken from the working directory. The container image sets it to `.teesta`: the Docker daemon of the host mounts the pipeline from the path that the container names, so the files have to lie in the project directory, which both see at the same path.
+
+## 🧭 Next Steps
+
+- [Verify a Release](/validation/) before you rely on a download.
+- [Build your first image](/quick-start/).

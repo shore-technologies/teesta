@@ -1,0 +1,75 @@
+---
+title: Sigstore Instances
+description: TEESTA records signatures on Sigstore's public instance by default. The staging instance serves tests, and a private Sigstore instance is supported as well.
+---
+
+An instance is the set of services that issues signing certificates and records signatures. Select the same instance when signing and verifying a bundle.
+
+| Instance | Selection | Use |
+| --- | --- | --- |
+| Production | Default, or `--sigstore-instance production` | Sigstore's public instance for release and production signatures. |
+| Staging | `--sigstore-instance staging` | Sigstore's public non-production instance for tests. |
+| Private | `--trusted-root FILE`; add `--signing-config FILE` when signing | An instance operated by you or your organisation. |
+
+A bundle verifies only against the instance that signed it. Production verification rejects a staging-signed bundle.
+
+## 🌐 Public Instances
+
+Select production or staging with `--sigstore-instance` or `TEESTA_SIGSTORE_INSTANCE`. The command-line option takes precedence over the environment variable.
+
+```sh
+teesta build tdx ./payload --sign --sigstore-instance staging
+teesta verify output/tdx --sigstore-instance staging \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The only accepted names are `production` and `staging`; another value is a usage error. The staging instance is public: its transparency log is readable without credentials, and entries expose the signed digest, signature and signing certificate identity. Staging is for testing and has no service-level guarantee. Use a private instance if entries must not be public.
+
+## 🏠 Private Instance
+
+Provide JSON files in cosign's formats:
+
+| Option | Commands | Purpose |
+| --- | --- | --- |
+| `--trusted-root FILE` | Signing and verification | Trusted root for the selected instance. |
+| `--signing-config FILE` | Signing | Signing configuration for that instance; requires `--trusted-root`. |
+
+```sh
+teesta sign output/tdx \
+  --trusted-root ./trusted_root.json \
+  --signing-config ./signing_config.json \
+  --identity-token "$SIGSTORE_ID_TOKEN"
+
+teesta verify output/tdx \
+  --trusted-root ./trusted_root.json \
+  --certificate-identity 'ci@example.com' \
+  --certificate-oidc-issuer 'https://issuer.example.com'
+```
+
+The two files must describe the same instance. They cannot be combined with `--sigstore-instance` or with `TEESTA_SIGSTORE_INSTANCE`. Signing with a private instance requires both files.
+
+A private instance consists of an OIDC issuer trusted by its certificate authority, Fulcio, a certificate-transparency log, Rekor, a timestamp authority, and a way to distribute trusted root data. The upstream [Sigstore scaffolding project](https://github.com/sigstore/scaffolding) and [scaffold Helm chart](https://github.com/sigstore/helm-charts/tree/main/charts/scaffold) are starting points. Use cosign to create `trusted_root.json` and `signing_config.json`, or obtain them from the instance's trust distribution. See the [cosign custom components guide](https://docs.sigstore.dev/cosign/system_config/custom_components/).
+
+TEESTA keeps separate trust data for each instance, in the directory that [Working Files](/install/#working-files) describes:
+
+| Instance | Directory |
+| --- | --- |
+| Production | `sigstore/` |
+| Staging | `sigstore-staging/` |
+| Private | `sigstore-private-<digest>/`, where `<digest>` is the first 16 hex digits of the SHA-256 of the trusted root file. |
+
+Two private instances therefore never share trust data, also when several projects on one machine use different ones.
+
+## 🔀 Mixed Instances
+
+A build can verify a payload using a different public instance from the one used to sign its output. `--payload-sigstore-instance NAME` selects the payload instance; `--payload-trusted-root FILE` selects a private payload instance. These are mutually exclusive. When verifying the original payload later, provide its instance and identity policy again. Output signing still uses the output instance selected by `--sigstore-instance` or the private-instance files.
+
+```sh
+teesta build tdx ./app.bin --verify-payload --sign \
+  --payload-sigstore-instance staging \
+  --certificate-identity 'builder@example.com' \
+  --certificate-oidc-issuer 'https://issuer.example.com'
+```
+
+Payload-specific options require `--verify-payload` on `build` and `--payload FILE` on `verify`. A build's Sigstore selection options require `--sign` or `--verify-payload`.

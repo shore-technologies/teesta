@@ -1,7 +1,7 @@
 # Scene: ejecting the pipeline.
 #
 # `teesta eject` writes the pipeline that is embedded in the binary to
-# teesta-pipeline/. `ls` then shows the exported tree and its families.
+# teesta-pipeline/. `ls` then shows the exported tree and its targets.
 
 Require teesta
 

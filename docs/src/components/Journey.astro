@@ -1,0 +1,475 @@
+---
+const steps = [
+	{
+		title: 'Bring a payload',
+		detail: 'A payload is what the image runs: your statically linked Linux binary, or a directory with an executable run file.',
+		example: '$ CGO_ENABLED=0 go build -o app .\n$ ./app\nHello World',
+		kind: 'Payload',
+	},
+	{
+		title: 'Build the image',
+		detail: 'Choose a target and pass the payload. The build packages it into an image for that target.',
+		example: '$ teesta build sev-snp ./app',
+		kind: 'Command',
+	},
+	{
+		title: 'Keep the record',
+		detail: 'The output directory keeps the image artifacts with their inputs and expected measurements.',
+		example: 'output/sev-snp/\n├── manifest.json\n├── measurements.json\n└── SHA256SUMS',
+		kind: 'Build output',
+	},
+	{
+		title: 'Sign the output',
+		detail: 'Use cosign to sign the checksum list and the build provenance, after the build or as part of it with --sign.',
+		example: '$ teesta sign output/sev-snp',
+		kind: 'Command',
+	},
+	{
+		title: 'Verify the record',
+		detail: 'Anyone with the output checks its signatures, file digests and provenance against the identity of the signer.',
+		example: '$ teesta verify output/sev-snp \\\n    --certificate-identity IDENTITY \\\n    --certificate-oidc-issuer ISSUER',
+		kind: 'Command',
+	},
+];
+---
+
+<div class="journey" data-journey style="--journey-progress: 0">
+	<aside class="stage" aria-hidden="true">
+		<div class="stage-heading">
+			<span class="stage-kicker" data-stage-kind>{steps[0].kind}</span>
+			<span class="stage-count"><span data-stage-count>01</span><span class="count-divider"> / </span>{String(steps.length).padStart(2, '0')}</span>
+		</div>
+		<div class="scenes">
+			{steps.map((step, index) => (
+				<div class="scene" data-scene={index}>
+					<pre><code>{step.example}</code></pre>
+				</div>
+			))}
+		</div>
+		<div class="stage-footer">
+			<span class="stage-mark" aria-hidden="true">◈</span>
+			<span>build · record · verify</span>
+		</div>
+	</aside>
+	<ol class="steps" aria-label="Build and verification sequence">
+		{steps.map((step, index) => (
+			<li class="step" data-step={index} data-kind={step.kind}>
+				<div class="step-copy">
+					<h3>{step.title}</h3>
+					<p>{step.detail}</p>
+					<pre class="mobile-example"><code>{step.example}</code></pre>
+					<span class="visually-hidden">{step.kind}: <code>{step.example}</code></span>
+				</div>
+			</li>
+		))}
+	</ol>
+</div>
+
+<script>
+	for (const journey of document.querySelectorAll<HTMLElement>('[data-journey]')) {
+		const steps = [...journey.querySelectorAll<HTMLElement>('[data-step]')];
+		const scenes = [...journey.querySelectorAll<HTMLElement>('[data-scene]')];
+		const stage = journey.querySelector<HTMLElement>('.stage');
+		const count = journey.querySelector<HTMLElement>('[data-stage-count]');
+		const kind = journey.querySelector<HTMLElement>('[data-stage-kind]');
+		if (steps.length !== scenes.length || steps.length === 0 || !stage || !count || !kind) continue;
+
+		const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (!reducedMotion) journey.classList.add('has-reveal');
+
+		// The rail runs from the first marker to the last one, and its fill
+		// ends at the marker of the step that is active.
+		const list = steps[0].parentElement;
+		const markerCentre = (step: HTMLElement) =>
+			step.offsetTop +
+			parseFloat(window.getComputedStyle(step).paddingTop) +
+			parseFloat(window.getComputedStyle(step, '::before').height) / 2;
+		let current = -1;
+		const placeRail = () => {
+			const first = markerCentre(steps[0]);
+			const length = markerCentre(steps[steps.length - 1]) - first;
+			const filled = markerCentre(steps[Math.max(0, current)]) - first;
+			list?.style.setProperty('--journey-rail-start', `${first}px`);
+			list?.style.setProperty('--journey-rail-length', `${Math.max(0, length)}px`);
+			journey.style.setProperty('--journey-progress', String(length > 0 ? filled / length : 0));
+		};
+		// The command window moves with the steps: its middle is level with
+		// the middle of the active step, within the bounds of the section.
+		const placeStage = () => {
+			if (window.getComputedStyle(stage).display === 'none') return;
+			const bounds = journey.getBoundingClientRect();
+			const step = steps[Math.max(0, current)].getBoundingClientRect();
+			const lead = parseFloat(window.getComputedStyle(stage).marginTop);
+			const room = Math.max(0, bounds.height - stage.offsetHeight - lead);
+			const level = step.top + step.height / 2 - bounds.top - lead - stage.offsetHeight / 2;
+			journey.style.setProperty('--journey-stage-offset', `${Math.max(0, Math.min(level, room))}px`);
+		};
+
+		const activate = (index: number) => {
+			const bounded = Math.max(0, Math.min(index, steps.length - 1));
+			if (bounded === current) return;
+			current = bounded;
+			stage.classList.add('is-enhanced');
+			steps.forEach((step, stepIndex) => {
+				step.toggleAttribute('data-active', stepIndex === bounded);
+				step.toggleAttribute('data-done', stepIndex < bounded);
+			});
+			steps[bounded].setAttribute('data-seen', '');
+			scenes.forEach((scene, sceneIndex) => scene.toggleAttribute('data-active', sceneIndex === bounded));
+			count.textContent = String(bounded + 1).padStart(2, '0');
+			kind.textContent = steps[bounded].dataset.kind ?? 'Step';
+			placeRail();
+			placeStage();
+		};
+		activate(0);
+
+		// The active step is the one nearest to the middle of the window.
+		let scheduled = false;
+		const updateProgress = () => {
+			scheduled = false;
+			let activeIndex = -1;
+			let activeDistance = Number.POSITIVE_INFINITY;
+			steps.forEach((step, index) => {
+				const rect = step.getBoundingClientRect();
+				if (rect.bottom <= 0 || rect.top >= window.innerHeight) return;
+				step.setAttribute('data-seen', '');
+				const distance = Math.abs((rect.top + rect.bottom) / 2 - window.innerHeight / 2);
+				if (distance < activeDistance) {
+					activeDistance = distance;
+					activeIndex = index;
+				}
+			});
+			if (activeIndex >= 0) activate(activeIndex);
+		};
+		const scheduleProgress = () => {
+			if (scheduled) return;
+			scheduled = true;
+			window.requestAnimationFrame(updateProgress);
+		};
+		let journeyVisible = false;
+		const visibilityObserver = new IntersectionObserver(([entry]) => {
+			journeyVisible = entry.isIntersecting;
+			if (journeyVisible) scheduleProgress();
+		});
+		visibilityObserver.observe(journey);
+		window.addEventListener('scroll', () => {
+			if (journeyVisible) scheduleProgress();
+		}, { passive: true });
+		// The markers move when the text of the steps wraps differently.
+		new ResizeObserver(() => {
+			placeRail();
+			placeStage();
+			scheduleProgress();
+		}).observe(journey);
+		updateProgress();
+	}
+</script>
+
+<style>
+	.journey {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 1.5rem;
+		margin: 2rem auto 0;
+		max-width: 76rem;
+		text-align: left;
+	}
+
+	.stage {
+		display: none;
+	}
+
+	.steps {
+		position: relative;
+		display: grid;
+		gap: 0;
+		margin: 0;
+		padding: 0;
+		list-style: none;
+		counter-reset: step;
+	}
+
+	/*
+	 * The rail. Without the script it spans the list; with it, it runs from the
+	 * first marker to the last one.
+	 */
+	.steps::before,
+	.steps::after {
+		position: absolute;
+		z-index: 0;
+		top: var(--journey-rail-start, 1rem);
+		left: 0.95rem;
+		width: 2px;
+		height: var(--journey-rail-length, calc(100% - 2rem));
+		border-radius: 1px;
+		content: '';
+	}
+
+	.steps::before {
+		background: var(--sl-color-gray-5);
+	}
+
+	/* The fill ends at the marker of the active step. */
+	.steps::after {
+		background: var(--sl-color-text-accent);
+		transform: scaleY(var(--journey-progress));
+		transform-origin: top;
+		transition: transform 360ms cubic-bezier(0.3, 0.7, 0.2, 1);
+	}
+
+	.step {
+		position: relative;
+		z-index: 1;
+		display: grid;
+		grid-template-columns: 2rem minmax(0, 1fr);
+		gap: 1rem;
+		min-width: 0;
+		padding-block: 0.5rem 1.4rem;
+		margin: 0;
+		counter-increment: step;
+	}
+
+	.step::before {
+		content: counter(step, decimal-leading-zero);
+		display: grid;
+		place-items: center;
+		width: 2rem;
+		height: 2rem;
+		border: 1px solid var(--sl-color-gray-5);
+		border-radius: 50%;
+		background: var(--sl-color-bg);
+		color: var(--sl-color-gray-3);
+		font: 600 0.68rem/1 var(--__sl-font-mono);
+		transition: border-color 220ms ease, color 220ms ease, background 220ms ease;
+	}
+
+	/* The markers that the fill has passed, and the one it ends at. */
+	.step[data-done]::before {
+		border-color: var(--sl-color-text-accent);
+		color: var(--sl-color-text-accent);
+	}
+
+	.step[data-active]::before {
+		border-color: var(--sl-color-text-accent);
+		background: var(--sl-color-text-accent);
+		color: var(--sl-color-bg);
+	}
+
+	.step-copy {
+		min-width: 0;
+		padding: 0.2rem 0 0;
+	}
+
+	@media (max-width: 59.99rem) {
+		.journey.has-reveal .step-copy {
+			opacity: 0;
+			transform: translateY(0.5rem);
+			transition: opacity 240ms ease, transform 240ms ease;
+		}
+
+		.journey.has-reveal .step[data-seen] .step-copy {
+			opacity: 1;
+			transform: translateY(0);
+		}
+	}
+
+	h3 {
+		margin: 0;
+		font-size: var(--sl-text-lg);
+		line-height: 1.35;
+	}
+
+	.step p {
+		max-width: 34rem;
+		margin: 0.45rem 0 0;
+		font-size: var(--sl-text-sm);
+		line-height: 1.6;
+		color: var(--sl-color-gray-2);
+	}
+
+	.mobile-example {
+		max-width: 100%;
+		margin: 0.75rem 0 0;
+		padding: 0.75rem 0.9rem;
+		border: 1px solid var(--sl-color-gray-5);
+		border-radius: 0.45rem;
+		background: var(--sl-color-bg-nav);
+		text-align: left;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	.mobile-example code {
+		padding: 0;
+		background: transparent;
+		font-size: var(--sl-text-xs);
+	}
+
+	.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
+	}
+
+	@media (min-width: 60rem) {
+		.journey {
+			grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+			gap: clamp(2.5rem, 6vw, 6rem);
+			align-items: start;
+		}
+
+		.stage {
+			position: sticky;
+			top: 7rem;
+			display: flex;
+			flex-direction: column;
+			justify-content: space-between;
+			min-width: 0;
+			min-height: 19rem;
+			margin-top: 0.5rem;
+			padding: 1.25rem 1.35rem 1rem;
+			border: 1px solid var(--sl-color-gray-5);
+			border-radius: 0.7rem;
+			background: linear-gradient(145deg, var(--sl-color-bg-nav), var(--sl-color-bg));
+			box-shadow: 0 1.25rem 3rem color-mix(in srgb, var(--sl-color-black) 14%, transparent);
+		}
+
+		.stage-heading,
+		.stage-footer {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 1rem;
+			color: var(--sl-color-gray-3);
+			font: 600 var(--sl-text-xs)/1.4 var(--__sl-font-mono);
+		}
+
+		.stage-kicker {
+			color: var(--sl-color-text-accent);
+			text-transform: uppercase;
+			letter-spacing: 0.08em;
+		}
+
+		.stage-count {
+			font-variant-numeric: tabular-nums;
+		}
+
+		.count-divider {
+			color: var(--sl-color-gray-5);
+		}
+
+		.scenes {
+			display: flex;
+			flex-direction: column;
+			gap: 0.5rem;
+			min-height: 11rem;
+			margin-block: 1.5rem;
+		}
+
+		.scene pre {
+			margin: 0;
+			padding: 1rem 1.05rem;
+			border: 1px solid var(--sl-color-gray-5);
+			border-radius: 0.5rem;
+			background: var(--sl-color-bg);
+			text-align: left;
+			white-space: pre-wrap;
+			overflow-wrap: anywhere;
+		}
+
+		.scene code {
+			padding: 0;
+			background: transparent;
+			font-size: var(--sl-text-sm);
+		}
+
+		/* With the script, the window travels with the active step. */
+		.stage.is-enhanced {
+			position: relative;
+			top: auto;
+			transform: translateY(var(--journey-stage-offset, 0px));
+			transition: transform 420ms cubic-bezier(0.3, 0.7, 0.2, 1);
+		}
+
+		.stage.is-enhanced .scenes {
+			display: grid;
+			align-items: center;
+		}
+
+		.stage.is-enhanced .scene {
+			display: none;
+		}
+
+		.stage.is-enhanced .scene[data-active] {
+			display: block;
+			animation: scene-enter 220ms ease both;
+		}
+
+		@keyframes scene-enter {
+			from { opacity: 0; transform: translateY(0.35rem); }
+			to { opacity: 1; transform: translateY(0); }
+		}
+
+		.stage-mark {
+			color: var(--teesta-teal-light, var(--sl-color-text-accent));
+			font-size: var(--sl-text-lg);
+		}
+
+		.steps::before,
+		.steps::after {
+			left: 1rem;
+		}
+
+		.step {
+			grid-template-columns: 2.1rem minmax(0, 1fr);
+			gap: 1.25rem;
+			min-height: 8rem;
+			padding-block: 0.6rem 1.8rem;
+		}
+
+		.step::before {
+			width: 2.1rem;
+			height: 2.1rem;
+		}
+
+		.step-copy {
+			padding-top: 0.3rem;
+			opacity: 0.62;
+			transform: none;
+			transition: opacity 200ms ease;
+		}
+
+		.step[data-active] .step-copy {
+			opacity: 1;
+		}
+
+		.mobile-example {
+			display: none;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.steps::after,
+		.stage.is-enhanced {
+			transition: none;
+		}
+
+		.step::before,
+		.scene,
+		.step-copy {
+			transition: none;
+			transform: none;
+			opacity: 1;
+		}
+
+		.stage.is-enhanced .scene[data-active] {
+			animation: none;
+		}
+	}
+</style>

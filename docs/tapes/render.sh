@@ -87,11 +87,15 @@ cp "${tapes_dir}"/*.tape "${work}/vhs/"
 cp "${tapes_dir}"/lib/*.tape "${work}/vhs/lib/"
 
 # Runs a command in the VHS container. The container has no network, runs as
-# the invoking user, and sees the binary, the tapes and a home directory.
+# the invoking user, and sees the binary, the tapes and a home directory. The
+# working files of teesta lie in that home directory, which is removed with
+# the other files of the render: a scene writes nothing into the cache
+# directory of the user.
 run_in_container() {
   docker run --rm --name "$container" --network none \
     --user "$(id -u):$(id -g)" \
     --env HOME=/home/dev \
+    --env TEESTA_CACHE_DIR=/home/dev/teesta-cache \
     --volume "${work}/bin/teesta:/usr/local/bin/teesta:ro" \
     --volume "${work}/vhs:/vhs" \
     --volume "${work}/home:/home/dev" \

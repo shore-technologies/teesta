@@ -1,0 +1,71 @@
+---
+title: Signing Algorithms
+description: TEESTA uses cosign's default signature algorithm, with P-384 available as an option and post-quantum signing tracked on the roadmap.
+---
+
+TEESTA leaves checksum-signing algorithm selection to cosign unless `--signing-algorithm` is set. With cosign 3.1.7, the default is ECDSA P-256; P-384 is available as an explicit option. The files of an output are listed with SHA-256 digests; a SHA-384 list is optional.
+
+## 🔏 Signature Algorithm
+
+Select another algorithm supported by cosign with `--signing-algorithm NAME`:
+
+| Name | Key | Digest |
+| --- | --- | --- |
+| `ecdsa-sha2-384-nistp384` | ECDSA P-384 | SHA-384 |
+| `ecdsa-sha2-256-nistp256` | ECDSA P-256 | SHA-256 |
+| `ecdsa-sha2-512-nistp521` | ECDSA P-521 | SHA-512 |
+| `rsa-sign-pkcs1-2048-sha256`, `rsa-sign-pkcs1-3072-sha256`, `rsa-sign-pkcs1-4096-sha256` | RSA | SHA-256 |
+
+```sh
+teesta sign output/tdx --signing-algorithm ecdsa-sha2-384-nistp384
+```
+
+Two limits apply:
+
+- The provenance attestation uses cosign's default algorithm. `cosign attest-blob` has no `--signing-algorithm` option in cosign 3.1.7.
+- The Sigstore instance must accept the key type. The certificate authority, the transparency log and the timestamp authority use the algorithms of the instance; see [Sigstore Instances](/sign/sigstore/).
+
+## 🔢 SHA-384 Checksums
+
+Pass `--checksums sha384` to `build`, `sign` or `verify`:
+
+```sh
+teesta build tdx ./payload --checksums sha384 --sign
+teesta verify output/tdx --checksums sha384 \
+  --certificate-identity 'builder@example.com' \
+  --certificate-oidc-issuer 'https://issuer.example.com'
+```
+
+TEESTA writes `SHA384SUMS` for the files of `SHA256SUMS`, lists it in `SHA256SUMS`, and signs it as `SHA384SUMS.sigstore.json`. The provenance records both digests of each file. Verification checks `SHA384SUMS` whenever it is present; `--checksums sha384` also requires it and its signature.
+
+## 🔎 Algorithm Facts
+
+`teesta verify` states the algorithms that it read from the files it verified, and `--result FILE` writes them as JSON. This example uses P-384 checksum signatures selected with `--signing-algorithm`:
+
+```text
+checksum-list SHA384SUMS: SHA-384, 7 files verified
+build bundle SHA256SUMS.sigstore.json: pass; … digest=SHA2_384 transparency-entries=1 timestamps=1 format=readable
+build certificate SHA256SUMS.sigstore.json: identity="builder@example.com" public key ECDSA P-384; certificate signature ECDSA-SHA384
+build certificate provenance.sigstore.json: identity="builder@example.com" public key ECDSA P-256; certificate signature ECDSA-SHA384
+```
+
+These are facts about the bundles. TEESTA does not grade or enforce algorithms.
+
+## 🧰 Cosign Version
+
+TEESTA runs the cosign of the `PATH`, which has to be a 3.x release; see [Tool Options](/reference/cli/#tool-options). `--cosign PATH` names another executable. A build from a branch or another major version needs `--allow-unpinned-cosign`, and TEESTA then prints its version. The provenance records the version that signed. Cosign 3.1.7 adds P-384 verification support; another cosign release can differ in the algorithms it supports.
+
+```sh
+teesta sign output/tdx --cosign ./cosign --allow-unpinned-cosign
+```
+
+## ⚗️ Experimental PQC Signing
+
+No cosign release signs with a post-quantum algorithm. A custom cosign build can use the experimental ML-DSA options below. The planned path for P-384 and ML-DSA signatures is in the [Roadmap](/project/roadmap/): it depends on separate changes to Sigstore's classical and post-quantum infrastructure.
+
+| Option | Command | Passed to cosign |
+| --- | --- | --- |
+| `--experimental-pqc` | `sign`, `build --sign` | `--experimental-pqc`, for the checksum signatures and the provenance attestation. |
+| `--experimental-pqc-only` | `verify` | `--experimental-pqc-only`, which accepts only such bundles. |
+
+Both need `--cosign PATH --allow-unpinned-cosign`. The options, bundle format and log are experimental and can change; do not rely on these signatures.

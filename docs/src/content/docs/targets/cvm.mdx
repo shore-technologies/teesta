@@ -1,0 +1,140 @@
+---
+title: Cloud Confidential VMs
+description: The cvm target builds one portable confidential VM disk for AWS, Google Cloud and Azure, and states what the evidence of each service says about the image.
+---
+
+The `cvm` target builds one UEFI disk for the VM-type confidential services of AWS, Google Cloud and Azure. The guest runs from the initramfs inside a unified kernel image, so the disk has one partition: an EFI system partition with the unified kernel image as `EFI/BOOT/BOOTX64.EFI`.
+
+## 🏗️ Build
+
+```sh
+teesta build cvm ./service --sign
+teesta build cvm ./service --profile aws-ec2 --profile azure-snp
+teesta build cvm ./service --profile azure-snp --profile qemu
+```
+
+Each cloud service is a [profile](/targets/#profiles) of the target, and `--profile` selects the services to build for. The profile `qemu` is no service: it adds a script for a boot test under QEMU to the output. The guest runs the payload and powers off when it exits; see [Boot Sequence](/targets/#boot-sequence). The same inputs give byte-identical disk files.
+
+| Selection | The build writes |
+| --- | --- |
+| No `--profile` | The disk for each of the six services, and the runner. |
+| Services only, as in `--profile aws-ec2` | The disk for those services, without the runner. |
+| Services and `qemu` | The disk for those services, and the runner. |
+| `--profile qemu` alone | The disk and the runner. The output has no cloud disk format, no measurement, and a `services.json` without an entry: `"services": {}`. |
+
+The disk, the image in it and the measurements of a service are the same whatever else is selected.
+
+## 📦 Output
+
+`output/cvm/` holds up to eleven artifacts and the [build records](/reference/artifacts/). One signature and one provenance statement cover the disk, every disk format and `services.json`.
+
+| Artifact | Content |
+| --- | --- |
+| `disk.raw` | The disk image. AWS takes it as it is. |
+| `disk.vhd` | The disk as a fixed-size VHD, for Azure. Written when an Azure service is selected. |
+| `disk.raw.tar.gz` | The disk in a gzip-compressed tar archive, for Google Cloud. Written when a Google Cloud service is selected. |
+| `guest.efi` | The unified kernel image. |
+| `vmlinuz`, `initrd.cpio.gz`, `cmdline.txt` | The kernel, the initramfs and the kernel command line of the unified kernel image. |
+| `services.json` | One entry for each selected service: the type of evidence that the service issues, its image link, the names of its measurements, the disk file to register and the registration parameters. |
+| `firmware.fd`, `launch.json` | A UEFI firmware and the parameters for a local boot of the disk outside a TEE. The firmware is part of no measurement. |
+| `run-qemu.sh` | Written when the `qemu` profile is selected: the runner that boots `disk.raw` through `firmware.fd` under QEMU, outside a TEE. |
+
+`launch.json` of this target names no TEE and no launch measurement. It states a boot from the disk:
+
+```json title="output/cvm/launch.json"
+{
+  "boot": "disk",
+  "disk": "disk.raw",
+  "firmware": "firmware.fd",
+  "vcpus": 1,
+  "version": 1
+}
+```
+
+`manifest.json` records the kernel modules of every supported platform, in load order: `module-tsm`, `module-sev-guest`, `module-tdx-guest`, `module-nvme-auth`, `module-nvme-core`, `module-nvme`, `module-hv_vmbus`, `module-scsi_transport_fc` and `module-hv_storvsc`. A module whose device a machine does not have is not loaded; the console then has a line such as `tee-guest: tdx-guest.ko not loaded: No such device`.
+
+## ☁️ Services
+
+A cloud VM is started by the provider's firmware and boots from a disk, so its hardware report generally describes that firmware, not the disk. The entry of a service in `services.json` states the type of evidence that the service itself issues (`evidence`) and whether that evidence covers the image (`imageLink`).
+
+| Service | Evidence | Image link | What the evidence of the service covers |
+| --- | --- | --- | --- |
+| `aws-ec2` | `nitrotpm` | `measured` | The NitroTPM attestation document reports PCRs of the unified kernel image. |
+| `aws-snp` | `sev-snp` | `none` | The SEV-SNP report covers AWS's firmware only, not the disk. |
+| `gcp-tdx` | `tdx` | `none` | `MRTD` is Google's firmware, and the registers of a disk boot are not computed. |
+| `gcp-snp` | `sev-snp` | `none` | The SEV-SNP report covers Google's firmware only, not the disk. |
+| `azure-snp` | `azure-vtpm` | `via-vtpm` | The virtual TPM in Microsoft's paravisor reports `PCR11`, and the AMD report binds its key. |
+| `azure-tdx` | `azure-vtpm` | `via-vtpm` | As `azure-snp`, with an Intel TD quote. |
+
+The two fields are descriptive. TEESTA does not register an image, launch an instance or read its evidence: all of that is done with the provider's tools.
+
+## 📏 Measurements
+
+`measurements.json` holds the values of the selected services only, named `<service>.<register>`.
+
+| Measurement | How it is recorded |
+| --- | --- |
+| `aws-ec2.PCR4`, `aws-ec2.PCR12` | SHA-384 values computed by AWS's `nitro-tpm-pcr-compute` from `guest.efi`. `PCR12` is zero for this image. |
+| `azure-snp.PCR11`, `azure-tdx.PCR11` | SHA-256 values computed from the sections of `guest.efi`. Both services have the same value. |
+| `azure-snp.PARAVISOR`, `azure-tdx.PARAVISOR` | Not computed. On Azure the hardware report measures Microsoft's paravisor, and the build has no reference value for it. |
+| `aws-snp.MEASUREMENT`, `gcp-snp.MEASUREMENT`, `gcp-tdx.MRTD` | Not computed. They describe the provider's firmware. |
+| `gcp-tdx.RTMR1`, `gcp-tdx.RTMR2` | Not computed. The event log of Google's firmware for a boot from disk has not been reproduced. |
+
+The builder image of `cvm` contains `nitro-tpm-pcr-compute`, built from a pinned commit of AWS's NitroTPM tools. `teesta build cvm ./service --feature feature_nitro_tpm_pcr_compute=false` builds a builder image without it on the machine; the two `aws-ec2` values are then recorded as not computed.
+
+## ⚙️ Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `profiles` | All seven | The profiles to build: the services and `qemu`. `--profile` sets it. |
+| `kernel_cmdline` | `console=ttyS0 rdinit=/init` | The kernel command line in the unified kernel image. |
+| `payload_entrypoint` | `/payload/run` | The absolute path of the payload command in the guest. |
+| `disk_size_mib` | `1024` | The size of the disk in MiB; a multiple of 1024. |
+| `guest_modules` | `tsm,sev-guest,tdx-guest,nvme,hv_storvsc` | The kernel modules that the guest loads. Their dependencies are added. |
+| `firmware` | `/usr/share/ovmf/OVMF.fd` | The UEFI firmware in the builder image that becomes `firmware.fd`. |
+
+## 🚀 Booting
+
+TEESTA writes files. It registers no image, launches no instance and reads no cloud credentials.
+
+| Step | Done with |
+| --- | --- |
+| Register the disk file of a service as an image | The provider's own tools, with the disk file and the registration parameters of the service in `services.json`. |
+| Launch a confidential VM from the image | The provider's own tools. |
+| Attest the instance | The provider's attestation tooling or another verifier, with the values of `measurements.json` for that service as the reference. |
+
+The runner of the `qemu` profile is a boot test outside a TEE. It shows that the disk boots through a UEFI firmware and that the payload starts:
+
+```sh
+teesta build cvm ./service --profile azure-snp --profile qemu
+output/cvm/run-qemu.sh
+```
+
+The script needs `bash` and `qemu-system-x86_64` 2.9 or later; [Local Boot](/targets/#local-boot) describes its options and its exit status.
+
+| The boot | Value |
+| --- | --- |
+| Files | `disk.raw` through `firmware.fd`, both attached read-only, on QEMU's `q35` machine. The firmware finds the unified kernel image on the EFI system partition, as the firmware of a cloud VM does. |
+| Memory and vCPUs | 1024 MiB, which `--memory` changes, and one vCPU. |
+| Acceleration | KVM when `/dev/kvm` is usable, otherwise software emulation. The runner says which on its standard error. |
+| Devices | The console of the guest on the standard output. No network device. |
+| TPM | A software TPM 2.0, when `swtpm` is installed and QEMU is 2.11 or later. Its state is new for every boot and is removed afterwards. |
+
+With the TPM, the runner says `a software TPM 2.0 (swtpm) is attached: its PCRs are those of this boot under QEMU`; without `swtpm`, it says that it boots without a TPM. The stub of the unified kernel image extends PCR 11 of that TPM as it does on Azure, and a payload can read the register:
+
+```sh
+cat /sys/class/tpm/tpm0/pcr-sha256/11
+```
+
+The kernel prints the value in upper-case hexadecimal digits; `measurements.json` holds `azure-snp.PCR11` and `azure-tdx.PCR11` in lower case.
+
+The boot shows nothing about a cloud service: no provider's firmware runs, the TPM is software on the machine, and nothing is measured by a TEE.
+
+## 🧪 Validation
+
+- No `cvm` image has been registered or run on AWS, Google Cloud or Azure. That each service boots this disk and extends its registers as computed is taken from the providers' documentation and tools, not from a run.
+- The services with the image link `none` have no computed value: their evidence describes the provider's firmware.
+- The Azure values cover `PCR11` only. The record has no reference value for Microsoft's paravisor.
+- On an `azure-tdx` instance, a TD quote needs the instance metadata service, and the image brings up no network.
+- The unified kernel image is not signed for UEFI Secure Boot.
+- The runner has booted a disk to power-off under QEMU 8.2.2 with KVM and `swtpm` 0.7.3, in about three seconds. PCR 11 of the software TPM equalled the recorded `azure-snp.PCR11`. That confirms the computed value against a software TPM and the firmware of the output, not against Azure.

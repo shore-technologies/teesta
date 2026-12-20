@@ -1,0 +1,220 @@
+---
+title: Trusty
+description: The trusty target builds Trusty firmware for QEMU or a loadable app for i.MX 95, from one file that describes the app. Covers profiles, signing and output.
+---
+
+The `trusty` target has two [profiles](/targets/#profiles), and a build takes exactly one of them:
+
+| Profile | Builds | Signed with |
+| --- | --- | --- |
+| `qemu` | Trusty firmware with your app built in, for QEMU. | Nothing; the app is part of the firmware. |
+| `imx95` | Your app as a loadable app for i.MX 95. | What the description of the app names: your own key pair, NXP's published development key, or nothing. |
+
+## 📝 Settings
+
+The payload is your applet checkout. A file in its root, `teesta-trusty.toml`, describes the app: its name, the variables of its build, its crates and how a loadable app is signed.
+
+```toml
+app = "my_app"
+
+[env]
+MY_FEATURE = "true"
+
+[[crates]]
+name = "my_lib"
+path = "crates/my_lib"
+
+[[crates]]
+name = "smallvec"
+version = "1.13.2"
+sha256 = "<SHA-256 of smallvec-1.13.2.crate>"
+rules = "trusty/vendor/smallvec"
+
+[[crates]]
+name = "other"
+git = "https://example.com/repo.git"
+rev = "<full commit hash>"
+subdir = "crates/other"
+
+[signing]
+private_key = "keys/privateKey0.der"
+public_key = "keys/publicKey0.der"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `app` | Required. The name of the app. Its source is the directory `trusty/app/<app>/` of the applet, with its `rules.mk`. |
+| `app_path` | Another directory of the applet that holds the app. |
+| `[env]` | Variables for Trusty's `build.py`: text, numbers or `true` and `false`. |
+| `[[crates]]` | One table for each crate of the app. |
+| `[signing]` | How a loadable app is signed; see [Signing](#signing). |
+| `[variant.NAME]`, `default_variant` | What one kind of build adds to the file; see [Variants](#variants). |
+
+Trusty builds with its own make rules, not with Cargo, so every crate needs a `rules.mk`. A crate has a `name`, which is its directory among Trusty's libraries, and exactly one source:
+
+| Source | Keys | The build |
+| --- | --- | --- |
+| A directory of the applet | `path` | Copies the directory. |
+| A release on crates.io | `version`, `sha256`, `rules`; `package` when the name on crates.io differs from `name` | Downloads the release, checks it against `sha256` and lays the files of the `rules` directory over it. `sha256` is the checksum of the release in `Cargo.lock`. |
+| A commit of a Git repository | `git`, `rev`; `subdir` for a directory of the repository | Fetches the commit, which `rev` names with its full hash. |
+
+`rules` names a directory of the applet whose files, `rules.mk` among them, are laid over the crate. A release from crates.io always needs it; a crate from the applet or from Git needs it when it has no `rules.mk` of its own.
+
+The build runs no script of the applet to fetch a crate. It stops when a download does not match its checksum, when a commit cannot be fetched, or when a crate ends up without a `rules.mk`. `--setting trusty_config=PATH` names another file of the applet.
+
+## 🏗️ Build
+
+```sh
+teesta build trusty ./applet --profile qemu
+teesta build trusty ./applet --profile imx95
+```
+
+Without `--profile`, the build stops with exit status `2`:
+
+```text
+target trusty needs a profile: pass --profile qemu or --profile imx95
+```
+
+The build is long and keeps the Trusty sources in the `tee-trusty-source` Docker volume.
+
+## 🔏 Signing
+
+The `imx95` profile builds a loadable app, and the `[signing]` table of the description says how it is signed. The build takes no key from the command line.
+
+| `[signing]` holds | The app is signed with |
+| --- | --- |
+| `private_key` and `public_key` | Your own key pair: two files of the applet, as the DER files that Trusty's build signs with. The build checks the signed app against the public key. |
+| `key = "nxp-development"` | NXP's published development key, for a development board. |
+| `key = "none"` | Nothing. The app is built and left unsigned. |
+
+`key_id` is the key slot of the apploader that the app is signed for, a number from 0 to 255. The default is `0`, and NXP's development key is key 0.
+
+```toml
+[signing]
+private_key = "keys/privateKey0.der"
+public_key = "keys/publicKey0.der"
+key_id = 0
+```
+
+Without a `[signing]` table that names one of the three, an `imx95` build stops with a message that lists them. The `qemu` profile does not read the table.
+
+**Your own key pair.** The two paths are relative to the applet. The build copies the files to a temporary directory inside the build container and removes them when it ends; neither file is written to the output or to the `tee-trusty-source` volume. For that reason a key file must not lie in the directory of the app, of a crate or of the rules of a crate, which the build copies into that volume. Keep the private key out of version control. The record of an applet that is a Git checkout names its commit; the record of any other applet holds the digest of the whole directory, key files included.
+
+**NXP's development key.** The build downloads the key pair of the pinned release and checks both files against the digests in the target file. That key is public, and the build prints a warning. Do not ship the output of such a build.
+
+**No key.** Trusty's build leaves the package unsigned, and the build prints a warning. The apploader of a device refuses an unsigned app, so this serves a project that signs the app in a step of its own.
+
+The record states how the app was signed. `manifest.json` has `"signing_key"` under the key `trusty`, with the value `caller`, `nxp-development` or `none`, and for a signed app `"signing_key_id"` and the digest of the public key as the input `signing-public-key`. `BUILD_INFO.txt` has a `signed with:` or a `not signed:` line.
+
+A signature made with TEESTA is separate from this key: `teesta sign` signs the build record with cosign, whichever target built it. See [Sign a Build](/sign/).
+
+## 🎛️ Variants
+
+One description can serve several kinds of build, for example one for a development board and one for a release. A table under `variant` holds what one of them adds, and the top level of the file applies to every build:
+
+```toml
+app = "my_app"
+default_variant = "dev"
+
+[[crates]]
+name = "my_lib"
+path = "crates/my_lib"
+
+[variant.dev.signing]
+key = "nxp-development"
+
+[variant.dev.env]
+MY_DEBUG_LOG = "true"
+
+[variant.release.signing]
+private_key = "keys/release.der"
+public_key = "keys/release.pub.der"
+```
+
+```sh
+teesta build trusty ./applet --profile imx95 --setting trusty_variant=release
+```
+
+`--setting trusty_variant=NAME` selects a variant. A build that selects none takes the one that `default_variant` names, and without that key the top level alone. A name that the file does not have stops the build with the names that it has.
+
+A variant takes `env`, `crates` and `signing`, laid over the top level:
+
+| Table | A variant |
+| --- | --- |
+| `env` | Adds its variables; a variable of the same name takes its value. |
+| `crates` | Adds its crates after those of the top level; a crate of the same name takes the place of that crate. |
+| `signing` | Sets its keys over those of the top level. A variant that names a key, with `key` or with key files, replaces the key of the top level. |
+
+The build checks every variant of the file, not only the one it builds. `manifest.json` records the variant of the build as `"variant"` under the key `trusty`, and `BUILD_INFO.txt` has a `variant:` line.
+
+## 📦 Output
+
+Both profiles write to `output/trusty/`:
+
+| Profile | Artifacts |
+| --- | --- |
+| `qemu` | `lk.bin` and `lk.elf`, the Trusty firmware with the app built in, and `run-qemu.sh`, the runner that boots the firmware under QEMU. |
+| `imx95` | `<app>.app`, the loadable app, signed as the description says, and `<app>.elf`. `<app>` is the name of the app. |
+
+Every build also writes the [build records](/reference/artifacts/). `manifest.json` records the profile as `"profile"`, the Trusty project, the app mode and the revision of the Trusty manifest under the key `trusty`.
+
+Every crate is recorded twice: as an input of the build named `crate-<name>`, with its digest, and under `trusty.crates` with its source. The digest is the checksum of a release, the commit of a Git crate, or the digest of the directory of a crate in the applet. `BUILD_INFO.txt` has one `crate` line for each.
+
+## 📏 Measurements
+
+`measurements.json` records the SHA-256 digests of what the profile builds, as `sha256:lk.bin` and `sha256:lk.elf`, or `sha256:<app>.app` and `sha256:<app>.elf`. The runner has no measurement; its checksum is in `SHA256SUMS`.
+
+## ⚙️ Build Settings
+
+| Setting | Meaning |
+| --- | --- |
+| `trusty_config` | The file of the applet that [describes the app](#settings). The default is `teesta-trusty.toml`. |
+| `trusty_variant` | The [variant](#variants) of the description that the build takes. |
+| `trusty_crates_registry` | The address that releases are downloaded from, for a mirror of crates.io. The default is `https://static.crates.io/crates`. |
+
+The settings `trusty_project`, `app_mode`, `registration_file` and `registration_anchor` have a default for each profile; `--setting` overrides them.
+
+A project that always builds with the same settings can copy the built-in target file from an [ejected pipeline](/build/ejecting/), give it a `target` name of its own, add `pipeline = "trusty"` and its settings, and pass the file to `teesta build`; see [Custom Target File](/reference/target/#custom-target-file).
+
+## 🚀 Booting
+
+| Profile | How it is run |
+| --- | --- |
+| `qemu` | Under QEMU's emulation of Arm TrustZone, with the runner `run-qemu.sh` of the output. |
+| `imx95` | On an i.MX 95 board, by firmware that accepts the key that signed the app. TEESTA does not load the app, and the profile has no runner. |
+
+```sh
+teesta build trusty ./applet --profile qemu
+output/trusty/run-qemu.sh
+```
+
+The QEMU of Trusty and the launch script that its build generates live in the Trusty source tree. The runner therefore works on the machine that built the output, and it needs more than `bash`:
+
+| Requirement | Use |
+| --- | --- |
+| Docker | The runner starts Trusty's launch script in a container. |
+| The builder image of the build | The image of that container. The build writes its reference into the script. |
+| The `tee-trusty-source` volume | The Trusty source tree of the build, with its QEMU. |
+
+Before it starts, the runner compares `lk.bin` of the source tree with the digest that the build recorded. When they differ, the tree has been built again since, and the runner exits with status `1`.
+
+[Local Boot](/targets/#local-boot) describes the options of every runner and the exit status. These differ for `trusty`:
+
+| Option or variable | Meaning |
+| --- | --- |
+| `--builder-image REF` | The builder image to run in. The default is the reference that the build wrote into the script, which `teesta build` prints as `Builder image: REF`. |
+| `--qemu PATH` | A QEMU binary of the host to use in place of the QEMU of the Trusty tree. The version of the QEMU of the tree is not checked. |
+| `--memory MIB` | The memory of the machine. The default is the memory that Trusty's launch script sets. |
+| `TRUSTY_SOURCE_VOLUME` | An environment variable: the Docker volume, or the absolute directory, that holds the Trusty source tree. The default is `tee-trusty-source`. |
+
+The boot is not rooted in hardware, and nothing in it verifies or measures the firmware. The runner produces no TEESTA verdict.
+
+## 🧪 Validation
+
+The recorded values are digests of the artifacts. They are not values that a device reports.
+
+The limits of the `qemu` profile and of a signature with NXP's development key are stated under [Profiles](/targets/#profiles).
+
+TEESTA's checks cover the build, the record and the handling of the signing key. They load no app on a board. A key ID other than `0` and an unsigned app have been checked against a stand-in for Trusty's build only.
+
+The runner of the `qemu` profile has been checked with stand-ins only. No Trusty firmware has been built or booted with it.

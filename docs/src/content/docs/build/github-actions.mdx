@@ -1,0 +1,156 @@
+---
+title: GitHub Actions
+description: "TEESTA in GitHub Actions: the setup action installs the teesta CLI, and a workflow builds a TEE image, signs its output with cosign and verifies the result."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A CI job installs the released `teesta` binary with the setup action and builds from the consuming repository. The job needs no TEESTA checkout, because the binary embeds the pipeline.
+
+## 💾 Install the CLI
+
+```yaml title=".github/workflows/image.yml"
+name: Image
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: shore-technologies/teesta@release/0.1.0
+        with:
+          version: 0.1.0
+
+      - name: Build the image
+        run: teesta build tdx ./payload --output output
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tdx-image
+          path: output/tdx/
+```
+
+The action downloads the binary for the runner, compares it with the checksum list of the release, checks the signature of that list with cosign, and puts `teesta` on the `PATH`. It installs cosign and Packer when the runner has none, each with the action of its project. The step fails, and the job with it, when a check fails. It runs on Linux and macOS runners.
+
+| Input | Meaning |
+| --- | --- |
+| `version` | `latest` (default), `canary`, or a version such as `0.1.0` or `0.1.0-rc.1`. |
+| `install-cosign` | `true` (default) installs cosign when it is missing. With `false`, cosign must already be on the `PATH`. |
+| `install-packer` | `true` (default) installs Packer when it is missing. With `false`, a job that builds needs a Packer 1.x on the `PATH`. |
+
+The outputs are `version`, the line that `teesta version` prints, and `path`, the path of the binary.
+
+The reference after `@` selects the action, and `version` selects the binary. A release branch such as `release/0.1.0` follows the fixes of that release line; a tag such as `v0.1.0` or a commit SHA does not move. Pin the actions to the versions or commits that the policy of your project requires.
+
+To install without the action, run the install script with `TEESTA_VERIFY=cosign` as in [Require Signature Checks](/validation/#require-signature-checks), or follow [Verify a Download](/validation/#verify-a-download).
+
+### 📌 Pin a Release
+
+With `version: latest`, a job installs the newest release each time it runs. Name a version, as in the job above, to build with the same binary every time.
+
+### 🛠️ Install with Go
+
+As an alternative to the release binary, build the CLI with Go in the job. Replace the setup action with these steps:
+
+```yaml
+- uses: actions/setup-go@v7
+  with:
+    go-version: "1.26"
+- run: CGO_ENABLED=0 go install github.com/shore-technologies/teesta/cmd/teesta@latest
+```
+
+To build one specific release, write its tag in place of `latest`.
+
+## 📋 Runner Requirements
+
+- The runner must have a usable Docker daemon.
+- The runner needs sufficient disk and network capacity for the selected target. Full Trusty and CCA builds are large and need tens of gigabytes of free disk space and substantial build time.
+- `teesta build` runs the Packer of the runner, and `teesta sign` and `teesta verify` its cosign. The setup action installs both when they are missing; a job that installs the CLI another way installs them with [`hashicorp/setup-packer`](https://github.com/hashicorp/setup-packer) and [`sigstore/cosign-installer`](https://github.com/sigstore/cosign-installer).
+
+## 📦 Output Files
+
+`output/<target>/` is the artifact directory. Upload it, or pass it to later jobs. It contains the target's artifacts together with `SHA256SUMS`, `manifest.json`, `measurements.json` and `provenance.json`. A verified payload adds `payload.sigstore.json`; signing adds both `SHA256SUMS.sigstore.json` and `provenance.sigstore.json`. See [Artifacts Reference](/reference/artifacts/).
+
+## 🔏 Sign and Verify
+
+`teesta build --sign` signs `SHA256SUMS` and attests the build's `provenance.json` with cosign after Packer succeeds. It writes `SHA256SUMS.sigstore.json` and `provenance.sigstore.json` next to the files:
+
+```sh
+teesta build tdx ./payload --output output --sign
+```
+
+For the identity token, cosign uses its supported OIDC sources. In GitHub Actions, the job that signs needs the `id-token: write` permission so that cosign can request the OIDC token of the workflow:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+```
+
+A job without this permission cannot sign or attest. Pass `--identity-token` when your CI supplies a token explicitly. How other CI systems issue the token is outside TEESTA; consult the cosign documentation and the documentation of your CI provider.
+
+A later job, or a consumer of the artifacts, verifies the output against the identity of the workflow that signed it:
+
+```sh
+teesta verify output/tdx \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/image.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+Verification checks both cosign bundles and verifies that the signed provenance statement matches the manifest inputs, output digests and expected measurements. Use `--payload FILE` when the original binary is available and should be re-verified as well. See [Verify a Build](/verify/build/) for the checks and for what they do not cover.
+
+<Aside type="caution">
+
+Signing and attesting with cosign uses Rekor, a public transparency log. Both records are permanent; the provenance attestation includes the target, input digests, tool versions, expected measurements, setting names and settings digest. TEESTA omits raw settings values and local payload paths, but do not put secrets in other signed inputs. Read [Sign a Build](/sign/) before enabling it in a workflow.
+
+</Aside>
+
+## 🧪 Sign on Staging
+
+A workflow that only tests the build and the signing step should not write to the production transparency log. Select Sigstore's staging instance for such a job, with the option `--sigstore-instance staging` or with the environment variable `TEESTA_SIGSTORE_INSTANCE`:
+
+```yaml title=".github/workflows/image-test.yml"
+jobs:
+  test-signing:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TEESTA_SIGSTORE_INSTANCE: staging
+    steps:
+      # Check out the repository and install teesta as in the build job.
+
+      - name: Build and sign
+        run: teesta build tdx ./payload --output output --sign
+
+      - name: Verify
+        run: |
+          teesta verify output/tdx \
+            --certificate-identity "https://github.com/${{ github.workflow_ref }}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Verification must name the instance that signed. In this job, the environment variable does that for both steps. Whoever verifies the output elsewhere passes `--sigstore-instance staging` as well:
+
+```sh
+teesta verify output/tdx --sigstore-instance staging \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/image-test.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+A verification against the production instance rejects a bundle that was signed on staging, and `teesta verify` exits with status 1.
+
+<Aside type="caution" title="The staging instance is public too">
+
+The staging instance exists for testing and has no service-level guarantee. Anyone can read its transparency log, and an entry shows the signed digest, the signature and the signing certificate with its identity. When log entries must not be public, use a private Sigstore instance, as described in [Sigstore Instances](/sign/sigstore/).
+
+</Aside>

@@ -15,7 +15,7 @@ Source lib/setup.tape
 Type "cat output/tdx/SHA256SUMS"
 Enter
 Sleep 500ms
-Type "head -n 13 output/tdx/measurements.json"
+Type "head -n 12 output/tdx/measurements.json"
 Enter
 Sleep 500ms
 Type `grep -B 3 -A 2 '"name": "kernel"' output/tdx/manifest.json`

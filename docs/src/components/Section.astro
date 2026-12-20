@@ -1,0 +1,57 @@
+---
+interface Props {
+	title: string;
+	id?: string;
+	lead?: string;
+	center?: boolean;
+}
+
+const { title, id, lead, center = false } = Astro.props;
+---
+
+<section id={id} class:list={['landing-section', { center }]}>
+	<div class="inner">
+		<h2>{title}</h2>
+		{lead && <p class="lead">{lead}</p>}
+		<div class="content"><slot /></div>
+	</div>
+</section>
+
+<style>
+	.landing-section {
+		margin-block: clamp(4rem, 8vw, 6.5rem);
+	}
+
+	.inner {
+		min-width: 0;
+	}
+
+	h2 {
+		max-width: 42rem;
+		margin: 0;
+		font-size: clamp(var(--sl-text-2xl), 1.4rem + 1.7vw, var(--sl-text-3xl));
+		line-height: 1.2;
+	}
+
+	.lead {
+		max-width: 44rem;
+		margin: 0.75rem 0 0;
+		font-size: var(--sl-text-base);
+		line-height: 1.65;
+		color: var(--sl-color-gray-2);
+	}
+
+	.content {
+		margin-top: 1.5rem;
+	}
+
+	.center h2,
+	.center .lead {
+		margin-inline: auto;
+	}
+
+	.center {
+		text-align: center;
+	}
+
+</style>

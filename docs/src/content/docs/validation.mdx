@@ -1,0 +1,147 @@
+---
+title: Verify a Release
+description: How to verify with cosign that a teesta download comes from the TEESTA release workflow, and how the release, release-candidate and canary channels differ.
+---
+
+Every TEESTA download is covered by a signed checksum list. The [install script](/install/) compares its download with that list, and checks the signature of the list when cosign is on your `PATH`. This page shows how to require that check and how to do it yourself.
+
+## 🔏 Require Signature Checks
+
+Set `TEESTA_VERIFY=cosign` to make the install script fail unless it checked the signature:
+
+```sh
+curl -fsSL https://teesta.io/install.sh | TEESTA_VERIFY=cosign sh
+```
+
+| `TEESTA_VERIFY` | Behaviour |
+| --- | --- |
+| `auto` (default) | Checks the checksum, and the signature when cosign is installed. Says which checks ran. |
+| `cosign` | Fails unless the signature was checked. |
+| `checksum` | Checks the checksum only. |
+
+## 🚦 Release Channels
+
+| Channel | Where | Signed on |
+| --- | --- | --- |
+| Release | Tags `vX.Y.Z`; the newest one is `latest`. | Sigstore production |
+| Release candidate | Prerelease tags `vX.Y.Z-rc.N`, published from the head of a `release/` branch. | Sigstore production |
+| Canary | The rolling prerelease `canary`, rebuilt from `main` after its checks pass. | Sigstore staging |
+
+Releases and release candidates are signed by the publishing workflow on the release branch of their line: `release/0.X.0` for the versions `0.X.*`, and `release/N.0.0` for the versions `N.*.*` from 1.0 on.
+
+A canary is for trying a change early. Its signatures prove nothing about a release: the staging instance is for testing, and a verifier must select it explicitly.
+
+## ✅ Verify a Download
+
+Download the binary for your platform, the checksum list and its cosign bundle:
+
+| Platform | Binary |
+| --- | --- |
+| Linux x86-64 | `teesta-linux-amd64` |
+| Linux arm64 | `teesta-linux-arm64` |
+| macOS Apple silicon | `teesta-darwin-arm64` |
+| macOS Intel | `teesta-darwin-amd64` |
+
+```sh
+asset=teesta-linux-amd64
+base=https://github.com/shore-technologies/teesta/releases/latest/download
+curl -fsSLO "$base/$asset"
+curl -fsSLO "$base/teesta_checksums.txt"
+curl -fsSLO "$base/teesta_checksums.txt.sigstore.json"
+```
+
+Verify the signature of the list, then the download against the list:
+
+```sh
+cosign verify-blob teesta_checksums.txt \
+  --bundle teesta_checksums.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/shore-technologies/teesta/\.github/workflows/publish\.yml@refs/heads/release/[0-9]+\.[0-9]+\.0$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing teesta_checksums.txt
+```
+
+The checksum command must report `OK` for the binary. The list covers the files of all platforms; `--ignore-missing` limits the check to the files that you downloaded. On macOS, compare the output of `shasum -a 256 "$asset"` with the line of the list.
+
+Then install the binary on your `PATH`:
+
+```sh
+sudo install -m 0755 "$asset" /usr/local/bin/teesta
+teesta version
+```
+
+### 📌 Release Pins
+
+- To download one exact release, use `download/<tag>` in place of `latest/download` in the address, for example `download/v0.1.0`.
+- To accept one release line only, replace the regular expression with `--certificate-identity` and the exact identity, for example `https://github.com/shore-technologies/teesta/.github/workflows/publish.yml@refs/heads/release/0.1.0`.
+
+### 🐤 Canary Releases
+
+The canary is signed by the same workflow on `main`, on the Sigstore staging instance. Download from `download/canary`, and give cosign a trust directory of its own for staging, so that it is not mixed with production trust data:
+
+```sh
+asset=teesta-linux-amd64
+base=https://github.com/shore-technologies/teesta/releases/download/canary
+curl -fsSLO "$base/$asset"
+curl -fsSLO "$base/teesta_checksums.txt"
+curl -fsSLO "$base/teesta_checksums.txt.sigstore.json"
+
+export TUF_ROOT="$PWD/sigstore-staging"
+cosign initialize --staging
+cosign verify-blob teesta_checksums.txt \
+  --bundle teesta_checksums.txt.sigstore.json \
+  --certificate-identity 'https://github.com/shore-technologies/teesta/.github/workflows/publish.yml@refs/heads/main' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing teesta_checksums.txt
+```
+
+A verification against the production instance rejects a canary.
+
+## 📦 Release Assets
+
+The checksum list `teesta_checksums.txt` covers the binaries, the packages and the SBOMs.
+
+| Asset | Content |
+| --- | --- |
+| `teesta-<os>-<arch>` | The CLI binaries. |
+| `teesta-<arch>.deb`, `teesta-<arch>.rpm` | Debian and RPM packages. |
+| `<binary>.cdx.json` | One CycloneDX SBOM per binary. |
+| `teesta_checksums.txt.sigstore.json` | The cosign bundle of the checksum list. |
+| `<binary>.sigstore.json` | A cosign bundle per binary, with the same signer. |
+| `teesta_images.txt` | The container images of the release, one line `NAME:TAG@sha256:DIGEST` each: the CLI image and the builder image of every target. |
+| `teesta-image.sigstore.json`, `builder-<target>.sigstore.json` | A copy of the signature of each of those images. The signatures themselves are in the registry. |
+
+## 🔎 Additional Verification
+
+The bundle of a binary verifies that binary without the checksum list:
+
+```sh
+cosign verify-blob teesta-linux-amd64 \
+  --bundle teesta-linux-amd64.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/shore-technologies/teesta/\.github/workflows/publish\.yml@refs/heads/release/[0-9]+\.[0-9]+\.0$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Releases and release candidates also carry GitHub build provenance for every file of the checksum list, and the container image is signed by the same workflow:
+
+```sh
+gh attestation verify teesta-linux-amd64 --repo shore-technologies/teesta
+cosign verify ghcr.io/shore-technologies/teesta:latest \
+  --certificate-identity-regexp '^https://github\.com/shore-technologies/teesta/\.github/workflows/publish\.yml@refs/heads/release/[0-9]+\.[0-9]+\.0$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The release is signed with the `teesta` binary that it contains: the publishing workflow runs `teesta sign` on the files and the images and `teesta verify` on the result. `teesta verify` checks an image of the list the same way:
+
+```sh
+teesta verify ghcr.io/shore-technologies/teesta/builder-sev-snp@sha256:<digest> \
+  --certificate-identity-regexp '^https://github\.com/shore-technologies/teesta/\.github/workflows/publish\.yml@refs/heads/release/[0-9]+\.[0-9]+\.0$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+A released `teesta` verifies the builder image of its version on its own before it builds in it; see [Builder Image](/build/#builder-image).
+
+## 🧭 Next Steps
+
+- [Build your first image](/quick-start/).
+- [Sign a Build](/sign/).
+- [Verify a Build](/verify/build/).

@@ -1,0 +1,182 @@
+---
+title: OP-TEE
+description: The optee target builds OP-TEE with the trusted applications of a project for Arm TrustZone under QEMU. Covers the project file, signing, output and booting.
+---
+
+The `optee` target builds OP-TEE, the open-source trusted execution environment for Arm TrustZone, with the trusted applications of your project. The stack is built for QEMU's `virt` machine with TrustZone, on AArch64. The target is a development path: it runs under QEMU's emulation and is not rooted in hardware.
+
+## 🏗️ Build
+
+```sh
+teesta build optee ./project --sign
+```
+
+The payload is your project directory. The build makes the whole stack, each component pinned by its commit:
+
+| Component | Version |
+| --- | --- |
+| OP-TEE OS | 4.11.0 |
+| Trusted Firmware-A, with OP-TEE as its secure payload | v2.14.0 |
+| EDK2, the firmware of the normal world | `edk2-stable202608` |
+| Linux, with the OP-TEE driver | v6.18 |
+| OP-TEE client, with `tee-supplicant` | 4.11.0 |
+
+The Linux of the normal world runs from an initramfs with BusyBox, `tee-supplicant`, the trusted applications of the project under `/lib/optee_armtz/` and its normal-world programs. Its `/init` starts `tee-supplicant`, runs the start command of the project and powers off when the command exits; see [Boot Sequence](/targets/#boot-sequence).
+
+The first build compiles the firmware and a kernel, which took about 25 minutes on the development machine. The sources and the build results are kept in the `tee-optee-cache` Docker volume, so a later build takes seconds to a few minutes.
+
+The target has one [profile](/targets/#profiles), `qemu`, and every build makes it. `--profile qemu` is accepted and changes nothing.
+
+### 📝 Project File
+
+A file in the root of the payload, `teesta-optee.toml`, describes the project: its trusted applications, its normal-world programs, the command that the guest runs and how the applications are signed.
+
+```toml
+tas   = ["hello_world/ta"]
+host  = ["hello_world/host"]
+start = "optee_example_hello_world"
+
+[env]
+CFG_TEE_TA_LOG_LEVEL = 2
+
+[signing]
+key = "optee-development"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `tas` | Required, and not empty. The directories of the trusted applications. Each holds the `Makefile` of one application, which builds `<uuid>.ta`. |
+| `host` | Optional. The directories of the normal-world programs. Each holds a `Makefile`; the executables that it leaves in the directory are the programs of the image. |
+| `start` | Required. One line: the command that the guest runs after `tee-supplicant`. Its first word is a program that a `host` directory builds, or a BusyBox command. |
+| `[env]` | Optional. Variables for the builds of the applications and programs: text, numbers or `true` and `false`. |
+| `[signing]` | Required. How the trusted applications are signed; see [Signing](#signing). |
+
+The paths are relative to the payload and stay inside it. The build copies the `tas` and `host` directories, with their paths in the payload, and nothing else of the payload.
+
+The build checks the file before any work. It stops on an unknown key, on a directory without a `Makefile`, on a start command that is missing, and on a variable in `[env]` that the build sets itself, such as `TA_SIGN_KEY`, `TA_DEV_KIT_DIR`, `CROSS_COMPILE` or `O`. `--setting optee_config=PATH` names another file of the payload.
+
+## 📦 Output
+
+`output/optee/` holds five artifacts, one file for each trusted application, and the [build records](/reference/artifacts/):
+
+| Artifact | Content |
+| --- | --- |
+| `flash.bin` | The firmware image: TF-A with OP-TEE OS and EDK2. |
+| `Image` | The Linux kernel of the normal world. |
+| `initrd.cpio.gz` | The initramfs of the normal world, with the trusted applications and the programs of the project. |
+| `cmdline.txt` | The kernel command line. |
+| `run-qemu.sh` | The runner, which every build writes. It boots the stack under QEMU. |
+| `<uuid>.ta` | One signed trusted application for each directory of `tas`, named by its UUID. |
+
+The `.ta` files are listed in `SHA256SUMS` and in the `optee` section of the manifest. They are not in its `artifacts` list.
+
+`manifest.json` records the components as the inputs `optee-os`, `optee-client`, `tf-a`, `edk2` and `linux`, each with its commit. Under the key `optee` it records the project:
+
+| Key | Content |
+| --- | --- |
+| `config` | The project file. |
+| `platform` | The OP-TEE platform of the build, `vexpress-qemu_armv8a`. |
+| `signing_key` | How the applications were signed; see [Signing](#signing). |
+| `start` | The start command. |
+| `host` | The directories of the normal-world programs, when the project has some. |
+| `trusted_applications` | One entry for each application: its `uuid`, its `path` in the payload and its `file` in the output. |
+
+## 📏 Measurements
+
+| Measurement | How it is recorded |
+| --- | --- |
+| `flash_sha256` | The SHA-256 digest of `flash.bin`. |
+| `kernel_sha256` | The SHA-256 digest of `Image`. |
+| `initrd_sha256` | The SHA-256 digest of `initrd.cpio.gz`. |
+| `cmdline_sha256` | The SHA-256 digest of `cmdline.txt`. |
+| `ta_<uuid>_sha256` | The SHA-256 digest of `<uuid>.ta`, one for each trusted application. |
+
+Every value is the digest of a file. None is a launch measurement, and nothing is rooted in hardware.
+
+The digest of a `.ta` file differs from build to build, and `initrd_sha256` with it, because the initramfs holds the applications. The cause is the signature: OP-TEE signs an application with RSASSA-PSS, which uses a new random salt for every signature. In two builds of the same project, the application under the signature was the same, and `flash.bin`, `Image` and `cmdline.txt` were byte-identical.
+
+## ⚙️ Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `optee_config` | `teesta-optee.toml` | The file of the payload that [describes the project](#project-file). |
+| `kernel_cmdline` | `console=ttyAMA0 loglevel=4 rdinit=/init` | The kernel command line of the normal world. |
+
+Pass a setting with `--setting NAME=VALUE`. The cache of the target is the `tee-optee-cache` Docker volume; `--cache-volume NAME` or `--cache-path PATH` selects another one.
+
+The `rootfs/` and `init.sh` hooks of [add-on extensions](/build/customizing/#add-on-extensions) apply to the initramfs of the normal world.
+
+## 🔏 Signing
+
+OP-TEE OS is built with the public half of one key and loads only trusted applications that this key signed. The `[signing]` table of the project file names the key, with exactly one of two choices. The build takes no key from the command line.
+
+| `[signing]` holds | The applications are signed with |
+| --- | --- |
+| `private_key = "PATH"` | Your own key: a file of the payload with a PEM RSA private key without a passphrase. |
+| `key = "optee-development"` | OP-TEE's development key, which is part of the OP-TEE source tree. |
+
+```toml
+[signing]
+private_key = "keys/ta.pem"
+```
+
+Without a `[signing]` table that names one of the two, the build stops with a message that lists them.
+
+**Your own key.** The path is relative to the payload. The build reads the private key where it lies: the key is copied to no build tree, no cache, no image and no output. For that reason the key file must lie outside every `tas` and `host` directory, which the build copies. Keep the private key out of version control.
+
+**OP-TEE's development key.** That key is public. The build prints a warning, and the record states the choice. Do not ship the output of such a build.
+
+```text
+WARNING: the trusted applications are signed with OP-TEE's development key, which is public: its signature says nothing about who built an application; do not ship this build
+```
+
+The record states how the applications were signed. `manifest.json` has `"signing_key"` under the key `optee`, with the value `caller` or `optee-development`, and the SHA-256 digest of the public key as the input `ta-signing-public-key`. For the development key, the section also has a `"signing_key_note"` that says that the key is public.
+
+A signature made with TEESTA is separate from this key: `teesta sign` signs the build record with cosign, whichever target built it. See [Sign a Build](/sign/).
+
+## 🚀 Booting
+
+The runner of the output boots the stack under QEMU's emulation of Arm TrustZone:
+
+```sh
+teesta build optee ./project
+output/optee/run-qemu.sh
+```
+
+The script needs `bash` and `qemu-system-aarch64` 6.0 or later; [Local Boot](/targets/#local-boot) describes its options and its exit status.
+
+| The boot | Value |
+| --- | --- |
+| Files | TF-A, OP-TEE OS and EDK2 from `flash.bin`, and the normal world from `Image` and `initrd.cpio.gz` with the kernel command line of the build. |
+| Memory and vCPUs | 1024 MiB, which `--memory` changes, and two vCPUs, which the environment variable `CPU_COUNT` changes. |
+| Acceleration | None. The whole stack is emulated in software. |
+| Devices | No network device. |
+
+The stack has two consoles:
+
+| Console | Where it goes |
+| --- | --- |
+| Normal world: Linux, `/init` and the start command | The standard output. |
+| Secure world: the log of OP-TEE OS and of the trusted applications | The file `secure.log` beside the script, or the file that the environment variable `SECURE_LOG` names. Set the variable when the output directory is read-only. |
+
+With the `hello_world` example of `optee_examples` 4.11.0 as the project, the console of the normal world shows that the program called its trusted application:
+
+```text
+tee-guest: tee-supplicant started
+tee-guest: starting optee_example_hello_world
+Invoking TA to increment 42
+TA incremented value to 43
+tee-guest: payload exited with 0
+```
+
+`secure.log` then has the lines of the application, `I/TA: Hello World!` and `I/TA: Increase value to: 43`. Such a boot took 6 to 12 seconds from start to power-off.
+
+The boot is not rooted in hardware: the secure world is emulated. The runner produces no TEESTA verdict.
+
+## 🧪 Validation
+
+The target has been built and booted under QEMU's emulation only, with QEMU 8.2.2 and the `hello_world` example above. It has not been run on hardware.
+
+Both signing choices have been built and booted. Firmware that was built for one key refused an application that the other key signed.
+
+The recorded values are digests of files. The attestation features of OP-TEE are not used or recorded.

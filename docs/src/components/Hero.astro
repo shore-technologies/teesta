@@ -3,37 +3,38 @@
 // astro.config.mjs. Starlight renders the hero on a page that sets `hero` in
 // its frontmatter, which is the landing page.
 //
-// The name, the tagline, the image and the actions come from the `hero`
-// frontmatter of the page. The lead paragraph is the description of the page.
+// The name, the tagline, the image, the actions, the install command and the
+// licence come from the `hero` frontmatter of the page.
 // As in the site title, the first three letters of the name, TEE, take the
 // accent colour.
 import { LinkButton } from '@astrojs/starlight/components';
+import logoSvg from '../../assets/logo.svg?raw';
 
 const { data } = Astro.locals.starlightRoute.entry;
-const { title = data.title, tagline, image, actions = [] } = data.hero ?? {};
+const { title = data.title, tagline, image, actions = [], install, license } = data.hero ?? {};
 const emphasis = title.slice(0, 3);
 const rest = title.slice(3);
-const mark = image && 'file' in image ? image.file : undefined;
+const markSvg = logoSvg
+	.replace('fill-rule="evenodd" role="img" aria-labelledby="title description"', 'fill-rule="evenodd" class="mark" aria-hidden="true" focusable="false"')
+	.replace('id="title"', 'id="teesta-hero-mark-title"')
+	.replace('id="description"', 'id="teesta-hero-mark-description"');
 ---
 
-<div class="hero">
-	{
-		mark && (
-			<img
-				class="mark"
-				src={mark.src}
-				width={mark.width}
-				height={mark.height}
-				alt={image?.alt ?? ''}
-				fetchpriority="high"
-				decoding="async"
-			/>
-		)
-	}
+<div class="hero" data-seed-hero>
+	<div class="mark-column" role="img" aria-label={image?.alt ?? 'TEESTA seedling mark'} data-seed-mark>
+		<div class="mark-glow" aria-hidden="true"></div>
+		<div class="mark-art" set:html={markSvg} aria-hidden="true"></div>
+		<p class="mark-caption">TEE meets <em>testa</em>, the protective coat of a seed.</p>
+	</div>
 	<div class="copy sl-flex">
 		<h1 id="_top" data-page-title translate="no"><span class="emphasis">{emphasis}</span>{rest}</h1>
 		{tagline && <p class="tagline">{tagline}</p>}
-		{data.description && <p class="lead">{data.description}</p>}
+		{install && <div class="install-command" data-install-command>
+			<span class="prompt" aria-hidden="true">$</span>
+			<code>{install}</code>
+			<button type="button" aria-label="Copy the install command">Copy</button>
+			<span class="copy-status visually-hidden" aria-live="polite"></span>
+		</div>}
 		{
 			actions.length > 0 && (
 				<div class="actions sl-flex">
@@ -48,8 +49,43 @@ const mark = image && 'file' in image ? image.file : undefined;
 				</div>
 			)
 		}
+		{license && <p class="license">Open source under the <a href={license.link}>{license.text}</a></p>}
 	</div>
 </div>
+
+<script>
+	for (const command of document.querySelectorAll('[data-install-command]')) {
+		const button = command.querySelector('button');
+		const text = command.querySelector('code')?.textContent;
+		const status = command.querySelector('.copy-status');
+		if (!button || !text || !status) continue;
+
+		button.addEventListener('click', async () => {
+			try {
+				await navigator.clipboard.writeText(text);
+				status.textContent = 'Copied';
+			} catch {
+				status.textContent = 'Copy unavailable; select the command to copy it.';
+			}
+		});
+	}
+
+	// The seedling grows each time the mark comes into view. Once the mark has
+	// left the view the animation is removed, which puts the seedling back in
+	// its seed for the next time.
+	const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+	const marks = document.querySelectorAll('[data-seed-mark]');
+	if (!prefersReducedMotion.matches && 'IntersectionObserver' in window) {
+		const observer = new IntersectionObserver((entries) => {
+			for (const entry of entries) {
+				entry.target.toggleAttribute('data-in-view', entry.isIntersecting);
+			}
+		});
+		for (const mark of marks) observer.observe(mark);
+	} else {
+		for (const mark of marks) mark.setAttribute('data-in-view', '');
+	}
+</script>
 
 <style>
 	.hero {
@@ -60,23 +96,124 @@ const mark = image && 'file' in image ? image.file : undefined;
 		padding-block: 0.5rem 1rem;
 	}
 
-	.mark {
-		width: min(42%, 10rem);
+	.mark-column {
+		position: relative;
+		display: grid;
+		justify-items: center;
+		width: min(100%, 22rem);
+		margin-inline: auto;
+	}
+
+	.mark-glow {
+		position: absolute;
+		inset: 14% 12% 9%;
+		z-index: 0;
+		border-radius: 50%;
+		background: radial-gradient(ellipse, color-mix(in srgb, var(--sl-color-text-accent) 15%, transparent), transparent 68%);
+		filter: blur(1.25rem);
+		pointer-events: none;
+	}
+
+	.mark-art {
+		position: relative;
+		z-index: 1;
+		width: min(100%, 22rem);
+		line-height: 0;
+	}
+
+	.mark-art :global(svg.mark) {
+		display: block;
+		width: 100%;
 		height: auto;
+		overflow: visible;
+	}
+
+	.mark-caption {
+		position: relative;
+		z-index: 1;
+		margin: -0.5rem 0 0;
+		font-size: var(--sl-text-xs);
+		color: var(--sl-color-gray-3);
+		letter-spacing: 0.01em;
+	}
+
+	@keyframes seed-wiggle {
+		0%, 8% { transform: scale(1); }
+		18% { transform: scale(1.045, 0.955); }
+		28% { transform: scale(0.99, 1.01); }
+		40% { transform: scale(1.02, 0.98); }
+		44%, 100% { transform: scale(1); }
+	}
+
+	@keyframes kernel-glow {
+		0%, 10%, 46%, 100% { filter: brightness(1); }
+		28% { filter: brightness(1.18); }
+	}
+
+	@keyframes sprout-grow {
+		0%, 26% { transform: scale(0) rotate(-14deg); }
+		54% { transform: scale(1.07) rotate(3deg); }
+		74%, 100% { transform: scale(1) rotate(0deg); }
+	}
+
+	@keyframes sprout-breeze {
+		0%, 62%, 100% { transform: rotate(0deg) skewX(0deg); }
+		64% { transform: rotate(-2deg) skewX(-0.5deg); }
+		66% { transform: rotate(1.6deg) skewX(0.4deg); }
+		68% { transform: rotate(-1deg) skewX(-0.25deg); }
+		70% { transform: rotate(0deg) skewX(0deg); }
+	}
+
+	/*
+	 * The animations exist only while the mark is in view, so they start from
+	 * the beginning each time it comes back. Without them the mark is the
+	 * finished logo, which is what a visitor without scripting sees.
+	 */
+	@media (prefers-reduced-motion: no-preference) {
+		.mark-art :global(.seed) {
+			transform-box: fill-box;
+			transform-origin: 50% 100%;
+		}
+
+		.mark-art :global(.sprout) {
+			transform-box: fill-box;
+			transform-origin: 49% 100%;
+		}
+
+		.mark-column[data-in-view] .mark-art :global(.seed) {
+			animation: seed-wiggle 2.6s ease-in-out;
+		}
+
+		.mark-column[data-in-view] .mark-art :global(.kernel) {
+			animation: kernel-glow 2.6s ease-in-out;
+		}
+
+		.mark-column[data-in-view] .mark-art :global(.sprout) {
+			animation: sprout-grow 2.6s ease-in-out, sprout-breeze 18s ease-in-out 2.6s infinite;
+		}
+	}
+
+	/* Out of view, and before the script has run, the seedling is in its seed. */
+	@media (prefers-reduced-motion: no-preference) and (scripting: enabled) {
+		.mark-column:not([data-in-view]) .mark-art :global(.sprout) {
+			transform: scale(0) rotate(-14deg);
+		}
 	}
 
 	.copy {
 		flex-direction: column;
 		align-items: flex-start;
-		gap: 1rem;
+		gap: 0.8rem;
 	}
 
 	h1 {
-		font-size: clamp(3.25rem, 1.75rem + 7vw, 6rem);
+		margin: 0;
+		font-size: clamp(3.25rem, 1.6rem + 7vw, 6.25rem);
 		font-weight: 800;
 		letter-spacing: 0.04em;
 		line-height: 1;
 		color: var(--sl-color-white);
+		max-width: 100%;
 	}
 
 	.emphasis {
@@ -84,34 +221,114 @@ const mark = image && 'file' in image ? image.file : undefined;
 	}
 
 	.tagline {
-		font-size: clamp(var(--sl-text-xl), 0.9rem + 1.5vw, var(--sl-text-3xl));
+		margin: 0;
+		font-size: clamp(0.8rem, 3.8vw, var(--sl-text-2xl));
 		font-weight: 600;
-		line-height: var(--sl-line-height-headings);
+		line-height: 1.3;
 		color: var(--sl-color-text-accent);
+		white-space: nowrap;
 	}
 
-	.lead {
-		max-width: 38rem;
-		font-size: var(--sl-text-lg);
-		color: var(--sl-color-gray-2);
-	}
 
 	.actions {
 		flex-wrap: wrap;
 		gap: 1rem 1.5rem;
-		margin-top: 0.5rem;
+	}
+
+	.license {
+		margin: 0.35rem 0 0;
+		font-size: var(--sl-text-sm);
+		color: var(--sl-color-gray-3);
+	}
+
+	.license a {
+		color: var(--sl-color-gray-2);
+		text-decoration-color: var(--sl-color-gray-4);
+		text-underline-offset: 0.2em;
+	}
+
+	.license a:hover,
+	.license a:focus-visible {
+		color: var(--sl-color-text-accent);
+		text-decoration-color: currentColor;
+	}
+
+	.install-command {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+		width: min(100%, 42rem);
+		/* The command stands apart from the tagline above and the actions below. */
+		margin-block: 1.25rem 1rem;
+		padding: 0.6rem 0.6rem 0.6rem 0.9rem;
+		border: 1px solid var(--sl-color-gray-5);
+		border-radius: 0.55rem;
+		background: var(--sl-color-bg-nav);
+	}
+
+	.prompt {
+		flex: 0 0 auto;
+		font-family: var(--__sl-font-mono);
+		font-size: var(--sl-text-sm);
+		color: var(--sl-color-text-accent);
+	}
+
+	.install-command code {
+		min-width: 0;
+		flex: 1 1 auto;
+		padding: 0;
+		font-size: clamp(0.62rem, 2.1vw, 0.78rem);
+		line-height: 1.5;
+		white-space: normal;
+		overflow-wrap: anywhere;
+		background: transparent;
+	}
+
+	.install-command button {
+		flex: 0 0 auto;
+		padding: 0.35rem 0.55rem;
+		border: 1px solid var(--sl-color-accent-high);
+		border-radius: 0.4rem;
+		background: var(--sl-color-bg);
+		color: var(--sl-color-text);
+		font: inherit;
+		font-size: var(--sl-text-sm);
+		cursor: pointer;
+	}
+
+	.install-command button:focus-visible {
+		outline: 3px solid var(--sl-color-text-accent);
+		outline-offset: 2px;
+	}
+
+	.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
 	}
 
 	@media (min-width: 50rem) {
 		.hero {
-			grid-template-columns: minmax(0, 1fr) auto;
-			gap: 3rem;
-			padding-block: clamp(1.5rem, 6vmin, 4rem) 2rem;
+			grid-template-columns: minmax(0, 1.1fr) minmax(18rem, 0.9fr);
+			gap: clamp(2rem, 5vw, 5rem);
+			padding-block: clamp(1rem, 3vmin, 2.5rem) 1rem;
 		}
 
-		.mark {
-			order: 2;
-			width: clamp(13rem, 26vw, 20rem);
+		.mark-column {
+			grid-column: 2;
+			grid-row: 1;
+			width: min(100%, 26rem);
+		}
+
+		.copy {
+			grid-column: 1;
+			grid-row: 1;
 		}
 	}
 </style>

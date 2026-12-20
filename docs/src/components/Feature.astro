@@ -4,7 +4,7 @@
 // does not depend on colour alone.
 interface Props {
 	title: string;
-	/** Names that belong to the card, for example the targets of a family. */
+	/** Names that belong to the card, for example the names of targets. */
 	names?: string[];
 	/** A limitation that a reader must know before using the feature. */
 	limitation?: string;
@@ -43,7 +43,7 @@ const { title, names = [], limitation } = Astro.props;
 		border: 1px solid var(--sl-color-gray-5);
 		border-top: 3px solid var(--sl-color-accent);
 		border-radius: 0.5rem;
-		background: var(--sl-color-black);
+		background: var(--sl-color-bg-nav);
 	}
 
 	.feature > :global(*) {

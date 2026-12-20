@@ -20,6 +20,6 @@ body:
     id: alternatives
     attributes:
       label: Alternatives and context
-      description: Note alternatives considered or relevant targets and families.
+      description: Note alternatives considered or relevant targets.
     validations:
       required: false

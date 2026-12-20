@@ -1,0 +1,39 @@
+---
+// Replaces Starlight's banner in a preview build (TEESTA_DOCS_PREVIEW=1, see
+// astro.config.mjs). It puts a work-in-progress notice at the top of every
+// page, followed by the banner of the page itself when it has one.
+import Default from '@astrojs/starlight/components/Banner.astro';
+---
+
+<div class="preview-banner" role="note" data-pagefind-ignore>
+	<strong>Work in progress</strong>
+	<span>
+		This is a preview of the TEESTA documentation. Pages can be incomplete or wrong, and the
+		release downloads that they link to are not published yet.
+	</span>
+</div>
+<Default />
+
+<style>
+	.preview-banner {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		padding: 1.25rem var(--sl-nav-pad-x);
+		background-color: var(--teesta-gold-deep);
+		/* Black on the gold of the kernel: 11.5:1. */
+		color: #000;
+		line-height: var(--sl-line-height-headings);
+		text-align: center;
+		text-wrap: balance;
+	}
+	strong {
+		font-size: clamp(1.5rem, 1rem + 3vw, 2.75rem);
+		font-weight: 800;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+	}
+	span {
+		font-size: var(--sl-text-base);
+	}
+</style>

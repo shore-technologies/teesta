@@ -1,0 +1,39 @@
+---
+title: Signing Identity
+description: Where the identity in a Sigstore signing certificate comes from, how a CI job passes an OIDC token to teesta, and how a verifier names the signer it expects.
+---
+
+Cosign obtains an OIDC identity token, requests a short-lived signing certificate, then records the signature and certificate in a Sigstore bundle. TEESTA delegates OIDC discovery and signing to cosign.
+
+## 🪪 Identity Token
+
+Cosign can use its supported identity sources, including interactive login and CI-provided tokens. Pass a token explicitly when your environment supplies one:
+
+```sh
+teesta sign output/tdx --identity-token "$SIGSTORE_ID_TOKEN"
+```
+
+In GitHub Actions, the signing job needs `permissions: id-token: write`. See [Sign and Verify](/build/github-actions/#sign-and-verify) in the GitHub Actions guide for a complete workflow example.
+
+For a private Sigstore instance whose OIDC issuer does not support cosign's default interactive login, pass `--identity-token`. Signing with a private instance also requires its `--trusted-root` and `--signing-config`; see [Sigstore Instances](/sign/sigstore/).
+
+## ✅ Verify Identity
+
+Both a certificate identity and an OIDC issuer are required when verifying a build. Provide exactly one exact-value or regular-expression option from each row:
+
+| Exact value | Regular expression |
+| --- | --- |
+| `--certificate-identity VALUE` | `--certificate-identity-regexp REGEX` |
+| `--certificate-oidc-issuer VALUE` | `--certificate-oidc-issuer-regexp REGEX` |
+
+For example, to accept a workflow on a release branch:
+
+```sh
+teesta verify output/tdx \
+  --certificate-identity-regexp '^https://github\.com/owner/repo/\.github/workflows/build\.yml@refs/heads/release/.+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Choose a policy that matches the exact workflow, repository and ref you intend to trust. Do not use a broad identity expression just to make a verification pass.
+
+When a build verifies a binary payload, it records the payload signer identity and issuer separately from the output signer. The payload verification options can override the recorded policy when the original binary is checked again. See [Verify a Payload](/verify/payload/).

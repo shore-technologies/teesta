@@ -1,0 +1,65 @@
+---
+title: Ejecting the Pipeline
+description: teesta eject exports the build pipeline that is embedded in the teesta binary, so that a built-in pipeline can be edited and builds can run from the copy.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+`teesta eject` writes the pipeline that is embedded in the binary to a directory. Eject when you need to change a built-in pipeline itself. For extra guest files, initialisation, build tools or stages, and for a new target, an [extension](/build/customizing/) is the smaller change.
+
+<Aside type="caution">
+
+The exported pipeline is a full copy, not a patch layer. A project that ejects the pipeline owns the task of keeping the copy current with upstream.
+
+</Aside>
+
+## 📤 Export, Edit and Build
+
+<Steps>
+
+1. Export the embedded pipeline. The destination defaults to `teesta-pipeline`.
+
+   ```sh
+   teesta eject
+   ```
+
+   To choose the destination, pass a directory:
+
+   ```sh
+   teesta eject ./pipeline
+   ```
+
+2. Edit the exported copy. It has this layout:
+
+   | Path | Content |
+   | --- | --- |
+   | `images/build/`, `images/builder/` | The Packer templates of the builds and of the builder images. |
+   | `images/scripts/` | The shared scripts. |
+   | `extensions/<target>/` | One directory for each target, named like the target: `target.pkrvars.hcl`, `builder.pkrvars.hcl`, `builder.sh`, `pipeline.sh` and the stage scripts. |
+
+   See [Target Directory](/reference/target/#target-directory) for the files of a target directory.
+
+3. Build from the copy with `--pipeline-dir`.
+
+   ```sh
+   teesta build tdx ./payload --pipeline-dir teesta-pipeline
+   ```
+
+</Steps>
+
+## 📂 Destination Rules
+
+- `teesta eject` accepts at most one destination directory.
+- Ejection refuses a destination that is not empty. A destination that does not exist is created.
+
+## ⚙️ Pipeline Environment
+
+`--pipeline-dir DIR` makes `teesta list` and `teesta build` use a pipeline checkout instead of the embedded copy. The `TEESTA_PIPELINE_DIR` environment variable sets the same value for these commands without the option. The option takes precedence over the variable.
+
+```sh
+export TEESTA_PIPELINE_DIR=teesta-pipeline
+teesta list
+teesta build tdx ./payload
+```
+
+The directory must contain `images/build`, `images/builder`, `images/scripts` and `extensions`. A checkout of the TEESTA repository has this layout as well, so `--pipeline-dir` can also point at a checkout.

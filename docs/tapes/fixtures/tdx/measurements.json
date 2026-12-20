@@ -1,5 +1,4 @@
 {
-  "family": "tdx",
   "measurements": {
     "MRTD": {
       "algorithm": "sha384",
@@ -15,13 +14,13 @@
       "algorithm": "sha384",
       "method": "tdx-measure-cli 0.1.0 --runtime-only: QEMU direct boot of vmlinuz, initrd.cpio.gz and cmdline.txt with more than 2.75 GiB of guest memory",
       "status": "computed",
-      "value": "0ef64b4b2bf34a47e6ef123ff83d83579f3ce2ecae076c4af791c142fbfb95c4b0e03b3aa49c0a69bbe2cceae91fb8d1"
+      "value": "a90a0c2dce29fd65fad432d77597584d4069351ca4010cff78b726cb32930a474e73a88570ec13623632c5ba9e5a5636"
     },
     "RTMR2": {
       "algorithm": "sha384",
       "method": "tdx-measure-cli 0.1.0 --runtime-only: QEMU direct boot of vmlinuz, initrd.cpio.gz and cmdline.txt with more than 2.75 GiB of guest memory",
       "status": "computed",
-      "value": "67982dbb4d14835390ad070ea431e824ec99205c76f7259ff7fdee3ce5c32a79124ab0253ed9521a386f9b7eaecc5e44"
+      "value": "51830ccf9da8ae5e7a0cd6ab7a0137402c1c883c9f4bdd5566df826d17d5b66c390c6d3ea055015f7fad583528a662fc"
     },
     "cmdline_sha384": {
       "algorithm": "sha384",
@@ -33,7 +32,7 @@
       "algorithm": "sha384",
       "method": "SHA-384 of initrd.cpio.gz",
       "status": "computed",
-      "value": "aafa367d5d84d583b3eea3f5800bd1e30299c64590de378387d98d1e9dcdc0056c24215d4b95e0e6c0a969fbece4ccf7"
+      "value": "88fc87d907ce79ae9bcc8763394a6f1f0fe89c39c7d803f52edb2903becf80f90770be9fcfc3cdbdc6799d2db14a5f71"
     },
     "kernel_sha384": {
       "algorithm": "sha384",
@@ -45,7 +44,7 @@
       "algorithm": "sha384",
       "method": "SHA-384 of guest.efi",
       "status": "computed",
-      "value": "b99e5028eed8684263815cc5d24edc9ebde23799e539a6ab2ae05427825d519e576a290e43812310c692aa5e45a87306"
+      "value": "57e24992798bca9d9cf0530e91dea051a9e5749cf3458e8cc71c86dadfc0cb9fb33e9fdf8b4e0b23f5bc427c896dac63"
     }
   },
   "target": "tdx"

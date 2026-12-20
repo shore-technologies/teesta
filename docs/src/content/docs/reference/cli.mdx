@@ -1,510 +1,269 @@
 ---
-title: CLI reference
-description: Every command, option and environment variable of the teesta CLI, with defaults and exit status.
+title: CLI Reference
+description: "Reference for the teesta command-line interface: every command and its options, the options that commands share, and the environment variables the CLI reads."
 ---
 
-The `teesta` binary embeds the build pipeline and drives Docker, Packer and cosign. This page lists its commands, options and environment variables.
+Run the CLI from a project directory so relative payload, mount, cache and output paths resolve there. Every command takes `--help`, which prints the synopsis and the options of the installed binary.
 
-## Synopsis
+{/* BEGIN GENERATED CLI COMMANDS */}
+## 🧱 Build Commands
 
-```text
-teesta <list|eject|builder|build|sign|verify|attest|emulate|launch|version> [arguments] [options]
-```
-
-| Command | Purpose |
-| --- | --- |
-| [`teesta list`](#teesta-list) | Lists the available targets. |
-| [`teesta eject [DIR]`](#teesta-eject) | Exports the embedded pipeline for customisation. |
-| [`teesta builder`](#teesta-builder) | Builds a family builder image. |
-| [`teesta build <target>`](#teesta-build) | Builds a target image and provenance. `--sign` signs the checksum file and attests provenance. |
-| [`teesta sign <target\|dir>`](#teesta-sign) | Signs `SHA256SUMS` and attests build provenance with upstream cosign. |
-| [`teesta verify <target\|dir>`](#teesta-verify) | Verifies the checksum signature, provenance and output digests. `--evidence` also verifies attestation evidence of a running guest against the build. |
-| [`teesta attest <evidence\|request\|inspect>`](#teesta-attest) | Collects TEE evidence, writes a request disk or hands a request to a guest over vsock, or appraises evidence. |
-| [`teesta emulate <target\|dir>`](#teesta-emulate) | Boots a `sev-snp` or a `tdx` image, or the disk of a `cvm` output, outside a TEE, with a signer on the host that uses a test-only certificate chain. |
-| [`teesta launch <target\|dir>`](#teesta-launch) | Boots a `sev-snp` image on an AMD SEV-SNP host, or a `tdx` image on an Intel TDX host, in the TEE of the host. |
-| [`teesta version`](#teesta-version) | Prints the version and the platform of the binary. |
-| `teesta help`, `teesta -h`, `teesta --help` | Prints the usage. |
-
-Write an option as `--name VALUE` or `--name=VALUE`. Give the target, or the directory, directly after the command and put the options after it. `teesta <command> -h` prints the options of a command, and `teesta attest --help` prints the usage of the three `attest` commands.
-
-Run the CLI from the root of the consuming project. Payload, mount, cache and output paths are resolved relative to that directory.
-
-## teesta list
+### 🔨 Build
 
 ```text
-teesta list [--extension DIR]... [--pipeline-dir DIR]
+Usage: teesta build <target> [payload]
 ```
 
-Prints every target with its family, sorted by target name. The list includes the targets of the family extensions that `--extension` supplies. A target with service profiles also shows its services:
+Build an image and its records
 
-```text
-cca-emu        cca
-cvm            cvm  services: aws-ec2 aws-snp gcp-tdx gcp-snp azure-snp azure-tdx
-nitro          nitro
-nitro-emu      nitro
-sev-snp        sev
-tdx            tdx
-trusty-imx95   trusty
-trusty-qemu    trusty
-```
-
-## teesta eject
-
-```text
-teesta eject [DIR]
-```
-
-Writes the embedded pipeline to `DIR`. The default destination is `teesta-pipeline`. The command accepts at most one destination and refuses a destination that is not empty. Its only options are `-h` and `--help`.
-
-See [Ejecting the pipeline](/guides/ejecting-the-pipeline/).
-
-## teesta builder
-
-```text
-teesta builder <target> [options]
-teesta builder --family FAMILY [options]
-```
-
-Builds the builder image of a family, `tee-builder-<family>`. Name the family through one of its targets or with `--family`, but not both.
-
-| Option | Description |
-| --- | --- |
-| `--family FAMILY` | The family whose builder image is built. Use it when there is no corresponding target. |
-| `--feature KEY=VALUE` | A builder feature that is passed to the family's `builder.sh`. May be repeated. |
-| `--extension DIR` | An extension directory. The `builder.sh` hooks of add-on extensions run during the build, and a family extension supplies its own family. May be repeated. |
-
-The [tool and pipeline options](#tool-and-pipeline-options) apply as well. The command rejects `--sign`, `--verify-payload`, `--payload-bundle`, `--guest-tool`, `--service`, `--privileged`, `--device` and the [Sigstore options](#sigstore-options).
-
-## teesta build
-
-```text
-teesta build <target> [options]
-```
-
-Builds a target and writes the result to `<output>/<target>/`. `<target>` is the name of a target, or the path of a target file whose name ends in `.pkrvars.hcl`.
-
-The command checks Docker, installs the pinned Packer if needed, initialises the Packer templates, builds the builder image of the target's family if it is missing, and then runs the build. Missing prerequisites are reported by the command that needs them; there is no separate prerequisite command.
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--payload PATH` | The payload of the target | The payload path or image reference. The targets with a [guest tool](#guest-tool) can be built without a payload. |
-| `--payload-kind KIND` | The kind of the target | The payload kind: `dir`, `image` or `binary`. |
-| `--guest-tool PATH` | The running `teesta` executable | The statically linked Linux `teesta` binary that the build packages as the [guest tool](#guest-tool). |
-| `--service NAME` | Every service of the target | A [service](#services) to build for, for a target with service profiles. May be repeated. |
-| `--setting KEY=VALUE` | | A setting override. May be repeated. |
-| `--mount KEY=PATH` | | A read-only host mount. May be repeated. |
-| `--extension DIR` | | An extension directory. May be repeated. |
-| `--cache-volume NAME` | The volume of the target | The named Docker volume that is used as the source cache. |
-| `--cache-path PATH` | | The host directory that is used as the source cache. |
-| `--output DIR` | `output` | The output directory. |
-| `--builder-image IMAGE` | `tee-builder-<family>:latest` | Overrides the builder image for this build. |
-| `--feature KEY=VALUE` | | A builder feature. It is used when the build has to build a missing builder image. May be repeated. |
-| `--privileged` | Off | Runs the image build container in privileged mode. |
-| `--device PATH` | | A host device path that is passed to the image build container. May be repeated. |
-| `--sign` | Off | Signs `SHA256SUMS` and attests `provenance.json` with cosign after a successful build. |
-| `--identity-token TOKEN` | | The OIDC identity token for cosign blob signing. |
-| `--verify-payload` | Off | Verifies the signature of a binary payload before Packer runs. It requires a binary payload. |
-| `--payload-bundle FILE` | `<payload>.sigstore.json` | The cosign bundle for `--verify-payload`. It requires `--verify-payload`. |
-
-`--verify-payload` requires the [identity options](#identity-options). The [Sigstore options](#sigstore-options) select the Sigstore instance for `--sign` and `--verify-payload`; the command rejects them without one of these two options. The [tool and pipeline options](#tool-and-pipeline-options) apply as well.
-
-Every build writes `provenance.json`. A successful `--verify-payload` also copies the payload bundle to `payload.sigstore.json` and adds it to `SHA256SUMS`. With `--sign`, TEESTA writes both `SHA256SUMS.sigstore.json` and `provenance.sigstore.json`.
-
-See [Using the CLI in a project](/guides/cli-in-a-project/) and [Signing and verification with cosign](/guides/signing-and-verification/).
-
-### Guest tool
-
-The targets `tdx`, `sev-snp`, `cvm`, `nitro`, `nitro-emu` and `cca-emu` package the `teesta` binary into every image as the guest tool. An image of `nitro` or `nitro-emu` that is built without a payload is the tool alone. [Families](/reference/families/#the-guest-tool) describes what the tool does in the guest.
-
-The command needs a usable guest tool for every build of these targets, with or without a payload:
-
-- Without `--guest-tool`, it packages the running `teesta` executable. The executable must be a statically linked Linux binary for the architecture of the guest: `amd64` for `tdx`, `sev-snp`, `cvm`, `nitro` and `nitro-emu`, and `arm64` for `cca-emu`.
-- With `--guest-tool PATH`, it packages that file, which must be a statically linked Linux ELF binary for the architecture of the guest.
-
-Without a usable tool, the command exits with status `2` before Packer runs. It names the release asset to download, `teesta-linux-amd64` or `teesta-linux-arm64`, and the option `--guest-tool`. On macOS, download the Linux release binary and pass it:
+Build the selected target from a payload: a directory, a binary, or the name of a container image in the local Docker daemon. The output contains the image artifacts, manifest, measurements and checksums. The build runs in the builder image of the target, which it makes when the Docker daemon does not have it. Without a payload, the command only prepares that builder image and prints its name.
 
 ```sh
-teesta build sev-snp --guest-tool ./teesta-linux-amd64
+teesta build sev-snp ./app
+teesta build tdx ./service --sign
+teesta build cvm ./service --profile aws-ec2
+teesta build sev-snp
 ```
 
-The command prints the tool that it packages. For a build without a payload, it also says so:
+| Option | Meaning |
+| --- | --- |
+| **Identity** | |
+| `--certificate-identity VALUE` | required signer identity for payload verification |
+| `--certificate-identity-regexp REGEX` | regular expression for the payload signer identity |
+| `--certificate-oidc-issuer VALUE` | required OIDC issuer for payload verification |
+| `--certificate-oidc-issuer-regexp REGEX` | regular expression for the payload signer OIDC issuer |
+| **Output** | |
+| `--cache-path PATH` | host directory used as the source cache |
+| `--cache-volume NAME` | named Docker volume used as the source cache |
+| `--output DIR` | output directory (default: `output`) |
+| **Packer and builder** | |
+| `--builder-image IMAGE` | run the build in this image instead of the builder image of the target |
+| `--device PATH` | host device path to pass to the build container; may be repeated |
+| `--feature KEY=VALUE` | feature of the builder image that the build makes; may be repeated |
+| `--packer PATH` | use this Packer executable instead of the packer of the PATH |
+| `--privileged` | run the image-build container in privileged mode |
+| **Payload and target** | |
+| `--payload-kind KIND` | payload kind (dir, image or binary) when it should not be detected from the payload |
+| `--profile NAME` | profile of the target to build; may be repeated |
+| `--setting KEY=VALUE` | target setting override; may be repeated |
+| **Pipeline** | |
+| `--extension DIR` | extension directory; may be repeated |
+| `--mount KEY=PATH` | read-only host mount; may be repeated |
+| `--pipeline-dir DIR` | use a pipeline checkout instead of the embedded copy |
+| **Signing** | |
+| `--allow-unpinned-cosign` | allow --cosign PATH to be any cosign, not only a 3.x release |
+| `--checksums sha384` | also create SHA384SUMS |
+| `--experimental-pqc` | pass --experimental-pqc to an unpinned cosign when signing (experimental) |
+| `--identity-token TOKEN` | OIDC identity token for cosign signing |
+| `--payload-bundle FILE` | cosign bundle for --verify-payload; defaults to &lt;payload&gt;.sigstore.json |
+| `--payload-sigstore-instance NAME` | Sigstore instance for payload verification |
+| `--payload-trusted-root FILE` | trusted root file for payload verification |
+| `--sign` | sign checksums and attest provenance after a successful build |
+| `--signing-algorithm NAME` | cosign signing algorithm for the checksum signatures (defaults to cosign's); requires --sign |
+| `--verify-payload` | verify a binary payload signature before Packer starts |
+| **Sigstore instance** | |
+| `--signing-config FILE` | cosign signing config JSON for a private Sigstore instance |
+| `--sigstore-instance NAME` | Sigstore instance: production (default) or staging |
+| `--trusted-root FILE` | cosign trusted root JSON file of a private Sigstore instance |
+| **Tools** | |
+| `--cosign PATH` | use this cosign executable instead of the cosign of the PATH |
+
+### 📤 Eject
 
 ```text
-Guest tool: /usr/local/bin/teesta
-No payload: the image only runs the guest tool
+Usage: teesta eject [DIR]
 ```
 
-The targets `trusty-qemu` and `trusty-imx95` package no guest tool. The command rejects `--guest-tool` for them with exit status `2`; see [Targets](/reference/targets/#builds-without-a-payload).
+Export the embedded pipeline
 
-### Services
+Write the embedded pipeline to DIR (default: teesta-pipeline). The destination must be empty or absent.
 
-The `cvm` target has service profiles: `aws-ec2`, `aws-snp`, `gcp-tdx`, `gcp-snp`, `azure-snp` and `azure-tdx`. `--service NAME` selects the services that a build covers. Without the option, the build covers every service of the target.
+### 🎯 List
+
+```text
+Usage: teesta list [options]
+```
+
+List available targets
+
+| Option | Meaning |
+| --- | --- |
+| **Pipeline** | |
+| `--extension DIR` | extension directory; may be repeated |
+| `--pipeline-dir DIR` | use a pipeline checkout instead of the embedded copy |
+
+## 🔐 Signing Commands
+
+### 🔏 Sign
+
+```text
+Usage: teesta sign <target|dir|file|image>...
+```
+
+Sign a build, a file or an image
+
+Sign with cosign. For a build output, named by its directory or its target: verify the output checksums, create provenance when needed, sign the checksum list and attest the provenance. For a file: write its signature to FILE.sigstore.json. For a container image, named by its digest: store the signature in the registry of the image.
 
 ```sh
-teesta build cvm --service aws-ec2 --service azure-snp
+teesta sign output/sev-snp --identity-token "$SIGSTORE_ID_TOKEN"
+teesta sign ./app ./appctl
+teesta sign registry.example/app@sha256:DIGEST --bundle app-image.sigstore.json
 ```
 
-The command exits with status `2` for a service that the target does not have, for a service that is given twice, for `--service` on a target without services, and for `--service` together with `--setting services=...`. [The cvm target and its services](/reference/cvm/) describes the services.
-
-### Payload verification
-
-`--verify-payload` applies to a binary payload that is passed with `--payload`. Its bundle defaults to `<payload>.sigstore.json`. Without a payload, with a directory payload or with an image payload, the option is a usage error. The option does not verify the guest tool; to check a downloaded release binary, see [Verify a TEESTA release](/guides/signing-and-verification/#verify-a-teesta-release).
-
-## teesta sign
-
-```text
-teesta sign <target|dir> [options]
-```
-
-Checks that the files of an output directory match `SHA256SUMS`, creates `provenance.json` if it is missing, then runs `cosign sign-blob` on `SHA256SUMS` and `cosign attest-blob` on the provenance statement. It writes `SHA256SUMS.sigstore.json` and `provenance.sigstore.json` in the same directory.
-
-The argument is a directory that contains `SHA256SUMS`, or a target name that is looked up below the output directory.
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--output DIR` | `output` | The output directory below which a target name is looked up. |
-| `--identity-token TOKEN` | | The OIDC identity token for cosign blob signing. |
-| `--cosign PATH` | | Uses this cosign executable instead of downloading one. |
-| `--cosign-version VERSION` | `3.1.6` | The cosign version to install if needed. |
-| `--tools-dir DIR` | `.tools` | The directory for cosign and the Sigstore trust data. |
-
-The [Sigstore options](#sigstore-options) apply as well.
-
-## teesta verify
-
-```text
-teesta verify <target|dir> [options]
-```
-
-Runs `cosign verify-blob` on `SHA256SUMS`, then `cosign verify-blob-attestation` on `provenance.sigstore.json`, with the required certificate identity and OIDC issuer. It checks that the signed statement equals `provenance.json`, that its subjects, dependencies, artifacts, manifest and measurements match the output, and that every file listed in `SHA256SUMS` is present and correct. It rejects paths that escape the output directory.
-
-The argument and the options `--output`, `--cosign`, `--cosign-version` and `--tools-dir` are the same as for [`teesta sign`](#teesta-sign). The [identity options](#identity-options) are required. Of the [Sigstore options](#sigstore-options), `--sigstore-instance` and `--trusted-root` apply.
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--payload FILE` | | Re-hashes and verifies the original binary payload using its copied bundle and the identity policy recorded in provenance. |
-| `--payload-certificate-identity VALUE` | The policy recorded in provenance | Overrides the required payload signer identity when `--payload` is given. |
-| `--payload-certificate-identity-regexp REGEX` | The policy recorded in provenance | Overrides the payload signer identity regular expression. |
-| `--payload-certificate-oidc-issuer VALUE` | The policy recorded in provenance | Overrides the required payload OIDC issuer. |
-| `--payload-certificate-oidc-issuer-regexp REGEX` | The policy recorded in provenance | Overrides the payload OIDC issuer regular expression. |
-
-When a build verified a binary but `--payload` is not supplied, `teesta verify` validates the signed provenance record and the copied bundle digest, but cannot re-hash or re-verify the original binary itself. The payload identity options are used only with `--payload`; give exactly one of each identity and issuer pair.
-
-### Runtime verification
-
-With `--evidence`, the command verifies the build chain as described above and then verifies attestation evidence of a running guest against the build. Evidence verification exists for six [evidence types](/guides/runtime-attestation/#evidence-types): AMD SEV-SNP, Intel TDX, Arm CCA, AWS Nitro Enclaves, Amazon EC2 instance attestation through NitroTPM, and Azure confidential VMs through their virtual TPM. [Runtime attestation](/guides/runtime-attestation/) describes the procedure, the output and the comparison rules, and [What is attested where](/reference/attestation-overview/) lists what is compared for each target and service.
-
-| Option | Description |
+| Option | Meaning |
 | --- | --- |
-| `--evidence FILE` | The evidence to verify against this build: the JSON document, or a console log that contains it between the evidence markers. It requires `--nonce`. |
-| `--service NAME` | The service whose evidence this is, for an output with service profiles such as that of `cvm`. See [Evidence of a service](#evidence-of-a-service). |
-| `--nonce HEX` | The nonce that the evidence was requested with, in hexadecimal. |
-| `--key-hash HEX` | The 32-byte key hash that the report must bind, in hexadecimal. |
-| `--emulation-root FILE` | A PEM file with a test-only certificate chain or root certificate for SEV-SNP, TDX and AWS evidence and for the hardware report of Azure evidence, or with the platform public key for Arm CCA evidence. The evidence is checked against that file only, and the verdict states that it is not rooted in hardware. See [The emulation root](/guides/runtime-attestation/#the-emulation-root). |
-| `--allow-unsigned` | Accepts evidence that an emulator issued without a verifiable signature, which is the document of a `nitro-emu` enclave. The links `vendor-chain` and `report-signature` are then `not-checked`, and the verdict states that it has no trusted signature. It cannot be combined with `--emulation-root`. See [Documents of an emulator that does not sign](/guides/runtime-attestation/#documents-of-an-emulator-that-does-not-sign). |
-| `--reference NAME=HEX` | The expected value of a measurement that the build recorded as not computed, such as `RIM` of `cca-emu` or `RTMR0` of `tdx`. May be repeated. The command rejects it for a computed value. With `--service`, the name is the full name of a measurement of that service, such as `azure-snp.PARAVISOR`, which supplies the measurement of Microsoft's paravisor for an Azure service. |
-| `--collateral DIR` | A directory of vendor collateral that is used instead of the network: the collateral of AMD for SEV-SNP evidence, and the collateral of Intel for TDX evidence. Azure evidence uses the collateral of its hardware TEE. |
-| `--min-tcb HEX` | The minimum TCB version that the report must state, in hexadecimal with an optional `0x` prefix. The format depends on the evidence type; see the table below. |
-| `--result FILE` | Writes the verdict to this file as JSON. |
+| **Output** | |
+| `--output DIR` | output root when a target name is given (default: `output`) |
+| **Signing** | |
+| `--allow-unpinned-cosign` | allow --cosign PATH to be any cosign, not only a 3.x release |
+| `--bundle FILE` | write a cosign bundle for one file or image signature |
+| `--checksums sha384` | write and sign SHA384SUMS in addition to SHA256SUMS |
+| `--experimental-pqc` | pass --experimental-pqc to an unpinned cosign when signing (experimental) |
+| `--identity-token TOKEN` | OIDC identity token for cosign blob signing |
+| `--signing-algorithm NAME` | cosign signing algorithm for blob signatures (defaults to cosign's) |
+| **Sigstore instance** | |
+| `--signing-config FILE` | cosign signing config JSON for a private instance |
+| `--sigstore-instance NAME` | Sigstore instance: production (default) or staging |
+| `--trusted-root FILE` | cosign trusted root JSON for a private instance |
+| **Tools** | |
+| `--cosign PATH` | use this cosign executable instead of the cosign of the PATH |
 
-The value of `--min-tcb` depends on the evidence type:
-
-| Evidence type | Value of `--min-tcb` |
-| --- | --- |
-| `sev-snp` | An SEV-SNP TCB version, as 16 hexadecimal digits. The current, committed, launch and reported TCB of the report must each be at least that value in every component. |
-| `tdx` | A TEE TCB SVN, as 32 hexadecimal digits. Every component of the TEE TCB SVN of the quote must be at least the given one. |
-| `azure-vtpm` | The value for the hardware TEE of the instance: 16 hexadecimal digits for an SEV-SNP instance, 32 for a TDX instance. |
-| `cca`, `nitro`, `nitrotpm` | Not available. The `appraisal-policy` link fails when the option is given. |
-
-The options `--service`, `--nonce`, `--key-hash`, `--emulation-root`, `--allow-unsigned`, `--reference`, `--collateral`, `--min-tcb` and `--result` require `--evidence`. Without `--evidence`, the command verifies the build chain only.
-
-The command prints one line for each runtime link, `vendor-chain`, `report-signature`, `tcb-status` for TDX evidence, `freshness`, `appraisal-policy`, `key-binding` with `--key-hash`, and `measurements`. It then prints what the verdict depends on, one line for each measurement and for the transparency-log entry of each signature bundle, and ends with `runtime: pass (...)` or `runtime: fail (...)`. The command exits with status `1` when a link fails.
-
-Azure evidence has three more links. `vtpm-binding` and `vtpm-quote` come after `report-signature` and `tcb-status`: the hardware report binds the attestation key of the virtual TPM, and that key signs the quote over the PCR values. `paravisor` comes after `appraisal-policy`, with the status `not-checked`, when the measurement of the paravisor was compared with no reference. A `not-checked` link does not fail the verdict. See [Azure confidential VMs](/guides/runtime-attestation/#azure-confidential-vms).
-
-The line `depends on: ...` names who the verdict rests on, and the JSON verdict has the same names in the field `dependsOn`. For evidence that is rooted in hardware, this is the vendor of the TEE, such as `AMD`, `Intel` or `AWS Nitro`, or the parties of the service with `--service`. For the Azure services, these parties are `AMD` or `Intel`, and `Microsoft paravisor`. With `--emulation-root`, it is `a test-only chain or key that the verifier was given`. The line is present when the evidence was appraised, and absent for an unsigned document that `--allow-unsigned` accepted.
-
-The last line states what the verdict is rooted in: `rooted in hardware`, `NOT rooted in hardware: emulation` with `--emulation-root`, or `NOT rooted in hardware: no trusted signature` for an unsigned document.
-
-For SEV-SNP evidence, vendor collateral that the report does not carry is fetched from AMD's key distribution service and cached under `<tools-dir>/attestation/amd/`, unless `--collateral` is given.
-
-For TDX evidence, the TCB information of the platform and the identity of the quoting enclave are fetched from the provisioning certification service of Intel and cached under `<tools-dir>/attestation/intel/`, unless `--collateral` is given. The `tcb-status` link passes only when Intel rates the platform, the TDX module and the quoting enclave as up to date, and it fails when the collateral cannot be had. With `--emulation-root`, no collateral is used and the link is `not-checked`. See [TCB status and Intel's collateral](/guides/runtime-attestation/#tcb-status-and-intels-collateral).
-
-Arm CCA evidence is verified against the platform public key from `--emulation-root` only. Without that option, its `vendor-chain` link fails.
-
-The evidence of a Nitro Enclave and of a NitroTPM is verified against the AWS Nitro Enclaves root certificate, which is pinned in the binary. No collateral is fetched for it. See [AWS Nitro Enclaves and EC2 instance attestation](/guides/runtime-attestation/#aws-nitro-enclaves-and-ec2-instance-attestation).
-
-The hardware report of Azure evidence is verified like SEV-SNP or TDX evidence, with the same root certificates and the same collateral. An SEV-SNP evidence document without the VCEK certificate is appraised with the certificate from AMD's key distribution service or from `--collateral`.
-
-### Evidence of a service
-
-An output with service profiles, which is the output of the `cvm` target, has one set of measurements for each service. `--service NAME` states whose evidence the command is given:
-
-- The command accepts only the evidence type of that service and compares only the measurements of that service.
-- The verdict states the service and its image link. The text output has the line `service: NAME (image link: ...)`, and the JSON verdict has the fields `service` and `imageLink`.
-- For a service whose image link is `none`, the verdict fails with the link `image-link`. Its message points to `teesta attest inspect`, which appraises such evidence at platform level.
-
-The command exits with status `2` for `--evidence` without `--service` on an output with service profiles, for `--service` on an output without them, and for a service that the output does not have. The message for a missing `--service` lists the services of the output.
-
-Of the services of the `cvm` target, `aws-ec2`, `azure-snp` and `azure-tdx` can pass this verification, and no instance of them has been run. A verdict for an Azure service lists the measurement of the paravisor as `not-compared` and has the link `paravisor: not-checked`, unless `--reference azure-snp.PARAVISOR=HEX` or `--reference azure-tdx.PARAVISOR=HEX` supplies it. Evidence whose hardware report is not of the TEE that `services.json` states for the service fails at the link `report-format`. The evidence of `aws-snp`, `gcp-snp` and `gcp-tdx` can be appraised at platform level with `teesta attest inspect`. See [Verify evidence of a service](/reference/cvm/#verify-evidence-of-a-service).
-
-## teesta attest
+### ✅ Verify
 
 ```text
-teesta attest evidence --nonce HEX | --request DEVICE|FILE|auto | --vsock CID:PORT [--wait DURATION] [--tee NAME] [--key-hash HEX] [--user-data FILE] [--out FILE]
-teesta attest request --nonce HEX [--key-hash HEX] [--user-data FILE] [--tee NAME] --out FILE
-teesta attest request --nonce HEX [--key-hash HEX] [--user-data FILE] [--tee NAME] --serve-vsock PORT [--timeout DURATION] --out FILE
-teesta attest inspect <evidence> [--nonce HEX] [--key-hash HEX] [--emulation-root FILE | --allow-unsigned] [--collateral DIR] [--min-tcb HEX] [--result FILE] [--tools-dir DIR]
+Usage: teesta verify <target|dir|file|image>...
 ```
 
-The three `attest` commands collect attestation evidence in a guest, write or serve a request for it, and appraise it. Collection and appraisal exist for six [evidence types](/guides/runtime-attestation/#evidence-types): `sev-snp`, `tdx`, `cca`, `nitro`, `nitrotpm` and `azure-vtpm`. [Runtime attestation](/guides/runtime-attestation/) shows how the commands work together.
+Verify a signed build, file or image
 
-### teesta attest evidence
+Verify with cosign and the identity of the expected signer. For a build output: the signatures of the checksum lists, the provenance attestation and the digests of the output files. For a file: its signature in FILE.sigstore.json. For a container image: its signature in the registry.
 
-Collects evidence from the TEE of the machine that it runs on: an SEV-SNP report in an AMD SEV-SNP guest, a TD quote in an Intel TDX guest, a CCA attestation token in an Arm CCA realm, an attestation document in an AWS Nitro Enclave or on an Amazon EC2 instance with a NitroTPM, or the report of the paravisor and a quote of the virtual TPM on an Azure confidential VM. It is meant to run inside a guest, where the image has it as `/teesta/teesta`.
+```sh
+teesta verify output/sev-snp --certificate-identity-regexp 'https://github.com/.+/.github/workflows/.+' --certificate-oidc-issuer https://token.actions.githubusercontent.com
+teesta verify output/sev-snp --result verdict.json --certificate-identity builder@example.com --certificate-oidc-issuer https://issuer.example.com
+teesta verify ./app registry.example/app@sha256:DIGEST --certificate-identity builder@example.com --certificate-oidc-issuer https://issuer.example.com
+```
 
-| Option | Description |
+| Option | Meaning |
 | --- | --- |
-| `--nonce HEX` | The nonce of the verifier, 16 to 64 bytes in hexadecimal. |
-| `--request DEVICE\|FILE\|auto` | A request disk image or device. `auto` looks for an attached request disk among the block devices. |
-| `--vsock CID:PORT` | The vsock address of a listener that hands out the request and takes the evidence, for a guest without a disk or a console. CID `3` is the parent of a Nitro Enclave. |
-| `--wait DURATION` | With `--request auto`, how long to wait for a request disk to appear, for example `10s`. With `--vsock`, how long to keep trying to connect to the listener. |
-| `--tee NAME` | The TEE whose evidence to collect: `sev-snp`, `tdx`, `cca`, `nitro`, `nitrotpm` or `azure-vtpm`. Without it, the command uses the TEE that the request names, or the first TEE interface that is usable. Another name is a usage error. |
-| `--key-hash HEX` | The hash of a key to bind into the report, exactly 32 bytes in hexadecimal. |
-| `--user-data FILE` | A file whose content is bound into the report. |
-| `--out FILE` | Writes the evidence to this file as a JSON document instead of printing it. |
+| **Identity** | |
+| `--certificate-identity VALUE` | required signing certificate identity |
+| `--certificate-identity-regexp REGEX` | regular expression for the signing certificate identity |
+| `--certificate-oidc-issuer VALUE` | required OIDC issuer for the signing certificate |
+| `--certificate-oidc-issuer-regexp REGEX` | regular expression for the signing certificate OIDC issuer |
+| **Output** | |
+| `--output DIR` | output root when a target name is given (default: `output`) |
+| `--result FILE` | write the build verdict to a JSON file |
+| **Payload** | |
+| `--payload FILE` | payload binary to verify again after the build chain |
+| `--payload-certificate-identity VALUE` | required identity for the payload signature |
+| `--payload-certificate-identity-regexp REGEX` | regular expression for the payload signer identity |
+| `--payload-certificate-oidc-issuer VALUE` | required OIDC issuer for the payload signature |
+| `--payload-certificate-oidc-issuer-regexp REGEX` | regular expression for the payload OIDC issuer |
+| `--payload-sigstore-instance NAME` | Sigstore instance for payload verification |
+| `--payload-trusted-root FILE` | trusted root for a private payload instance |
+| **Signing** | |
+| `--bundle FILE` | cosign bundle to verify for one file; image signatures are read from the registry |
+| `--checksums sha384` | require SHA384SUMS and its signature bundle |
+| **Sigstore instance** | |
+| `--sigstore-instance NAME` | Sigstore instance: production (default) or staging |
+| `--trusted-root FILE` | cosign trusted root JSON for a private instance |
+| **Tools** | |
+| `--allow-unpinned-cosign` | allow --cosign PATH to be any cosign, not only a 3.x release |
+| `--cosign PATH` | use this cosign executable instead of the cosign of the PATH |
+| `--experimental-pqc-only` | pass --experimental-pqc-only to an unpinned cosign for the output signatures (experimental) |
 
-The following rules apply:
+## ➕ Other Commands
 
-- Give exactly one of `--nonce`, `--request` and `--vsock`.
-- With `--request auto` and no request disk attached, the command prints `No request disk is attached; no evidence was produced` and exits with status `0`.
-- `--wait` is valid with `--request auto` and with `--vsock` only. With `--request auto`, the command looks for a request disk until one appears or the time is over. This serves a guest whose storage drivers are kernel modules, because such a driver finds its disks a moment after it is loaded. With `--vsock`, the command tries to connect until a listener is there or the time is over; without `--wait`, it tries once.
-- With `--vsock`, the command reads the request from the listener and sends the evidence back over the same connection. `--out` cannot be combined with `--vsock`.
-- `--key-hash` together with `--request` or `--vsock` is allowed when the request carries no key hash. A key hash that differs from the one in the request is an error.
-- `--tee` together with `--request` or `--vsock` is allowed when the request names no TEE or the same TEE. A request that names another TEE is refused. Without `--tee` and without a TEE in the request, the command takes the first usable TEE interface in the alphabetical order of the names.
-- `--user-data` cannot be combined with `--request` or `--vsock`.
-
-Without `--out`, the command prints the evidence on standard output between the lines `-----BEGIN TEESTA EVIDENCE-----` and `-----END TEESTA EVIDENCE-----`, as base64 lines of at most 76 characters, so that it can be taken from a console log.
-
-The command reports on standard error which TEE interface it uses. In a guest that [`teesta emulate`](#teesta-emulate) runs, this is the emulator port. When none is usable, the command prints `no TEE interface is usable:` followed by one reason for each TEE, and exits with status `1`. When the interface of the named TEE is not usable, it prints `no <name> interface is usable:` and the reason, and exits with status `1`.
-
-### teesta attest request
-
-Writes a request disk image of 64 KiB for a guest. Attach the image to the guest as a read-only disk; the guest finds it by its header.
-
-With `--serve-vsock PORT`, the command writes no disk image. It listens on the vsock port, hands the request to the guest that connects, and writes the evidence that the guest returns to the file that `--out` names. This serves a guest without a disk or a console, such as a Nitro Enclave; see [A guest without a disk or a console](/guides/runtime-attestation/#a-guest-without-a-disk-or-a-console).
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--nonce HEX` | | Required. The nonce of the verifier, 16 to 64 bytes in hexadecimal. |
-| `--key-hash HEX` | | The hash of a key to bind into the report, exactly 32 bytes in hexadecimal. |
-| `--user-data FILE` | | A file whose content is bound into the report. |
-| `--tee NAME` | | The TEE whose evidence the guest is to collect: `sev-snp`, `tdx`, `cca`, `nitro`, `nitrotpm` or `azure-vtpm`. Without it, the guest takes its first usable TEE interface. Another name is a usage error. |
-| `--serve-vsock PORT` | | The vsock port on which to hand the request to a guest that connects, and to take its evidence. |
-| `--timeout DURATION` | `5m` | With `--serve-vsock`, how long to wait for the guest. |
-| `--out FILE` | | Required. The request disk image to write, or with `--serve-vsock` the file for the evidence of the guest. |
-
-With `--serve-vsock`, the command exits with status `1` when no guest connects within the timeout, when the guest does not answer within the timeout, and when the guest reports that it produced no evidence. Vsock sockets exist on Linux only.
-
-### teesta attest inspect
-
-Appraises evidence at platform level, without an image. `<evidence>` is the JSON document, a console log that contains it between the evidence markers, or `-` for standard input.
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--nonce HEX` | | The nonce that the evidence was requested with. Without it, freshness is listed as `not-checked`. |
-| `--key-hash HEX` | | The 32-byte key hash that the report must bind, in hexadecimal. |
-| `--emulation-root FILE` | | A PEM file with a test-only certificate chain or root certificate for SEV-SNP, TDX and AWS evidence and for the hardware report of Azure evidence, or with the platform public key for Arm CCA evidence. The verdict then states that it is not rooted in hardware. |
-| `--allow-unsigned` | Off | Accepts evidence that an emulator issued without a verifiable signature. The verdict then states that it has no trusted signature. It cannot be combined with `--emulation-root`. |
-| `--collateral DIR` | | A directory of vendor collateral that is used instead of the network. |
-| `--min-tcb HEX` | | The minimum TCB version that the report must state. It applies to SEV-SNP and TDX evidence and to the hardware report of Azure evidence, with the formats of [`teesta verify`](#runtime-verification). |
-| `--result FILE` | | Writes the verdict to this file as JSON. |
-| `--tools-dir DIR` | `.tools` | The directory of the vendor collateral cache. |
-
-The command checks the vendor certificate chain, the report signature and the appraisal policy, and freshness when `--nonce` is given. For TDX evidence, it also evaluates the TCB status with the collateral of Intel. For Azure evidence, it also checks the links `vtpm-binding` and `vtpm-quote`, and it has the link `paravisor: not-checked`, because the command takes no reference. It lists every reported measurement as `not-compared` and never prints a verdict about an image. Its last line has the form `platform: pass (...); image: not checked`.
-
-The command exits with status `0` when the platform links pass, with `1` when one fails, and with `2` for a usage error.
-
-## teesta emulate
+### ⌨️ Completion
 
 ```text
-teesta emulate <target|dir> [options]
+Usage: teesta completion <bash|zsh|fish|powershell>
 ```
 
-Boots a `sev-snp` or a `tdx` output directory under QEMU, outside a TEE, with a request disk attached. A signer on the host answers the report requests of the guest tool with SEV-SNP reports or TD quotes that a test-only certificate chain signs. The evidence states the measurements that the build recorded: `LAUNCH_DIGEST` for `sev-snp`, and `MRTD`, `RTMR1` and `RTMR2` for `tdx`, with zeros for `RTMR0` and `RTMR3`. The command copies the console of the guest to standard output, writes the evidence that the guest printed to a file, and prints the `teesta verify` command for it. [Emulating SEV-SNP and TDX](/guides/emulation/) describes the command and the worth of its evidence.
+Generate shell completion scripts
 
-The argument is a directory that contains `SHA256SUMS`, or a target name that is looked up below the output directory. The command verifies the files against `SHA256SUMS` before it boots them. It refuses an output without `launch.json`, a `sev-snp` output whose `LAUNCH_DIGEST` is not computed, and a `tdx` output that has none of `MRTD`, `RTMR1` and `RTMR2` computed.
-
-For a `cvm` output, whose `launch.json` states a boot from disk, the command boots `disk.raw` through the UEFI firmware of the output instead. The reports then state a launch digest of zeros, because no service measures this boot, and the command prints a `teesta attest inspect` command instead of a `teesta verify` command. See [Local boot test](/reference/cvm/#local-boot-test).
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--output DIR` | `output` | The output directory below which a target name is looked up. |
-| `--tools-dir DIR` | `.tools` | The directory for the evidence and the test chains. |
-| `--nonce HEX` | A random nonce of 32 bytes | The nonce of the request, 16 to 64 bytes in hexadecimal. |
-| `--key-hash HEX` | | The hash of a key to bind into the report, exactly 32 bytes in hexadecimal. |
-| `--user-data FILE` | | A file whose content is bound into the report. |
-| `--evidence-out FILE` | `<tools-dir>/emulation/<name of the output directory>-evidence.json` | The file to which the evidence document is written. |
-| `--memory MIB` | `2048`, or the minimum that the output records when that is more | The memory of the guest in MiB. The minimum is 256. A `tdx` output records a minimum in `launch.json`, 2817 by default, and a smaller value is a usage error. |
-| `--timeout DURATION` | `10m` | The time after which the guest is stopped. Evidence that the guest printed before that is still used. |
-| `--qemu PATH` | `qemu-system-x86_64` | The QEMU binary. |
-
-The command keeps one test chain for each TEE, under `<tools-dir>/emulation/sev-snp/` and `<tools-dir>/emulation/tdx/`, and creates a chain on the first run for that TEE. The file `root.pem` in the directory is the value of `--emulation-root` for `teesta verify` and `teesta attest inspect`. The root of one chain does not verify evidence of the other.
-
-The request that the command writes names the TEE of the output, so that an image with collectors for several TEEs asks for the right evidence.
-
-The command uses KVM when `/dev/kvm` is usable and the software emulation of QEMU otherwise. It reports on standard error which of the two it uses, and that the guest runs outside a TEE.
-
-The command exits with status `0` when it wrote the evidence, with `2` for a usage error and with `1` for any other failure; [Exit status](/guides/emulation/#exit-status) lists the failures.
-
-## teesta launch
+### 🔖 Version
 
 ```text
-teesta launch <target|dir> [options]
+Usage: teesta version [options]
 ```
 
-Boots a `sev-snp` or a `tdx` output directory in the TEE of the host that the command runs on, with a request disk attached. The command verifies the files against `SHA256SUMS`, reads `launch.json`, and starts QEMU with the launch parameters that the build recorded, so that the hardware reports the recorded measurements. It copies the console of the guest to standard output, writes the evidence to a file, and prints the `teesta verify` command for it.
+Print version and platform details
 
-| Output | Host | How the guest is started |
-| --- | --- | --- |
-| `sev-snp` | An AMD SEV-SNP host. | As an SEV-SNP guest with the firmware, the number of vCPUs, the CPU model and the kernel hashes of `launch.json`, and direct boot of the kernel, the initramfs and the command line. See [Launch on an SEV-SNP host](/guides/runtime-attestation/#launch-on-an-sev-snp-host). |
-| `tdx` | An Intel TDX host. | As a TD with the firmware and the number of vCPUs of `launch.json`, the CPU model of the host, direct boot of the kernel, the initramfs and the command line, and at least the memory that `launch.json` records. See [Launch on a TDX host](/guides/runtime-attestation/#launch-on-a-tdx-host). |
+Print the TEESTA version, operating system, architecture, Go version and source revision.
 
-The command accepts the options of [`teesta emulate`](#teesta-emulate) and these three:
+{/* END GENERATED CLI COMMANDS */}
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `--cbitpos N` | `51` | For an SEV-SNP host: the position of the memory encryption bit on the host. |
-| `--reduced-phys-bits N` | `1` | For an SEV-SNP host: the number of physical address bits that memory encryption takes on the host. |
-| `--quote-generation unix:PATH\|vsock:CID:PORT` | `unix:/var/run/tdx-qgs/qgs.socket` when that socket exists, otherwise `vsock:2:4050` | For a TDX host: where the quote generation service of Intel listens. The second default is the address that the packaged configuration of the service sets up. |
+## ⚙️ Shared Options
 
-None of these options changes the measurement. The command has no option that changes a launch parameter of `launch.json`. For a `tdx` output, a `--memory` below the `minMemoryMiB` of `launch.json` is a usage error, because the hardware would report other values than the build recorded.
+### 🪪 Identity Options
 
-The command refuses a `cvm` output with exit status `1`. Such an output is a disk image for services that boot it with their own firmware, and it has no launch parameters for the TEE of a host.
+`verify` and `build --verify-payload` require exactly one identity option and one issuer option:
 
-The default of `--evidence-out` is `<tools-dir>/attestation/<name of the output directory>-evidence.json`. This directory is separate from the directory that holds the evidence of `teesta emulate`.
-
-The command checks these prerequisites of the host. It reports all missing prerequisites in one pass and exits with status `1`. It never falls back to emulation.
-
-| Output | Prerequisites |
+| Option | Meaning |
 | --- | --- |
-| `sev-snp` | SEV-SNP support in KVM, access to `/dev/kvm`, and a QEMU with the `sev-snp-guest` object, which is QEMU 9.1 or later. |
-| `tdx` | TDX support in KVM, access to `/dev/kvm`, a QEMU with the `tdx-guest` object, which is QEMU 10.1 or later or the QEMU of a distribution with TDX host support, and, for a `unix:` address of the quote generation service, the socket of the service. A `vsock:` address is not probed. |
+| `--certificate-identity VALUE` | Exact certificate identity. |
+| `--certificate-identity-regexp REGEX` | Identity regular expression. |
+| `--certificate-oidc-issuer VALUE` | Exact OIDC issuer. |
+| `--certificate-oidc-issuer-regexp REGEX` | Issuer regular expression. |
 
-The command exits with status `0` when it wrote the evidence, with `2` for a usage error and with `1` for any other failure.
+### 🌐 Sigstore Options
 
-The command has not been run on an SEV-SNP host or on a TDX host; see [Limits](/guides/runtime-attestation/#limits).
+`sign`, `verify`, `build --sign` and `build --verify-payload` use one Sigstore instance.
 
-## Identity options
-
-`teesta verify` and `teesta build --verify-payload` require a certificate identity and an OIDC issuer. Give exactly one option of each pair.
-
-| Option | Description |
+| Option | Meaning |
 | --- | --- |
-| `--certificate-identity VALUE` | The required identity of the signing certificate. |
-| `--certificate-identity-regexp REGEX` | A regular expression for the required identity of the signing certificate. |
-| `--certificate-oidc-issuer VALUE` | The required OIDC issuer of the signing certificate. |
-| `--certificate-oidc-issuer-regexp REGEX` | A regular expression for the required OIDC issuer. |
+| `--sigstore-instance production\|staging` | Select the public instance; default comes from `TEESTA_SIGSTORE_INSTANCE`, otherwise `production`. |
+| `--trusted-root FILE` | Trusted-root JSON for a private instance. |
+| `--signing-config FILE` | Signing-config JSON for a private instance; signing only and requires `--trusted-root`. |
 
-## Sigstore options
+Private files cannot be combined with an explicit or environment-selected instance. A build's Sigstore options require `--sign` or `--verify-payload`. See [Sigstore Instances](/sign/sigstore/).
 
-`teesta sign`, `teesta verify`, `teesta build --sign` and `teesta build --verify-payload` use one Sigstore instance, which these options select.
+### 🧰 Tool Options
 
-| Option | Default | Description |
+| Option | Default | Meaning |
 | --- | --- | --- |
-| `--sigstore-instance NAME` | The value of `TEESTA_SIGSTORE_INSTANCE`, or `production` | The public Sigstore instance: `production` or `staging`. The option takes precedence over the environment variable. |
-| `--trusted-root FILE` | | The cosign trusted root, a JSON file, of a private Sigstore instance. |
-| `--signing-config FILE` | | The cosign signing configuration, a JSON file, of a private Sigstore instance. It applies to signing and requires `--trusted-root`. |
+| `--pipeline-dir DIR` | `TEESTA_PIPELINE_DIR` | Use a pipeline checkout instead of the embedded copy. |
+| `--extension DIR` | | Extension path; repeatable. |
+| `--packer PATH` | | Use this Packer executable. |
+| `--cosign PATH` | | Use this cosign executable. |
 
-The following rules apply:
+TEESTA runs Packer and cosign as separate programs and downloads neither. For each tool:
 
-- An instance name other than `production` or `staging` is a usage error.
-- Signing with a private instance requires both `--trusted-root` and `--signing-config`. Verification requires `--trusted-root` only, and `teesta verify` does not accept `--signing-config`.
-- `--trusted-root` and `--signing-config` cannot be combined with an instance name, neither from `--sigstore-instance` nor from `TEESTA_SIGSTORE_INSTANCE`.
-- On `teesta build`, the Sigstore options require `--sign` or `--verify-payload`. One instance applies to both within one build.
+1. `--packer PATH` or `--cosign PATH` names the executable.
+2. Otherwise the tool of the `PATH` is used.
 
-[Sigstore instances](/guides/signing-and-verification/#sigstore-instances) explains the instances.
+Any Packer 1.x and any cosign 3.x release qualifies; the Packer templates state the oldest Packer that they accept. A build from a branch of cosign, or another major version, needs `--cosign PATH` with `--allow-unpinned-cosign`.
 
-## teesta version
+A command checks its tools before it does any work. When one is missing or has another major version, the command names it with where to get it and exits with status 1; a build reports Docker, Packer and cosign in one pass. `teesta build` needs cosign only with `--sign` or `--verify-payload`.
 
-```text
-teesta version
-teesta --version
-```
+A build records the cosign version that signed it in the provenance.
 
-Prints one line and exits with status `0`:
-
-```text
-teesta <version> (<os>/<arch>, <go version>[, commit <revision>[ modified]])
-```
-
-The revision is the first twelve hexadecimal digits of the source commit, when the binary records one. `modified` follows when the binary was built from a tree with uncommitted changes. The command accepts no arguments.
-
-## Tool and pipeline options
-
-`teesta list`, `teesta builder` and `teesta build` share these options. `teesta list` uses `--pipeline-dir` and `--extension` only.
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--pipeline-dir DIR` | The value of `TEESTA_PIPELINE_DIR` | Uses a pipeline checkout instead of the embedded copy. |
-| `--extension DIR` | | An extension directory. May be repeated. |
-| `--tools-dir DIR` | `.tools` | The directory for Packer, cosign and the materialised pipeline files. |
-| `--packer-version VERSION` | `1.16.3` | The Packer version to install if needed. |
-| `--packer PATH` | | Uses this Packer executable instead of downloading one. |
-| `--cosign-version VERSION` | `3.1.6` | The cosign version to install if needed. `teesta build` needs cosign for `--sign` and `--verify-payload` only. |
-| `--cosign PATH` | | Uses this cosign executable instead of downloading one. |
-
-A version must have the form `MAJOR.MINOR.PATCH`. A version other than the pinned one requires its checksum in `PACKER_SHA256` or `COSIGN_SHA256`. An executable that is passed with `--cosign` must report the version that `--cosign-version` names.
-
-## Environment variables
-
-| Variable | Effect |
+| Environment variable | Effect |
 | --- | --- |
-| `TEESTA_PIPELINE_DIR` | The default value of `--pipeline-dir`. |
-| `TEESTA_SIGSTORE_INSTANCE` | The default value of `--sigstore-instance`: `production` or `staging`. The commands that sign or verify read it, and they reject another value. |
-| `PACKER_SHA256` | The expected SHA-256 of the Packer archive that the CLI downloads. Required for a Packer version without a pinned checksum. |
-| `COSIGN_SHA256` | The expected SHA-256 of the cosign binary that the CLI downloads. Required for a cosign version without a pinned checksum. |
-| `PACKER_RELEASES_URL` | The base URL from which the CLI downloads the Packer archive. The default is `https://releases.hashicorp.com/packer/<version>`. |
-| `COSIGN_RELEASES_URL` | The base URL from which the CLI downloads the cosign binary. The default is `https://github.com/sigstore/cosign/releases/download`. |
-| `TEESTA_ASCII` | `TEESTA_ASCII=1` forces the ASCII form of the startup banner. |
-| `TEESTA_NO_ANIMATION` | `TEESTA_NO_ANIMATION=1` disables the startup animation and keeps the static banner. |
-| `NO_COLOR` | Selects the monochrome form of the startup banner. |
-| `CI` | When it is set, the CLI plays no animation. |
-| `TERM` | With `TERM=dumb`, the CLI plays no animation. |
-| `LC_ALL`, `LC_CTYPE`, `LANG` | The first of these variables that is set names the locale. Without a UTF-8 locale, the CLI draws the ASCII form of the startup banner. |
+| `TEESTA_PIPELINE_DIR` | Default pipeline directory. |
+| `TEESTA_CACHE_DIR` | The directory of the working files of the CLI, in place of the cache directory of the user; see [Working Files](/install/#working-files). |
+| `TEESTA_SIGSTORE_INSTANCE` | Default Sigstore instance: `production` or `staging`. |
+| `TEESTA_ASCII=1` | Force the ASCII startup banner, and help without emoji. |
+| `TEESTA_NO_ANIMATION=1` | Disable the startup animation. |
+| `NO_COLOR` | Use the monochrome banner, and help without emoji. |
+| `CI` | Disable animation when set. |
+| `TERM=dumb` | Disable animation. |
+| `LC_ALL`, `LC_CTYPE`, `LANG` | Locale selection; non-UTF-8 locales use ASCII. |
 
-[Startup banner](#startup-banner) describes when the CLI draws the banner and when it animates it.
+No option names the directory of the working files. Packer receives `PACKER_CONFIG_DIR=<dir>/packer.d`, `PACKER_PLUGIN_PATH=<dir>/packer.d/plugins` and `CHECKPOINT_DISABLE=1`, where `<dir>` is that directory. cosign receives `TUF_ROOT` with the directory of the Sigstore instance in it: `sigstore`, `sigstore-staging` or `sigstore-private-<digest>`.
 
-The CLI sets the following variables for the tools that it runs, and replaces values that are already in the environment:
+## 🏁 Startup and Exit
 
-| Tool | Variable | Value |
-| --- | --- | --- |
-| Packer | `PACKER_CONFIG_DIR` | `<tools-dir>/packer.d` |
-| Packer | `PACKER_PLUGIN_PATH` | `<tools-dir>/packer.d/plugins` |
-| Packer | `CHECKPOINT_DISABLE` | `1` |
-| cosign | `TUF_ROOT` | `<tools-dir>/sigstore` for the production instance, `<tools-dir>/sigstore-staging` for the staging instance and `<tools-dir>/sigstore-private` for a private instance |
+`teesta` without a command and `teesta help` print the banner only to a terminal. The animation plays when input and output are terminals, the terminal is at least 74 columns by 15 rows, `CI` is unset, `TERM` is not `dumb` and `TEESTA_NO_ANIMATION` is not `1`. Any key skips it. Otherwise a static or compact banner is shown where supported; non-terminal output contains usage only.
 
-## Startup banner
-
-`teesta` without a command and `teesta help` print a banner above the usage text when the output is a terminal. The banner shows the TEESTA mark, a seed with a seedling, next to the name and the tagline. Output that is not a terminal, such as a pipe or a file, contains the usage text only, without the banner and without colour.
-
-The CLI animates the banner once, as the seed sprouts, when all of these conditions hold:
-
-- The input and the output are both terminals.
-- The terminal is at least 74 columns wide and 15 rows high.
-- `CI` is not set, and `TERM` is not `dumb`.
-- `TEESTA_NO_ANIMATION` is not set to `1`.
-
-Any key skips to the end of the animation. In every other case the CLI prints the static banner, which is the last frame of the animation. A terminal that is narrower than 74 columns gets a compact banner.
-
-The banner draws the mark with colour and Unicode block characters. With `TEESTA_ASCII=1`, or in a locale without UTF-8, the CLI draws the mark and the name with seven-bit ASCII characters instead. When `NO_COLOR` is set, the CLI uses the ASCII form and prints no colour at all.
-
-## Exit status
+The help of a colour terminal in a UTF-8 locale shows each command with the emoji that this page gives it. Output that is not a terminal, such as a pipe or a file, has neither colours nor emoji.
 
 | Status | Meaning |
 | --- | --- |
-| `0` | The command succeeded. `teesta help` and `teesta version` also exit with `0`, and so does `teesta attest evidence --request auto` when no request disk is attached. |
-| `2` | A usage error, such as an unknown command, a missing or unknown target, an invalid option, an unknown Sigstore instance, a build without a usable [guest tool](#guest-tool), `--guest-tool` for a target that packages none, `--service` for a target without services or with an unknown service, `--verify-payload` without a binary payload, a runtime option of `teesta verify` without `--evidence`, `--evidence` without `--service` for an output with service profiles, `--allow-unsigned` together with `--emulation-root`, more than one of `--nonce`, `--request` and `--vsock` for `teesta attest evidence`, a guest memory of `teesta emulate` or `teesta launch` below the minimum that the output records, or a value of `--quote-generation` that is neither `unix:PATH` nor `vsock:CID:PORT`. `teesta` without a command prints the usage and exits with `2`. |
-| `1` | Another failure, such as an unavailable Docker daemon, a failed download, a failed checksum verification, a failed link of `teesta verify --evidence` or `teesta attest inspect`, no usable TEE interface for `teesta attest evidence`, a request that names another TEE than `--tee`, a listener of `teesta attest request --serve-vsock` that received no evidence, a guest of `teesta emulate` or `teesta launch` that printed no evidence, or a missing prerequisite of `teesta launch`. |
+| `0` | Success. |
+| `1` | Runtime failure, failed verification check, unavailable prerequisite or failed external tool. |
+| `2` | Usage error, including unknown command or target, invalid options and invalid combinations. |
 
-When Packer or cosign fails, the CLI exits with the exit status of that tool.
+When Packer or cosign exits unsuccessfully, TEESTA returns that tool's exit status.

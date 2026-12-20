@@ -1,0 +1,112 @@
+---
+interface Props {
+	title: string;
+	description: string;
+	primaryLabel: string;
+	primaryHref: string;
+	secondaryLabel: string;
+	secondaryHref: string;
+}
+
+const { title, description, primaryLabel, primaryHref, secondaryLabel, secondaryHref } = Astro.props;
+---
+
+<div class="closing">
+<section class="callout" aria-labelledby="closing-call-to-action">
+	<div>
+		<h2 id="closing-call-to-action">{title}</h2>
+		<p>{description}</p>
+	</div>
+	<div class="actions">
+		<a class="primary" href={primaryHref}>{primaryLabel}</a>
+		<a class="secondary" href={secondaryHref}>{secondaryLabel}</a>
+	</div>
+</section>
+{Astro.slots.has('default') && <div class="footnote"><slot /></div>}
+</div>
+
+<style>
+	.callout {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 1rem 2rem;
+		padding-block: 1.5rem 0;
+		border-top: 1px solid var(--sl-color-gray-5);
+	}
+
+	.closing {
+		margin-block: clamp(3rem, 7vw, 5.5rem) 1rem;
+	}
+
+	/* A closing line under the actions, such as the licence of the project. */
+	.footnote {
+		margin-top: 2.5rem;
+		font-size: var(--sl-text-sm);
+		color: var(--sl-color-gray-3);
+	}
+
+	.footnote :global(p) {
+		max-width: none;
+		margin: 0;
+		font-size: inherit;
+		color: inherit;
+	}
+
+	.footnote :global(a) {
+		color: var(--sl-color-gray-2);
+		text-underline-offset: 0.2em;
+	}
+
+	h2 {
+		margin: 0;
+		font-size: clamp(var(--sl-text-2xl), 1.3rem + 1.7vw, var(--sl-text-3xl));
+		line-height: 1.15;
+	}
+
+	p {
+		max-width: 42rem;
+		margin: 0.75rem 0 0;
+		font-size: var(--sl-text-base);
+		color: var(--sl-color-gray-2);
+	}
+
+	.actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem;
+	}
+
+	.actions a {
+		display: inline-flex;
+		align-items: center;
+		min-height: 2.75rem;
+		padding: 0.65rem 1rem;
+		border: 1px solid var(--sl-color-text-accent);
+		border-radius: 0.6rem;
+		font-weight: 700;
+		text-decoration: none;
+	}
+
+	.primary {
+		background: var(--sl-color-text-accent);
+		color: var(--sl-color-bg);
+	}
+
+	.secondary {
+		color: var(--sl-color-text);
+	}
+
+	.actions a:focus-visible {
+		outline: 3px solid var(--sl-color-text-accent);
+		outline-offset: 3px;
+	}
+
+	@media (min-width: 50rem) {
+		.callout {
+			flex-direction: row;
+			align-items: center;
+			justify-content: space-between;
+		}
+	}
+</style>

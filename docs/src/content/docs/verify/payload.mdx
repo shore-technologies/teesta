@@ -1,0 +1,50 @@
+---
+title: Verify a Payload
+description: TEESTA verifies the cosign signatures of a payload, a binary or the signed files of a directory, before the build, and again later against the build record.
+---
+
+`--verify-payload` verifies the signatures of a payload with cosign before Packer starts: a single binary, or the signed files of a directory. It does not verify a container-image payload.
+
+```sh
+teesta build tdx ./app.bin --verify-payload \
+  --certificate-identity 'https://github.com/owner/app/.github/workflows/release.yml@refs/tags/v1.2.3' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The bundle defaults to the payload path with the `.sigstore.json` suffix, for example `./app.bin.sigstore.json`. Use `--payload-bundle FILE` to specify another bundle. Using `--verify-payload` without a payload is a usage error.
+
+## 🗂️ Directory Payloads
+
+A project with several binaries signs each one and passes the directory:
+
+```sh
+teesta sign ./service/bin/app ./service/bin/appctl
+teesta build tdx ./service --verify-payload \
+  --certificate-identity 'https://github.com/owner/app/.github/workflows/release.yml@refs/tags/v1.2.3' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+- Every file of the directory that has a bundle `<file>.sigstore.json` beside it is verified, in subdirectories too, with the one identity policy of the command. A file without a bundle, such as a start script, is not verified; the digest of the whole directory in the record covers it.
+- A directory without any signed file is a usage error, and so is `--payload-bundle`.
+- The build takes a copy of the directory before it verifies, and builds from that copy. A file that changes during the verification does not reach the image.
+- One failed verification stops the build before Packer starts.
+
+## 🧾 Build Record
+
+The build copies the verified bundle of a binary payload into the output as `payload.sigstore.json`, and the bundles of a directory payload as `payload-bundles/<path>.sigstore.json`. For each verified file it records the path, the digest, the bundle digest, the signer identity and the OIDC issuer in the provenance, with the selected Sigstore instance and the identity policy. The copied bundles are covered by `SHA256SUMS`.
+
+## ✅ Reverify the Payload
+
+When the original payload is available, pass it to `teesta verify` to check its bytes and signatures again. For a directory payload, pass the directory:
+
+```sh
+teesta verify output/tdx --payload ./app.bin \
+  --payload-certificate-identity 'https://github.com/owner/app/.github/workflows/release.yml@refs/tags/v1.2.3' \
+  --payload-certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Without `--payload`, TEESTA validates the signed provenance assertion but cannot hash or verify the original payload again. `--payload-certificate-identity`, `--payload-certificate-identity-regexp`, `--payload-certificate-oidc-issuer` and `--payload-certificate-oidc-issuer-regexp` override the payload's recorded identity policy for this check.
+
+The payload can use a separate Sigstore instance from the output signature. Select it with `--payload-sigstore-instance` for production or staging, or `--payload-trusted-root FILE` for a private instance. These two options are mutually exclusive. When re-verifying the payload, specify the same instance and its expected identity policy; output verification continues to use its own selected instance. See [Sigstore Instances](/sign/sigstore/).

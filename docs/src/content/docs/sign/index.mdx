@@ -1,0 +1,76 @@
+---
+title: Sign a Build
+description: "Signing a TEESTA build and its provenance with cosign, during the build or afterwards: which files are signed and what the transparency log makes public."
+---
+
+TEESTA uses the official `cosign` CLI to sign. You can sign a build output as part of the build or afterwards, and sign single files and container images with the same command.
+
+```sh
+teesta build tdx ./payload --sign
+teesta sign output/tdx
+teesta sign ./app
+teesta sign registry.example/app@sha256:<digest>
+```
+
+## 🔏 Signed Files
+
+Every build writes `provenance.json`, an in-toto Statement with a SLSA provenance predicate. Its subjects bind the files listed in `SHA256SUMS` and the digest of that list. Its dependencies match the inputs in `manifest.json`; its byproducts bind the manifest and expected measurements.
+
+`--sign` runs `cosign sign-blob` on `SHA256SUMS` and `cosign attest-blob` on `provenance.json`. It writes `SHA256SUMS.sigstore.json` and `provenance.sigstore.json`. `teesta sign` refreshes the provenance with the cosign version used for signing, then signs both files. Both commands first check that the output files match `SHA256SUMS`.
+
+A build removes old signature files and any copied payload bundle before Packer starts. The resulting signatures and attestations therefore describe that build, not an earlier one.
+
+For `cosign sign-blob`, `--signing-algorithm NAME` selects the algorithm passed through to cosign. This option does not change `cosign attest-blob`, which uses cosign's default algorithm. `--checksums sha384` adds and signs a SHA-384 checksum list; see [Signing Algorithms](/sign/algorithms/).
+
+## 📦 Select Output
+
+`teesta sign` accepts a target name or output directory:
+
+- A directory containing `SHA256SUMS` is used directly, such as `output/tdx`.
+- A target name is resolved below the selected output directory, such as `tdx` for `output/tdx`. Pass `--output DIR` to select another output root.
+
+## 🗂️ Files and Images
+
+`teesta sign` and `teesta verify` take one or more arguments and treat each by what it is:
+
+| Argument | Signed with | Signature |
+| --- | --- | --- |
+| A directory with `SHA256SUMS`, or a target name | `cosign sign-blob` and `cosign attest-blob` | The bundles of the build output, as above. |
+| A file | `cosign sign-blob` | `<file>.sigstore.json` beside the file. |
+| A container image, `NAME@sha256:DIGEST` | `cosign sign` | In the registry of the image. |
+
+```sh
+teesta sign ./app ./appctl
+teesta verify ./app ./appctl \
+  --certificate-identity 'https://github.com/owner/app/.github/workflows/release.yml@refs/tags/v1.2.3' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+- `--bundle FILE` names the bundle of one file. For one image, it writes a copy of the signature to a bundle file in addition to the registry.
+- An image is signed by its digest; a tag is a usage error, because a tag can move. `teesta verify` accepts a tag and a digest, and reads the signature from the registry.
+- `--signing-algorithm` applies to files and build outputs, not to images.
+- The Sigstore instance and the identity options are those of a build output. `--checksums`, `--result` and the payload options apply to a build output only.
+
+A file that is signed this way is a payload that a build can verify; see [Verify a Payload](/verify/payload/).
+
+## 🪪 Signing Identity
+
+Cosign obtains an identity token through its supported OIDC sources. In CI, grant the job `id-token: write`; when a token is supplied to the job explicitly, pass it with `--identity-token`. The resulting certificate identifies the signer. Give verifiers the expected certificate identity and OIDC issuer; see [Signing Identity](/sign/identity/) and the [GitHub Actions guide](/build/github-actions/#sign-and-verify).
+
+## 📒 Transparency Logs
+
+The default production instance writes signing records to Rekor, a public transparency log. The checksum signature exposes the signing identity and digest. The provenance attestation also publishes the name of the target, input digests, tool versions, expected measurements, signer identities, setting names and a digest of settings. TEESTA omits raw setting values and local payload paths. Do not include secrets in signed inputs.
+
+You can select the staging instance for testing or configure a private instance when those records must not be public. See [Sigstore Instances](/sign/sigstore/).
+
+## ✅ Verify the Result
+
+Use the identity and issuer expected by your supply-chain policy:
+
+```sh
+teesta verify output/tdx \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+Verification runs the checksum signature, provenance signature and consistency checks over the output. See [Verify a Build](/verify/build/) for the full verification procedure and [Verify a Release](/validation/) for TEESTA's release binaries.

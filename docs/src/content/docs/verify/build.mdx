@@ -1,0 +1,67 @@
+---
+title: Verify a Build
+description: teesta verify checks a build output against its signed record and an expected signer identity, and can write the result as JSON for other tools.
+---
+
+`teesta verify` checks that an output directory matches its signed build record and that the signatures have the expected identity.
+
+```sh
+teesta verify output/tdx \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+You can pass a target name or a directory containing `SHA256SUMS`. Use `--output DIR` when the output root is not `output/`.
+
+## ✅ Checks Performed
+
+TEESTA runs three linked checks:
+
+1. `cosign verify-blob` checks the signature bundle for `SHA256SUMS`, and for `SHA384SUMS` when it is present, with the required certificate identity and OIDC issuer.
+2. `cosign verify-blob-attestation` checks the signed SLSA provenance statement and requires the statement on disk to match the DSSE payload in its bundle.
+3. TEESTA checks the statement's subjects, manifest inputs, artifact digests, manifest and measurements digests, expected measurements and payload verification record against the output files. It also checks each file in the checksum lists and rejects paths that escape the output directory.
+
+Both a certificate identity and an OIDC issuer are required. Choose one exact or regular-expression option for each. See [Signing Identity](/sign/identity/) for the option pairs and examples.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Every check passed. |
+| `1` | The verification failed. |
+| `2` | Usage error. |
+
+## 🚧 Limits
+
+`teesta verify` verifies the build only. It does not collect or appraise attestation evidence, so a pass says nothing about what a machine runs. The values of `measurements.json` are expectations that the build computed offline. To compare them with what a TEE reports, use the attestation tooling of the vendor or the cloud provider, or another verifier, with the verified record as the reference. See [Measurements](/reference/artifacts/#measurements).
+
+## 🧾 Build Verdict
+
+`--result FILE` writes the verdict for the verified build as JSON:
+
+```sh
+teesta verify output/tdx --result verdict.json \
+  --certificate-identity 'https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+| Part | Content |
+| --- | --- |
+| Checksum lists | Each list that was verified, with its digest algorithm and the number of files. |
+| Bundle facts | For each cosign bundle: the media type, the kind of signed content, the digest algorithm when present, the identity and the algorithms of the signing certificate, the transparency-log IDs, the number of timestamps and the `format`. |
+| Certificates | For each certificate: the public-key algorithm with its key details, such as the curve or the RSA key size, the certificate signature algorithm and the SHA-256 fingerprint. |
+| Trusted-root keys | The public keys of the trusted root that TEESTA can read. |
+
+The `format` of a bundle states how much of it this TEESTA version can read:
+
+| `format` | Meaning |
+| --- | --- |
+| `readable` | The facts were read from the verified bundle. |
+| `not-readable` | The format is unknown or incomplete. The facts are marked as not readable and carry a notice; an empty transparency list is not treated as a successful check. |
+| `experimental-v2` | The bundle of cosign's [experimental post-quantum signing](/sign/algorithms/#experimental-pqc-signing). Its log identifier is the origin of the log, it has no certificate, and a key type that cannot be parsed is named by the key details of the trusted root. |
+
+These are facts about the bundles and the trust data, not an assessment of an algorithm; a fact that cannot be determined from them is not inferred. Whether cosign accepts a bundle depends on the selected cosign version and trust configuration. See [Algorithm Facts](/sign/algorithms/#algorithm-facts) for the lines that `teesta verify` prints.
+
+## 🧭 Next Steps
+
+- [Verify a binary payload before building](/verify/payload/).
+- [Choose the Sigstore instance](/sign/sigstore/).
+- [Artifacts Reference](/reference/artifacts/) describes the files that the command checks.

@@ -1,0 +1,61 @@
+---
+title: Quick Start
+description: The TEESTA quick start packages a binary or a directory into a TEE image with one command, then walks through the record that the build writes.
+---
+
+import Terminal from '../../components/Terminal.astro';
+import list from '../../../assets/renders/list.png';
+import record from '../../../assets/renders/record.png';
+
+This guide packages your program into an AMD SEV-SNP image and reads the record of the build. You need:
+
+- The `teesta` binary and a running Docker daemon; see [Installation](/install/).
+- Your program as a statically linked Linux executable for `amd64`. The guest has no shared libraries.
+
+## 🎯 Available Targets
+
+<Terminal
+	title="teesta list"
+	image={list}
+	wide
+	alt="Terminal listing TEESTA targets and their profiles."
+/>
+
+## 🏗️ Build the Image
+
+```sh
+teesta build sev-snp ./app
+```
+
+The build writes the output under `output/sev-snp/`. The build runs in the builder image of the target, which the first build pulls and verifies; see [Builder Image](/build/#builder-image).
+
+The guest starts your binary at boot and powers off when it exits. Pass arguments with `--setting payload_args='--port 8080'`. A payload can also be a directory or a container image; see [Build an Image](/build/).
+
+## 📦 Read the Output
+
+The output contains the kernel, initramfs, command line, firmware and `launch.json`, plus the build records:
+
+| File | Purpose |
+| --- | --- |
+| `manifest.json` | Inputs and artifact digests. |
+| `measurements.json` | Expected values and reasons for values not computed. |
+| `SHA256SUMS` | Checksums of the artifacts and build records. |
+| `provenance.json` | Statement connecting the output, inputs and measurements. |
+
+<Terminal
+	title="Build records"
+	image={record}
+	wide
+	alt="Terminal showing checksums, computed and not-computed measurements, and an input digest in a TEESTA build output."
+>
+	The records of a `tdx` build.
+</Terminal>
+
+`measurements.json` holds expected values that the build computed offline. They have not been confirmed on SEV-SNP hardware; see [Validation](/targets/#validation).
+
+## 🧭 Next Steps
+
+- [Sign the build](/sign/) with `teesta sign output/sev-snp`.
+- [Verify the build](/verify/build/) with `teesta verify output/sev-snp` and the identity of the signer.
+- [Choose another target](/targets/).
+- [Customize an image with extensions](/build/customizing/).
