@@ -18,7 +18,7 @@ name: Site
 
 on:
   workflow_run:
-    workflows: [CI, Release]
+    workflows: [CI, Nightly, Release]
     types: [completed]
   workflow_dispatch:
 
@@ -39,9 +39,9 @@ env:
 jobs:
   site:
     name: 🌐 Site image
-    # Only after a run that published a canary or a release: CI on main, or
-    # Release on its branch. A pull request and a release candidate change no
-    # documentation image of the site.
+    # Only after a run that published a canary or a release: CI or Nightly on
+    # main, or Release on its branch. A pull request and a release candidate
+    # change no documentation image of the site.
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||

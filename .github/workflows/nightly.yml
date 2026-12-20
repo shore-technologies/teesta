@@ -1,0 +1,67 @@
+# Publishes the canary of main once a night when main has moved past it. ci.yml
+# leaves a routine dependency update unpublished, so the updates of a day go out
+# as one canary. Run it by hand on main to publish such an update at once.
+#
+# It compares the head of main with the commit of the tag "canary" and, when they
+# differ, runs the checks and publish.yml as ci.yml does for a push to main. The
+# canary is signed by publish.yml@refs/heads/main either way.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "41 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Shares the group of ci.yml on main, so that two runs never publish the
+# canary at once.
+concurrency:
+  group: publish-refs/heads/main
+
+jobs:
+  pending:
+    name: 🗺️ Pending changes
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.compare.outputs.publish }}
+    steps:
+      - name: 📥 Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 🗺️ Compare main with the canary
+        id: compare
+        shell: bash
+        run: |
+          set -euo pipefail
+          canary="$(git ls-remote origin 'refs/tags/canary' 'refs/tags/canary^{}' | tail -n 1 | cut -f 1)"
+          if [[ "$canary" == "$GITHUB_SHA" ]]; then
+            printf 'The canary is %s, the head of main; nothing to publish.\n' "$canary"
+            printf 'publish=false\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'The canary is %s, main is at %s; publishing.\n' "${canary:-missing}" "$GITHUB_SHA"
+            printf 'publish=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
+  checks:
+    name: 🧪 checks
+    needs: pending
+    if: needs.pending.outputs.publish == 'true'
+    uses: ./.github/workflows/checks.yml
+
+  publish:
+    name: 🚀 publish
+    needs: checks
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+      attestations: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      mode: push
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}

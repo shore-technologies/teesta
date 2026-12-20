@@ -2,6 +2,10 @@
 # Every push and pull request runs the checks; a push that passes them is
 # published by publish.yml: main as the rolling canary, a release branch as
 # the next release candidate of its line.
+#
+# A routine dependency update from Dependabot is not published on its own:
+# nightly.yml publishes it with the next canary. A security update, whose
+# Dependabot group is named *-security, is published at once.
 name: CI
 
 on:
@@ -28,7 +32,14 @@ jobs:
   publish:
     name: 🚀 publish
     needs: checks
-    if: github.event_name == 'push'
+    # A squash merge keeps the title of the pull request, "build(deps...";
+    # a merge commit names its branch, ".../dependabot/...".
+    if: >-
+      github.event_name == 'push' &&
+      !(github.ref == 'refs/heads/main' &&
+        (startsWith(github.event.head_commit.message, 'build(deps') ||
+         contains(github.event.head_commit.message, '/dependabot/')) &&
+        !contains(github.event.head_commit.message, '-security'))
     permissions:
       contents: write
       id-token: write
